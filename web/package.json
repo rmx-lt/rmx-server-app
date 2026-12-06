@@ -15,8 +15,8 @@
   },
   "dependencies": {
     "@headlessui/react": "^2.2.10",
-    "konva": "^10.9.1",
-    "lucide-react": "^1.73.0",
+    "konva": "^10.12.0",
+    "lucide-react": "^1.86.0",
     "polygon-clipping": "^0.15.7",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -25,17 +25,17 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/bun": "^1.4.4",
-    "@types/react": "^19.3.0",
+    "@types/bun": "^1.4.5",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "bun-plugin-tailwind": "^0.1.2",
-    "eslint": "^10.14.0",
+    "eslint": "^10.16.0",
     "eslint-import-resolver-typescript": "4.4.5",
-    "eslint-plugin-boundaries": "7.4.3",
+    "eslint-plugin-boundaries": "7.4.5",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.14.0",
+    "globals": "^17.15.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.0",
-    "typescript-eslint": "^8.72.2"
+    "typescript-eslint": "^8.74.0"
   }
 }
