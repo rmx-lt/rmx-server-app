@@ -47,7 +47,7 @@ export function isConflict(err: unknown): boolean {
     return err instanceof ApiRequestError && err.code === "conflict";
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     let res: Response;
     try {
         res = await fetch(`/api${path}`, {

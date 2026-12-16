@@ -3,7 +3,7 @@ import tailwind from "bun-plugin-tailwind";
 
 test("the production build knows only the real mower", async () => {
     const result = await Bun.build({
-        entrypoints: ["./src/app/main.tsx", "./src/data/mower/wifiChannel.ts"],
+        entrypoints: ["./src/app/main.tsx"],
         target: "browser",
         minify: true, // as scripts/build.ts
         define: { "process.env.NODE_ENV": JSON.stringify("production") },

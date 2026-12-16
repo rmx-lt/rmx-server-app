@@ -2,6 +2,7 @@ import { createStore } from "zustand/vanilla";
 import { CommandError, type ChannelHandlers, type LinkState, type MowerChannel, type MowerCommand, type MowerEvent, type MowerMetrics, type MowerState } from "./channel";
 import { steer } from "./steering";
 
+const CENTER = { x: 0, y: 0 };
 const SETPOINT_MS = 100;
 /** At least this much between two blade speeds while the slider moves. */
 const BLADE_MS = 200;
@@ -15,6 +16,8 @@ export interface ControlSnapshot {
     metrics: MowerMetrics;
     /** The user started, and the mower follows the setpoints of this app. */
     driving: boolean;
+    /** The joystick: x to the right, y forward, each -1 to 1. */
+    stick: { x: number; y: number };
     /** What went wrong last, for people. */
     message: string | null;
 }
@@ -42,12 +45,11 @@ function explain(err: CommandError): string {
  * again by itself.
  */
 export class MowerControl {
-    readonly store = createStore<ControlSnapshot>(() => ({ link: "connecting", state: null, metrics: {}, driving: false, message: null }));
+    readonly store = createStore<ControlSnapshot>(() => ({ link: "connecting", state: null, metrics: {}, driving: false, stick: CENTER, message: null }));
 
     private readonly channel: MowerChannel;
     /** The user pressed start, and nothing ended it since. */
     private started = false;
-    private stick = { x: 0, y: 0 };
     private maxSpeed = 0;
     private setpointTimer?: ReturnType<typeof setInterval>;
     private limitsTimer?: ReturnType<typeof setTimeout>;
@@ -75,20 +77,19 @@ export class MowerControl {
 
     /** Leaves: stops the mower, if this app drives it, and disconnects. */
     close(): void {
-        this.stopIfOurs();
+        this.stopOwn();
         this.channel.close();
         this.store.setState({ link: "connecting", state: null, metrics: {}, message: null });
     }
 
     setVisible(visible: boolean): void {
-        if (!visible) this.stopIfOurs();
+        if (!visible) this.stopOwn();
         this.channel.setVisible(visible);
     }
 
     /** Starts live driving. Works from `idle` only. */
     async start(): Promise<void> {
         this.started = true;
-        this.stick = { x: 0, y: 0 };
         const done = this.run({ cmd: "manual_start" });
         this.allowMaxSpeed();
         if (!(await done)) this.end();
@@ -101,9 +102,15 @@ export class MowerControl {
         this.end();
     }
 
-    /** The joystick: x to the right, y forward, each -1 to 1. */
+    /** Stops the mower if this app drives it, for example when something covers the screen. */
+    stopOwn(): void {
+        if (this.started || this.follows()) this.stop();
+    }
+
+    /** Moves the joystick. Without effect while the user did not start. */
     steer(x: number, y: number): void {
-        this.stick = { x, y };
+        if (!this.store.getState().driving) return;
+        this.store.setState({ stick: { x, y } });
         // Letting go does not wait for the next turn of the timer.
         if (x === 0 && y === 0) this.sendSetpoint();
     }
@@ -116,6 +123,7 @@ export class MowerControl {
     }
 
     startBlade(): void {
+        if (!this.store.getState().driving) return;
         this.bladeWanted = true;
         this.bladeSeen = false;
         this.bladeSent = null;
@@ -190,8 +198,9 @@ export class MowerControl {
     }
 
     private sendSetpoint(): void {
-        if (!this.store.getState().driving) return;
-        const { v, w } = steer(this.stick.x, this.stick.y, this.maxSpeed);
+        const { driving, stick } = this.store.getState();
+        if (!driving) return;
+        const { v, w } = steer(stick.x, stick.y, this.maxSpeed);
         this.channel.drive(v, w);
     }
 
@@ -199,12 +208,8 @@ export class MowerControl {
     private end(): void {
         this.started = false;
         this.bladeWanted = false;
-        this.stick = { x: 0, y: 0 };
+        this.store.setState({ stick: CENTER });
         this.update();
-    }
-
-    private stopIfOurs(): void {
-        if (this.started || this.follows()) this.stop();
     }
 
     // ---- Commands --------------------------------------------------------------
