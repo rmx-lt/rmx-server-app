@@ -24,6 +24,7 @@ and ported to Go in November 2026, when the backend language was decided
 - [Login and sessions](#login-and-sessions)
 - [Planning API](#planning-api)
 - [Web app](#web-app)
+- [Driving over the Wi-Fi](#driving-over-the-wi-fi)
 - [Repository layout](#repository-layout)
 - [Local development](#local-development)
 - [Tests and checks](#tests-and-checks)
@@ -1003,6 +1004,59 @@ whether the session still exists and shows the login form if not.
   monitor feature, and the only `fetch` calls go to the app's own
   API.
 
+## Driving over the Wi-Fi
+
+The app at `https://app.rmx.lt` drives the mower over the mower's own Wi-Fi.
+The browser opens the direct link of
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17. The server takes no
+part in it. The code is in `web/src/data/mower/`:
+
+| File | What |
+|---|---|
+| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving` and the last message for the user |
+| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events |
+| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link` |
+| `steering.ts` | Joystick position and maximum speed to a setpoint |
+
+The channel through the server
+([rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94))
+becomes a second `MowerChannel`. The control and the screen stay as they are.
+
+**Connection.**
+
+- The channel connects while the driving screen is open. After a lost link or a
+  failed attempt it tries again after 1.5 s. An attempt ends after 8 s.
+- The mower sends telemetry 5 times per second. After 2 s without a message the
+  app treats the link as lost, because a browser notices a lost Wi-Fi much later.
+- A hidden page starts no attempt. When the page becomes visible again, the app
+  connects at once, unless the link is open and alive.
+- When another device takes the link, the mower closes the older one with code
+  4001. The older app then waits until the user taps Connect. Without this
+  rule, two open screens close each other without end.
+
+**What keeps the mower still.** Nothing starts by itself:
+
+- Setpoints go out only after the user pressed Start and while the mower
+  reports `manual` under the control of the link. The app sends 10 per second,
+  also zeros, because the blade stops after 0.5 s without one. The app sends no new
+  setpoint while an older one waits in the socket.
+- A lost link, a hidden page, `stop`, a fault and another mode end the driving.
+  The user presses Start again.
+- When the page becomes hidden, or the user leaves the screen, the app sends
+  `stop` if the link controls the mower. It does not stop a mower that the
+  server controls. `stop` from the user always goes out, whoever is in control.
+
+**Speed.** No wheel gets a speed above the slider. Speed and turn shrink
+together, so the curve stays the same. The distance between the tire centers is
+0.37 m ([Mower-Hardware](Mower-Hardware)). The mower has limits of its own
+(`speed_limit`). When `max` or `manual` is below the slider, the app raises it to
+the slider: at the start, and 0.4 s after the slider rests. A limit of 0 means
+"no limit" in the contract, so the app never sends 0.
+
+**Blade speed.** While the slider moves, the app sends one `blade` command at a
+time, at least 0.2 s apart, and always the last value. After the blade went off
+for any reason, the slider does not start it.
+
 ## Repository layout
 
 The layout keeps boundaries checked by tests and lint, not by convention, so
@@ -1149,8 +1203,10 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
     data/               the functions features call
       api/              http + WebSocket clients; generated/ (cmd/gen-ts output, committed)
       planning/         maps (load, save, conversion to the wire format), settings
+      mower/            the driving controls and the channels to the mower
     components/         generic widgets only (ui/ Button and Modal, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
-    hooks/ utils/ config/ styles/ assets/ testing/
+    hooks/ utils/ config/ styles/ assets/
+    testing/            simMower.ts, the simulated mower of the direct link (dev server and tests only)
 ```
 
 Folders are created when the first file needs them.
@@ -1346,6 +1402,25 @@ on the session cookie and `Origin`, which rmx-server checks)
 single origin with the same paths as production, so there is no CORS and no
 environment-specific URL in the client code.
 
+**Simulated direct link.** The web dev server also plays the Wi-Fi side of the
+mower (`web/src/testing/simMower.ts`): all of
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17, version 0.4. It is
+not the simulated mower on MQTT (`cmd/devsim`), and the two share nothing. A development build of the app opens
+`/link` on the dev server in place of the mower's name. The choice is made at build time
+(`NODE_ENV`), and a test makes sure that the production build has neither the
+simulator nor that address. `GET /sim` shows what it does, and a `POST`
+provokes what can go wrong:
+
+```powershell
+curl http://localhost:3000/sim                          # mode, wheels, blade, commands
+curl -X POST "http://localhost:3000/sim?wifi=silent"    # the Wi-Fi is gone, and nothing tells the app
+curl -X POST "http://localhost:3000/sim?wifi=down"      # the connection breaks
+curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
+curl -X POST "http://localhost:3000/sim?fault=motor_stall"
+curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
+curl -X POST "http://localhost:3000/sim?battery=12"
+```
+
 Stop the stack with `docker compose -f compose.dev.yaml down` (add `-v` to
 also delete the database volume).
 
@@ -1373,6 +1448,10 @@ Then open <http://localhost:8080/>.
 | Integration tests (needs the compose stack and `.env`) | `go test -tags integration -count=1 ./...` |
 | Regenerate TS types | `go run ./cmd/gen-ts` |
 | Web lint (incl. layer boundaries) / types / tests / build | `cd web; bun run check` (lint, typecheck, `bun test`, build) |
+
+`bun test` drives the simulated mower of the direct link through the control
+interface, over a real WebSocket (`web/src/data/mower/__tests__/`): a lost link,
+a hidden page, a second device, rejected commands, the blade and the speed limits.
 
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).
