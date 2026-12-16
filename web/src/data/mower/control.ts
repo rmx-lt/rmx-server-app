@@ -1,0 +1,253 @@
+import { createStore } from "zustand/vanilla";
+import { CommandError, type ChannelHandlers, type LinkState, type MowerChannel, type MowerCommand, type MowerEvent, type MowerMetrics, type MowerState } from "./channel";
+import { steer } from "./steering";
+
+const SETPOINT_MS = 100;
+/** At least this much between two blade speeds while the slider moves. */
+const BLADE_MS = 200;
+/** The speed slider rests this long before the mower's own limits are raised. */
+const LIMITS_MS = 400;
+
+export interface ControlSnapshot {
+    link: LinkState;
+    /** Null until the mower reports it, and while not connected. */
+    state: MowerState | null;
+    metrics: MowerMetrics;
+    /** The user started, and the mower follows the setpoints of this app. */
+    driving: boolean;
+    /** What went wrong last, for people. */
+    message: string | null;
+}
+
+/** What the user reads for an error code of a command. */
+function explain(err: CommandError): string {
+    switch (err.code) {
+        case "disconnected":
+            return "Not connected to the mower.";
+        case "no_answer":
+            return "The mower did not answer.";
+        case "not_in_control":
+            return "The server controls the mower. Press Stop to take over.";
+        case "wrong_mode":
+            return "The mower can't do this in its current mode.";
+        default:
+            return `The mower refused: ${err.message || err.code}`;
+    }
+}
+
+/**
+ * The driving controls, the same for every channel. The rules that keep the
+ * mower still are here: setpoints go out only after the user started, and a
+ * lost link, a hidden page, a stop or another mode end that. Nothing starts
+ * again by itself.
+ */
+export class MowerControl {
+    readonly store = createStore<ControlSnapshot>(() => ({ link: "connecting", state: null, metrics: {}, driving: false, message: null }));
+
+    private readonly channel: MowerChannel;
+    /** The user pressed start, and nothing ended it since. */
+    private started = false;
+    private stick = { x: 0, y: 0 };
+    private maxSpeed = 0;
+    private setpointTimer?: ReturnType<typeof setInterval>;
+    private limitsTimer?: ReturnType<typeof setTimeout>;
+    /** The user switched the blade on, and nothing switched it off since. */
+    private bladeWanted = false;
+    /** The mower reported the blade as on since then. */
+    private bladeSeen = false;
+    private bladeRpm = 0;
+    private bladeSent: number | null = null;
+    private bladeBusy = false;
+
+    constructor(connect: (handlers: ChannelHandlers) => MowerChannel) {
+        this.channel = connect({
+            onLink: (link) => this.onLink(link),
+            onState: (state) => this.onState(state),
+            onMetrics: (metrics) => this.onMetrics(metrics),
+            onEvent: (event) => this.onEvent(event),
+        });
+    }
+
+    /** Connects and stays connected. Also connects again after another device took the link. */
+    open(): void {
+        this.channel.open();
+    }
+
+    /** Leaves: stops the mower, if this app drives it, and disconnects. */
+    close(): void {
+        this.stopIfOurs();
+        this.channel.close();
+        this.store.setState({ link: "connecting", state: null, metrics: {}, message: null });
+    }
+
+    setVisible(visible: boolean): void {
+        if (!visible) this.stopIfOurs();
+        this.channel.setVisible(visible);
+    }
+
+    /** Starts live driving. Works from `idle` only. */
+    async start(): Promise<void> {
+        this.started = true;
+        this.stick = { x: 0, y: 0 };
+        const done = this.run({ cmd: "manual_start" });
+        this.allowMaxSpeed();
+        if (!(await done)) this.end();
+    }
+
+    /** Motors and blade off, in every mode and whoever is in control. */
+    stop(): void {
+        // First on the wire: nothing here waits.
+        void this.run({ cmd: "stop" });
+        this.end();
+    }
+
+    /** The joystick: x to the right, y forward, each -1 to 1. */
+    steer(x: number, y: number): void {
+        this.stick = { x, y };
+        // Letting go does not wait for the next turn of the timer.
+        if (x === 0 && y === 0) this.sendSetpoint();
+    }
+
+    /** The speed in m/s that no wheel goes above. */
+    setMaxSpeed(maxSpeed: number): void {
+        this.maxSpeed = maxSpeed;
+        clearTimeout(this.limitsTimer);
+        this.limitsTimer = setTimeout(() => this.started && this.allowMaxSpeed(), LIMITS_MS);
+    }
+
+    startBlade(): void {
+        this.bladeWanted = true;
+        this.bladeSeen = false;
+        this.bladeSent = null;
+        void this.sendBlade();
+    }
+
+    stopBlade(): void {
+        this.bladeWanted = false;
+        void this.run({ cmd: "blade", on: false });
+    }
+
+    /** The speed for the blade; a running one changes to it. */
+    setBladeRpm(rpm: number): void {
+        this.bladeRpm = rpm;
+        void this.sendBlade();
+    }
+
+    clearFault(): void {
+        void this.run({ cmd: "clear_fault" });
+    }
+
+    // ---- What the mower reports --------------------------------------------
+
+    private onLink(link: LinkState): void {
+        if (link !== "open") {
+            this.end();
+            this.store.setState({ link, state: null, metrics: {} });
+        } else this.store.setState({ link, message: null });
+    }
+
+    private onState(state: MowerState): void {
+        const followed = this.store.getState().driving;
+        this.store.setState({ state });
+        // It left `manual`, or somebody else took over: the user starts again.
+        if (followed && !this.follows()) this.end();
+        this.update();
+    }
+
+    private onMetrics(metrics: MowerMetrics): void {
+        this.store.setState((s) => ({ metrics: { ...s.metrics, ...metrics } }));
+        if (metrics["blade.on"] === true) this.bladeSeen = true;
+        // It went off by itself; the slider must not switch it on again.
+        else if (metrics["blade.on"] === false && this.bladeSeen) this.bladeWanted = false;
+    }
+
+    private onEvent(event: MowerEvent): void {
+        if (event.event === "drive_timeout" && this.bladeWanted) {
+            this.bladeWanted = false;
+            this.store.setState({ message: "The connection was too slow, so the mower switched the blade off." });
+        } else if (event.event === "battery_low") {
+            this.store.setState({ message: "The battery is low." });
+        }
+    }
+
+    // ---- Setpoints -----------------------------------------------------------
+
+    /** The mower follows setpoints of the direct link. */
+    private follows(): boolean {
+        const { state } = this.store.getState();
+        return state?.mode === "manual" && state.control === "link";
+    }
+
+    /** Starts or ends the setpoints, after `started` or the mower's state changed. */
+    private update(): void {
+        const driving = this.started && this.follows();
+        if (driving === this.store.getState().driving) return;
+        this.store.setState({ driving });
+        clearInterval(this.setpointTimer);
+        if (!driving) return;
+        this.sendSetpoint();
+        this.setpointTimer = setInterval(() => this.sendSetpoint(), SETPOINT_MS);
+    }
+
+    private sendSetpoint(): void {
+        if (!this.store.getState().driving) return;
+        const { v, w } = steer(this.stick.x, this.stick.y, this.maxSpeed);
+        this.channel.drive(v, w);
+    }
+
+    /** Driving is over until the user starts again. */
+    private end(): void {
+        this.started = false;
+        this.bladeWanted = false;
+        this.stick = { x: 0, y: 0 };
+        this.update();
+    }
+
+    private stopIfOurs(): void {
+        if (this.started || this.follows()) this.stop();
+    }
+
+    // ---- Commands --------------------------------------------------------------
+
+    /** Sends a command and shows why it failed. True when the mower did it. */
+    private async run(command: MowerCommand): Promise<boolean> {
+        const { link } = this.store.getState();
+        this.store.setState({ message: null });
+        try {
+            await this.channel.send(command);
+            return true;
+        } catch (err) {
+            if (!(err instanceof CommandError)) throw err;
+            // A link that breaks meanwhile shows as the connection, not as an error.
+            if (err.code !== "disconnected" || link !== "open") this.store.setState({ message: explain(err) });
+            return false;
+        }
+    }
+
+    /** The newest speed, one command at a time, until the mower has the last one. */
+    private async sendBlade(): Promise<void> {
+        if (this.bladeBusy) return;
+        this.bladeBusy = true;
+        while (this.bladeWanted && this.bladeSent !== this.bladeRpm) {
+            this.bladeSent = this.bladeRpm;
+            if (!(await this.run({ cmd: "blade", on: true, rpm: this.bladeRpm }))) this.bladeWanted = false;
+            await new Promise((resolve) => setTimeout(resolve, BLADE_MS));
+        }
+        this.bladeBusy = false;
+    }
+
+    /**
+     * The app itself keeps the wheels below the slider. The mower has limits of
+     * its own; the ones that are lower are raised to the slider. 0 is "no limit"
+     * there, so a slider at 0 never sends one.
+     */
+    private allowMaxSpeed(): void {
+        const limits = this.store.getState().state?.speed_limit;
+        if (!limits) return;
+        const raise: { max?: number; manual?: number } = {};
+        for (const name of ["max", "manual"] as const) {
+            if (limits[name] !== 0 && limits[name] < this.maxSpeed) raise[name] = this.maxSpeed;
+        }
+        if (Object.keys(raise).length > 0) void this.run({ cmd: "speed_limit", limits: raise });
+    }
+}
