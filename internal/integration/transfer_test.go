@@ -2,6 +2,8 @@
 
 // The transfer domain: a board downloads a firmware image and a path file over
 // MQTT, side by side (wiki Mower-Protocol §12).
+//
+// Covers: transfer
 
 package integration
 
@@ -46,6 +48,7 @@ func (d *mqttDevice) download(set transfer.Set, file string) []byte {
 }
 
 func TestTransferServesFirmwareAndPathFilesSideBySide(t *testing.T) {
+	t.Parallel()
 	fw := t.TempDir()
 	for _, sub := range []string{"gateway", "autopilot"} {
 		if err := os.Mkdir(filepath.Join(fw, sub), 0o755); err != nil {

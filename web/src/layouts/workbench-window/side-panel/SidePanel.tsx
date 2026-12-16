@@ -19,9 +19,13 @@ const MODE_ICON: Record<Mode, ComponentType<{ size?: number; strokeWidth?: numbe
 
 function ModeSwitch() {
     const mode = useModeStore((s) => s.mode);
-    const setMode = useModeStore((s) => s.setMode);
+    const choose = (next: Mode) => {
+        useModeStore.getState().setMode(next);
+        // On a phone the panel hides what was chosen, or takes the room for it.
+        if (matchMedia("(max-width: 767px), (max-height: 499px)").matches) useUiShellStore.getState().setSideOpen(false);
+    };
     return (
-        <RadioGroup value={mode} onChange={setMode} aria-label="Mode" className="grid grid-cols-3 gap-1 rounded-xl bg-page p-1">
+        <RadioGroup value={mode} onChange={choose} aria-label="Mode" className="grid grid-cols-3 gap-1 rounded-xl bg-page p-1">
             {MODES.map((m) => {
                 const Icon = MODE_ICON[m.id];
                 return (
@@ -58,6 +62,7 @@ export default function SidePanel() {
     const toggleSide = useUiShellStore((s) => s.toggleSide);
     const width = useUiShellStore((s) => s.sideWidth);
     const setPage = usePageStore((s) => s.setPage);
+    const mode = useModeStore((s) => s.mode);
 
     if (!sideOpen) return null;
 
@@ -94,7 +99,8 @@ export default function SidePanel() {
                 <ZoneList />
 
                 <div className="-mx-3 flex flex-col gap-1 border-t border-line px-3 pt-2">
-                    <DeviceSpot />
+                    {/* The server's view of the mower; the driving screen shows its own connection. */}
+                    {mode !== "drive" && <DeviceSpot />}
                     <Account />
                 </div>
                 </div>

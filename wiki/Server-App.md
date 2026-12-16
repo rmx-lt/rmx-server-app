@@ -24,6 +24,7 @@ and ported to Go in November 2026, when the backend language was decided
 - [Login and sessions](#login-and-sessions)
 - [Planning API](#planning-api)
 - [Web app](#web-app)
+- [Driving over the Wi-Fi](#driving-over-the-wi-fi)
 - [Repository layout](#repository-layout)
 - [Local development](#local-development)
 - [Tests and checks](#tests-and-checks)
@@ -448,6 +449,7 @@ All routes need a session; every user sees every device.
 | `GET /api/devices/{name}` | `DeviceDetail`: both boards' `BoardState` (state as sent, `boot`, `protocol_supported`), `catalogues` (one per board: the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
 | `GET /api/devices/{name}/history?board=&metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
 | `GET /api/devices/{name}/events?limit=` | `DeviceEventList`, newest first (default 100, at most 1000) |
+| `GET /api/devices/{name}/direct-cert?after=` | `DirectCert`: the certificate of the direct link with its private key. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 
 `board` is `gateway` or `autopilot`, because both can have a metric of the same
 name (`system.cpu`). A metric name in a family (`usage.mqtt.up.autopilot/telemetry`)
@@ -989,19 +991,131 @@ whether the session still exists and shows the login form if not.
   |---|---|---|
   | Mow | plan job, start, pause, resume, go to point, follow path | areas, job path, progress, mower |
   | Plan | select (S), mowing area (Z), no-go area (O), delete (D), undo (Ctrl+Z), redo (Ctrl+Y) | areas |
-  | Drive | driving control, mower mode, blade, stop, record border, rewind, save as area | areas, mower, draft border |
+  | Drive | record border, rewind, save as area; the [driving screen](#the-driving-screen) lies over the canvas | areas, mower, draft border |
 
   Plan works fully; the tools and their shortcuts work in Plan mode only, and
-  leaving Plan puts the active tool away. Drive and Mow are the shell only:
-  their tools are inert (they stay in the Tab order and say in a tooltip what
+  leaving Plan puts the active tool away. Drive has the driving screen. The other tools of Drive and all of Mow are the shell only:
+  they are inert (they stay in the Tab order and say in a tooltip what
   they will do) and their layers have nothing to draw yet. The behaviour comes
-  with [rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94),
-  [#105](https://github.com/rmx-lt/rmx-server-app/issues/105) and
+  with [#105](https://github.com/rmx-lt/rmx-server-app/issues/105) and
   [#106](https://github.com/rmx-lt/rmx-server-app/issues/106).
 - **No algorithm providers.** The client does not connect to external algorithm
   providers: there is no provider, compute, debug, benchmark or performance
   monitor feature, and the only `fetch` calls go to the app's own
   API.
+
+## Driving over the Wi-Fi
+
+The app at `https://app.rmx.lt` drives the mower over the mower's own Wi-Fi.
+The browser opens the direct link of
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17. The server takes no
+part in it. The code is in `web/src/data/mower/`:
+
+| File | What |
+|---|---|
+| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving` and the last message for the user |
+| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events |
+| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link` |
+| `steering.ts` | Joystick position and maximum speed to a setpoint |
+| `certificate.ts` | Brings the mower a newer certificate, in parts |
+
+The channel through the server
+([rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94))
+becomes a second `MowerChannel`. The control and the screen stay as they are.
+
+**Connection.**
+
+- The channel connects while the driving screen is open. After a lost link or a
+  failed attempt it tries again after 1.5 s. An attempt ends after 8 s.
+- The mower sends telemetry 5 times per second. After 2 s without a message the
+  app treats the link as lost, because a browser notices a lost Wi-Fi much later.
+- A hidden page starts no attempt. When the page becomes visible again, the app
+  connects at once, unless the link is open and alive.
+- When another device takes the link, the mower closes the older one with code
+  4001. The older app then waits until the user taps Connect. Without this
+  rule, two open screens close each other without end.
+
+**What keeps the mower still.** Nothing starts by itself:
+
+- Setpoints go out only after the user pressed Start and while the mower
+  reports `manual` under the control of the link. The app sends 10 per second,
+  also zeros, because the blade stops after 0.5 s without one. The app sends no new
+  setpoint while an older one waits in the socket.
+- A lost link, a hidden page, `stop`, a fault and another mode end the driving.
+  The user presses Start again.
+- When the page becomes hidden, or the user leaves the screen, the app sends
+  `stop` if the link controls the mower. It does not stop a mower that the
+  server controls. `stop` from the user always goes out, whoever is in control.
+
+**Speed.** No wheel gets a speed above the slider. Speed and turn shrink
+together, so the curve stays the same. The distance between the tire centers is
+0.37 m ([Mower-Hardware](Mower-Hardware)). The mower has limits of its own
+(`speed_limit`). When `max` or `manual` is below the slider, the app raises it to
+the slider: at the start, and 0.4 s after the slider rests. A limit of 0 means
+"no limit" in the contract, so the app never sends 0.
+
+**Blade speed.** While the slider moves, the app sends one `blade` command at a
+time, at least 0.2 s apart, and always the last value. After the blade went off
+for any reason, the slider does not start it.
+
+### The driving screen
+
+The Drive mode shows it (`web/src/features/drive/`). On a phone and a tablet it
+covers the canvas. On a laptop it is a card over the top of the canvas.
+
+- **Connection line:** connected or not, and the mode of the mower. While there is
+  no connection, it shows the steps to connect.
+- **Which mower:** `mower-01`, unless the user chose another one. The choice
+  appears with the steps when the server knows more mowers. It needs no server.
+- **Start, then joystick.** Letting go stops the wheels, and the blade keeps its
+  state. On a keyboard the arrow keys or W, A, S, D steer, and Space stops.
+- **Sliders:** the maximum speed (0 to 1.5 m/s) and the blade speed (0 to
+  3,000 RPM). The browser keeps both (`localStorage`, key `rmx:drive`), with the
+  chosen mower and the end date of each mower's certificate.
+- **Blade:** hold the button for 1 s to start it, tap it to stop it.
+- **Stop** is always on the screen. When a panel or the settings cover the
+  screen, the app stops the mower.
+- The buttons act when the finger goes down, because a phone makes no click for
+  a second finger while the first one holds the joystick.
+- The screen of the phone stays on while the user drives.
+
+The page does not set `viewport-fit=cover`, so the browser keeps it inside the
+safe areas of the phone. The server sends no content security policy and no
+`Permissions-Policy`. If one is added, it must allow `wss://*.direct.rmx.lt`, the wake
+lock and the local network access.
+
+### The certificate of the direct link
+
+The certificate of `<mower>.direct.rmx.lt` ends after some weeks, and the mower
+has no way to renew it. The infra stack renews it and puts the files on the
+server. The app carries them to the mower
+([Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17.6). The user does
+nothing for it.
+
+**Server** (`internal/mower/cert.go`). `GET /api/devices/{name}/direct-cert`
+needs a session. It reads `<DIRECT_CERT_DIR>/<name>/fullchain.pem` and
+`privkey.pem` at each request, because the files change while the server runs.
+
+- `after` is the end date of the certificate on the mower (Unix time). When the
+  server has none that ends later, it answers 204. So the private key leaves the
+  server only when the mower needs it.
+- 200 has `cert_until` and `pem`: the private key, the certificate of the mower,
+  then the intermediate ones.
+- 404: no directory is set, or the mower has no files.
+- 500: the key does not fit the certificate, or a file is not readable. This can
+  occur for a moment while the infra stack replaces the files.
+- Every answer has `Cache-Control: no-store`. The key is in no log and no error.
+
+**App.** It asks the server once for each connection, when the mower is in
+`idle` or `fault`, and sends the text in parts of 2,048 characters. If the mower
+leaves these modes before the last part, the app tries again when the mower stands.
+The next connection uses the new certificate. The app never stores the key.
+
+- The app says nothing when it works. When the certificate has less than 14 days
+  left and the app could not replace it, the screen shows the end date.
+- When there is no connection, and the last known certificate ended or the
+  app never connected to this mower, the steps name the USB command `cert`. With
+  it, the user stores a certificate by hand.
 
 ## Repository layout
 
@@ -1034,7 +1148,7 @@ internal/
                           the drive and monitor streams and the caster settings)
   integration/          harness (fresh database, own topic prefix, logged-in client)
                           + one _test.go per domain
-  arch/                 arch_test.go: the import rules below
+  arch/                 arch_test.go: the import rules below; contracts_test.go: the Module map
 migrations/             one goose sequence; new files <timestamp>_<domain>_<what>.sql (the first four predate this)
 ```
 
@@ -1046,15 +1160,17 @@ with its layer, from `go list`; a package that is not listed fails the test):
   `clientip`) imports leaves and other platform packages, never a domain.
   (`apperr` imports `api` for the error codes.)
 - **Domains** import platform and leaves, never another domain. A
-  cross-domain need is a small interface declared by the consumer (e.g.
-  `mower.DeviceLookup`), satisfied by the other domain and injected by `app`.
+  cross-domain need is a small interface declared by the consumer (the way
+  `mower.Publisher` is satisfied by `*mqtt.Client`), satisfied by the other
+  domain and injected by `app`. See [Module map](#module-map) for every link.
 - Only `app` and `integration` import everything. `cmd/rmx-server` imports
   only `app`, `cmd/gen-ts` only `api`, `cmd/devsim` only `config` (for `.env`).
-- Each table has one owning domain; foreign keys to `devices` / `users` are
-  fine, cross-domain queries are not. A cross-domain write uses `db.InTx`
+- Each table has one owning domain; a foreign key to another domain's table
+  needs a declared link, cross-domain queries are not allowed. A cross-domain write uses `db.InTx`
   and passes the transaction to both stores. Events are published after the
   commit; state that must survive (such as a command's ack or expiry) lives
   in the database, not on the bus.
+- Domains do not import `events` until an event is declared in the Module map.
 - Third-party fences: paho only in `mqtt`, coder/websocket only in `ws`, pgx
   (and goose) only in `db` and in the domains' `store.go` files. The
   integration tests are exempt: they play the browser and the devices. `cmd/devsim`
@@ -1063,6 +1179,74 @@ with its layer, from `go list`; a package that is not listed fails the test):
 Not used, on purpose: several Go modules, `pkg/`, an interface around every
 store, an outbox or external bus, an ORM, OpenAPI, sqlc (for now),
 per-domain migration folders.
+
+### Module map
+
+What each domain owns and every link between modules, as of November 2026
+(analysis: rmx-server-app#172). `internal/arch/contracts_test.go` holds the
+same as data (`contracts`, `links`) and checks it (rmx-server-app#173):
+
+- every table the migrations leave has one owner, and a domain's string
+  literals name only its own tables;
+- a foreign key between two domains' tables needs a link;
+- a domain uses only its own `api` files and the shared ones; every `api` file
+  is shared or owned;
+- the arch test registers each domain on its own MQTT client and compares
+  `Client.Routes()` with the contract; a domain publishes only on suffixes its
+  `mqtt.go` builds (listed in `mqttPublished`); no suffix has two domains, and
+  `mqtt.Client` panics on a second handler for one; a suffix inside another
+  domain's tree needs a link;
+- each integration test file has one `// Covers: <label>` line: a domain,
+  `app`, or a linked pair `a+b` (a test for a pair goes in that pair's file).
+
+A new link is a line in `links` with the reason, and a line here.
+
+| Domain | Tables | `api` file | MQTT in (below `<prefix>/<device>/`) | MQTT out | HTTP / WebSocket |
+|---|---|---|---|---|---|
+| `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
+| `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
+| `mower` | `devices`, `board_state`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent` | `mower.go`, `command.go` | the trees `gateway/#` and `autopilot/#` (state, status, telemetry, event, metrics/&lt;part&gt;, cmd/ack, monitor) | `<board>/cmd`, `autopilot/drive` | `/api/devices*`, `/api/ntrip`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
+| `transfer` | `paths` | none | `<set>/req` for `gateway/fw`, `autopilot/fw`, `autopilot/path` | `<set>/chunk`, `<set>/res` | none |
+
+Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
+(error codes, the WebSocket envelope, `ping`, health); `<prefix>/status/server`
+(the `mqtt` client's last will); `/health`, `/ws` and the static files (`app`).
+
+Links between modules (all made in `app`, none by a domain itself):
+
+- **Domain → domain: none.** No domain calls, imports or sends events to
+  another. Two declared links:
+  - `planning` – `auth`: `maps` and `user_settings` have a foreign key to
+    `users` (cascade on delete).
+  - `transfer` – `mower`: `transfer`'s topics sit inside `mower`'s trees (below).
+- **`auth` → platform:** `ws.New` gets `auth.SessionValid`, `httpx.NewRouter`
+  gets `auth.RequireSession`, and `auth.CheckOrigin` wraps the whole handler.
+- **`mower` → `ws`:** registers its WS ops and pushes device updates through the
+  `ws.Server` it gets in `mower.New`.
+- **`mower`, `transfer` → `mqtt`:** register their suffixes (`mower.Register`,
+  `transfer.RegisterMQTT`); `mower` publishes through `Connect(*mqtt.Client)`.
+- **`config` → domains:** `mower.SetNTRIP` gets `config.NTRIP` and the MQTT
+  password; `transfer.Open` gets the firmware directory.
+- **`events`:** used only inside `ws` (push to connections). Domains publish no
+  events today.
+
+Hidden coupling found by the analysis, and what the checks do with it:
+
+- `transfer`'s topics sit inside `mower`'s trees (`gateway/fw/req` is under
+  `gateway/#`). It works because `mqtt.Client` tries an exact suffix before a
+  tree and `mower` ignores suffixes it does not know. Now a declared link.
+- `mower` built its outgoing suffixes inline; now `mower.CommandTopic` and
+  `mower.DriveTopic` in its `mqtt.go`.
+- One `api` file per domain and table ownership were conventions only; both
+  are checked now.
+- `paths` has no writer outside the tests (`transfer.StorePath`). It stays in
+  `transfer` until path generation lands; the domain that then writes paths
+  does so through an interface `transfer` declares, wired by `app`.
+
+Domains stay as they are: `mower` is the largest, but its parts (ingest,
+commands, drive, monitor, caster settings) share `devices` and the topic trees,
+so splitting it would add links without removing one. Revisit when one part
+gets tables and topics of its own.
 
 ### web/
 
@@ -1079,8 +1263,10 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
     data/               the functions features call
       api/              http + WebSocket clients; generated/ (cmd/gen-ts output, committed)
       planning/         maps (load, save, conversion to the wire format), settings
+      mower/            the driving controls and the channels to the mower
     components/         generic widgets only (ui/ Button and Modal, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
-    hooks/ utils/ config/ styles/ assets/ testing/
+    hooks/ utils/ config/ styles/ assets/
+    testing/            simMower.ts, the simulated mower of the direct link (dev server and tests only)
 ```
 
 Folders are created when the first file needs them.
@@ -1276,6 +1462,26 @@ on the session cookie and `Origin`, which rmx-server checks)
 single origin with the same paths as production, so there is no CORS and no
 environment-specific URL in the client code.
 
+**Simulated direct link.** The web dev server also plays the Wi-Fi side of the
+mower (`web/src/testing/simMower.ts`): all of
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17, version 0.4. It is
+not the simulated mower on MQTT (`cmd/devsim`), and the two share nothing. A development build of the app opens
+`/link` on the dev server in place of the mower's name. The choice is made at build time
+(`NODE_ENV`), and a test makes sure that the production build has neither the
+simulator nor that address. `GET /sim` shows what it does, and a `POST`
+provokes what can go wrong:
+
+```powershell
+curl http://localhost:3000/sim                          # mode, wheels, blade, commands
+curl -X POST "http://localhost:3000/sim?wifi=silent"    # the Wi-Fi is gone, and nothing tells the app
+curl -X POST "http://localhost:3000/sim?wifi=down"      # the connection breaks
+curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
+curl -X POST "http://localhost:3000/sim?fault=motor_stall"
+curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
+curl -X POST "http://localhost:3000/sim?battery=12"
+curl -X POST "http://localhost:3000/sim?certDays=5"     # its certificate ends in 5 days
+```
+
 Stop the stack with `docker compose -f compose.dev.yaml down` (add `-v` to
 also delete the database volume).
 
@@ -1304,13 +1510,42 @@ Then open <http://localhost:8080/>.
 | Regenerate TS types | `go run ./cmd/gen-ts` |
 | Web lint (incl. layer boundaries) / types / tests / build | `cd web; bun run check` (lint, typecheck, `bun test`, build) |
 
+`bun test` drives the simulated mower of the direct link through the control
+interface, over a real WebSocket (`web/src/data/mower/__tests__/`): a lost link,
+a hidden page, a second device, rejected commands, the blade and the speed limits.
+
+### Browser test
+
+`bun run e2e` (in `web/`) uses the driving screen in the installed Chrome at three
+sizes: a phone upright, a phone on its side (both with touch, also two fingers)
+and a laptop with a mouse and a keyboard. Bun drives the browser itself
+(`Bun.WebView`), so the test needs no package. It starts the web dev server with
+its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
+It needs no Docker. It needs `openssl` (on Windows, the one of Git), which makes
+the test certificates. Screenshots go to `web/e2e/screenshots/`. CI runs it in the
+job **client**.
+
+The same test runs against the real app and the **real mower**. Warning: lift the
+mower first, because the wheels and the blade run. Then set these variables and
+run `bun run e2e`:
+
+| Variable | Value |
+|---|---|
+| `E2E_URL` | `https://app.rmx.lt`. When it is set, nothing is simulated |
+| `E2E_USER`, `E2E_PASSWORD` | A login of the app |
+| `E2E_WIFI_UP`, `E2E_WIFI_DOWN` | Optional commands (PowerShell, or `sh` outside Windows) that join the Wi-Fi of the mower and go back to the internet. The test loads the page after `DOWN` and connects after `UP`. Without them, the computer must reach both at the same time, and the test of the lost Wi-Fi is skipped |
+
+`bun run e2e -t "laptop"` runs one size. The tests of one size share the page, so
+one test alone (`-t "laptop the blade"`) does not work.
+
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).
 
 The integration tests (`internal/integration/`: `harness_test.go`, then
 `app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`) start the real
 server on a random port; each test creates a fresh migrated database, and uses
-its own MQTT topic prefix, so they run in parallel. They cover the WebSocket
+its own MQTT topic prefix, so they run in parallel (`t.Parallel()`; all but the
+caster-settings test, which swaps the default logger to read the log). They cover the WebSocket
 ping, chunk transfer (a path file from the `paths` table and firmware images side by side, a path id that is not in the table, every chunk
 checked against the file's SHA-256, the three sets kept apart), the commands
 (an ack, the resend of a lost ack after 5 s with the same id, open commands
@@ -1357,7 +1592,7 @@ required checks; a `development` → `production` PR reuses their results, so
 `production` gets no CI run of its own.
 
 1. **go**: gofmt, `go vet`, staticcheck, `go test -race` (with the import rules), TS types up to date.
-2. **client** (the web app in `web/`; the job keeps its name, a required check): `bun install --frozen-lockfile`, eslint, tsc, `bun test`, build.
+2. **client** (the web app in `web/`; the job keeps its name, a required check): `bun install --frozen-lockfile`, eslint, tsc, `bun test`, build, the [browser test](#browser-test).
 3. **integration**: `compose.dev.yaml` up, integration tests.
 4. **image**: builds the Docker image (cached in the GitHub Actions cache), in
    parallel with 1–3. Never pushed.
@@ -1388,7 +1623,8 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 - Listens on **`0.0.0.0:8080`** (HTTP; TLS is Caddy's job). Publish no port;
   Caddy reaches it over the Docker network.
 - Runs as uid **65532** (distroless `nonroot`), no shell. Needs no volumes
-  unless `FIRMWARE_DIR` is set (see [Firmware over MQTT](#firmware-over-mqtt)).
+  unless `FIRMWARE_DIR` (see [Firmware over MQTT](#firmware-over-mqtt)) or
+  `DIRECT_CERT_DIR` is set. Mount both read-only. This uid must be able to read the files.
 - `HEALTHCHECK` built in (`/app/rmx-server healthcheck` → `GET /health`).
 - Stops cleanly on SIGTERM (closes WebSockets, publishes MQTT `offline`).
 - Memory: about 15 MB at idle; a login briefly needs ~20 MB more (Argon2, one at
@@ -1414,6 +1650,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `DB_MAX_CONNECTIONS` | no | `5` | |
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
 | `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectories `gateway/` and `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
+| `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the gateways to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`

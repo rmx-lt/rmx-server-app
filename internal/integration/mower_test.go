@@ -3,6 +3,8 @@
 // The mower domain: a simulated gateway publishes state, metric catalogues,
 // telemetry and events as wiki Mower-Protocol defines them, and the API shows
 // what the server stored.
+//
+// Covers: mower
 
 package integration
 
@@ -56,6 +58,18 @@ func indexJSON(rev int, parts ...string) string {
 		quoted[i] = fmt.Sprintf("%q", p)
 	}
 	return fmt.Sprintf(`{"revision": %d, "parts": [%s]}`, rev, strings.Join(quoted, ","))
+}
+
+// The certificate of the direct link needs a session; without DIRECT_CERT_DIR
+// there is none. The files themselves: internal/mower/cert_test.go.
+func TestDirectCertRoute(t *testing.T) {
+	t.Parallel()
+	a := startApp(t, newDatabase(t))
+	const path = "/api/devices/mower-01/direct-cert"
+	status, _, _ := a.req(a.anon, "GET", path, nil)
+	eq(t, status, 401)
+	status, _, _ = a.req(a.http, "GET", path, nil)
+	eq(t, status, 404)
 }
 
 func (a *testApp) device(name string) api.DeviceDetail {
@@ -124,6 +138,7 @@ func catalogueOf(d api.DeviceDetail, board api.Board) api.BoardCatalogue {
 }
 
 func TestMowerIngestEndToEnd(t *testing.T) {
+	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	if s := app.status(app.anon, "GET", "/api/devices", nil); s != 401 {
 		t.Fatalf("devices without a session: %d", s)
@@ -370,6 +385,7 @@ func (w *ws) nextResponse(requestID string) api.RpcResult {
 }
 
 func TestMowerCatalogueIsUsedOnlyWhenComplete(t *testing.T) {
+	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
@@ -445,6 +461,7 @@ func TestMowerCatalogueIsUsedOnlyWhenComplete(t *testing.T) {
 }
 
 func TestMowerEventsAreDeduplicatedByBootAndSeq(t *testing.T) {
+	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
@@ -478,6 +495,7 @@ func TestMowerEventsAreDeduplicatedByBootAndSeq(t *testing.T) {
 }
 
 func TestMowerAutopilotStateIsOutOfDateWhileTheGatewayIsNot(t *testing.T) {
+	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
@@ -504,6 +522,7 @@ func TestMowerAutopilotStateIsOutOfDateWhileTheGatewayIsNot(t *testing.T) {
 }
 
 func TestMowerBadMessagesAreDroppedAndTheServerKeepsGoing(t *testing.T) {
+	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()

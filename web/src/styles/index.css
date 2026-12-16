@@ -105,3 +105,22 @@ textarea,
 [role="alert"] {
     @apply select-text;
 }
+
+/* components/ui/RangeSlider.tsx: the slider parts have no utilities. The hit area is 44px high. */
+.range-slider {
+    @apply block h-11 w-full cursor-pointer appearance-none rounded-lg bg-transparent;
+}
+.range-slider::-webkit-slider-runnable-track {
+    @apply h-2 rounded-full;
+    background: linear-gradient(to right, var(--color-accent) var(--fill), var(--color-line-strong) var(--fill));
+}
+.range-slider::-webkit-slider-thumb {
+    @apply -mt-3 h-8 w-8 appearance-none rounded-full border-2 border-accent bg-surface shadow-sm;
+}
+.range-slider::-moz-range-track {
+    @apply h-2 rounded-full;
+    background: linear-gradient(to right, var(--color-accent) var(--fill), var(--color-line-strong) var(--fill));
+}
+.range-slider::-moz-range-thumb {
+    @apply box-border h-8 w-8 rounded-full border-2 border-accent bg-surface;
+}

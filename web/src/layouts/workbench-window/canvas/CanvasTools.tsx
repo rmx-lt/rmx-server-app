@@ -1,19 +1,14 @@
-import { CircleDot, CirclePause, CirclePlay, Gamepad2, LocateFixed, OctagonX, Play, Route, Rewind, Save, Scissors, SlidersHorizontal, Spline } from "lucide-react";
+import { CircleDot, CirclePause, CirclePlay, LocateFixed, Play, Route, Rewind, Save, Spline } from "lucide-react";
 import { ToolStrip, ToolStripButton, ToolStripSeparator } from "@/components/tool-strip/ToolStrip";
 import PlanTools from "@/features/canvas-editing/components/tool-strip/PlanTools";
 import { useModeStore } from "@/model/modeStore";
 
-// Drive and Mow are the shell only: every tool below is inert and says what it will do.
-// The behaviour comes with rmx-server-app#94 and #105 (drive) and #106 (mow).
+// Every tool below is inert and says what it will do. The behaviour comes with
+// rmx-server-app#105 (drive; driving itself is features/drive) and #106 (mow).
 
 function DriveTools() {
     return (
         <>
-            <ToolStripButton inert label="Driving control" note="drives the mower by hand" icon={Gamepad2} />
-            <ToolStripButton inert label="Mower mode" note="sets the mower's mode" icon={SlidersHorizontal} />
-            <ToolStripButton inert label="Blade" note="turns the blade on and off" icon={Scissors} />
-            <ToolStripButton inert label="Stop" note="stops the mower at once" icon={OctagonX} />
-            <ToolStripSeparator />
             <ToolStripButton inert label="Record border" note="records a border while you drive" icon={CircleDot} />
             <ToolStripButton inert label="Rewind" note="steps back along the recorded border" icon={Rewind} />
             <ToolStripButton inert label="Save as area" note="turns the recorded border into an area" icon={Save} />
