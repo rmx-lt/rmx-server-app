@@ -449,6 +449,7 @@ All routes need a session; every user sees every device.
 | `GET /api/devices/{name}` | `DeviceDetail`: both boards' `BoardState` (state as sent, `boot`, `protocol_supported`), `catalogues` (one per board: the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
 | `GET /api/devices/{name}/history?board=&metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
 | `GET /api/devices/{name}/events?limit=` | `DeviceEventList`, newest first (default 100, at most 1000) |
+| `GET /api/devices/{name}/direct-cert?after=` | `DirectCert`: the certificate of the direct link with its private key. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 
 `board` is `gateway` or `autopilot`, because both can have a metric of the same
 name (`system.cpu`). A metric name in a family (`usage.mqtt.up.autopilot/telemetry`)
@@ -1016,6 +1017,7 @@ part in it. The code is in `web/src/data/mower/`:
 | `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events |
 | `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link` |
 | `steering.ts` | Joystick position and maximum speed to a setpoint |
+| `certificate.ts` | Brings the mower a newer certificate, in parts |
 
 The channel through the server
 ([rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94))
@@ -1068,7 +1070,8 @@ covers the canvas. On a laptop it is a card over the top of the canvas.
 - **Start, then joystick.** Letting go stops the wheels, and the blade keeps its
   state. On a keyboard the arrow keys or W, A, S, D steer, and Space stops.
 - **Sliders:** the maximum speed (0 to 1.5 m/s) and the blade speed (0 to
-  3,000 RPM). The browser keeps both (`localStorage`, key `rmx:drive`).
+  3,000 RPM). The browser keeps both (`localStorage`, key `rmx:drive`), with the
+  chosen mower and the end date of each mower's certificate.
 - **Blade:** hold the button for 1 s to start it, tap it to stop it.
 - **Stop** is always on the screen. When a panel or the settings cover the
   screen, the app stops the mower.
@@ -1080,6 +1083,39 @@ The page does not set `viewport-fit=cover`, so the browser keeps it inside the
 safe areas of the phone. The server sends no content security policy and no
 `Permissions-Policy`. If one is added, it must allow `wss://*.direct.rmx.lt`, the wake
 lock and the local network access.
+
+### The certificate of the direct link
+
+The certificate of `<mower>.direct.rmx.lt` ends after some weeks, and the mower
+has no way to renew it. The infra stack renews it and puts the files on the
+server. The app carries them to the mower
+([Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17.6). The user does
+nothing for it.
+
+**Server** (`internal/mower/cert.go`). `GET /api/devices/{name}/direct-cert`
+needs a session. It reads `<DIRECT_CERT_DIR>/<name>/fullchain.pem` and
+`privkey.pem` at each request, because the files change while the server runs.
+
+- `after` is the end date of the certificate on the mower (Unix time). When the
+  server has none that ends later, it answers 204. So the private key leaves the
+  server only when the mower needs it.
+- 200 has `cert_until` and `pem`: the private key, the certificate of the mower,
+  then the intermediate ones.
+- 404: no directory is set, or the mower has no files.
+- 500: the key does not fit the certificate, or a file is not readable. This can
+  occur for a moment while the infra stack replaces the files.
+- Every answer has `Cache-Control: no-store`. The key is in no log and no error.
+
+**App.** It asks the server once for each connection, when the mower is in
+`idle` or `fault`, and sends the text in parts of 2,048 characters. If the mower
+leaves these modes before the last part, the app tries again when the mower stands.
+The next connection uses the new certificate. The app never stores the key.
+
+- The app says nothing when it works. When the certificate has less than 14 days
+  left and the app could not replace it, the screen shows the end date.
+- When there is no connection, and the last known certificate ended or the
+  app never connected to this mower, the steps name the USB command `cert`. With
+  it, the user stores a certificate by hand.
 
 ## Repository layout
 
@@ -1443,6 +1479,7 @@ curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
 curl -X POST "http://localhost:3000/sim?fault=motor_stall"
 curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
 curl -X POST "http://localhost:3000/sim?battery=12"
+curl -X POST "http://localhost:3000/sim?certDays=5"     # its certificate ends in 5 days
 ```
 
 Stop the stack with `docker compose -f compose.dev.yaml down` (add `-v` to
@@ -1484,7 +1521,8 @@ sizes: a phone upright, a phone on its side (both with touch, also two fingers)
 and a laptop with a mouse and a keyboard. Bun drives the browser itself
 (`Bun.WebView`), so the test needs no package. It starts the web dev server with
 its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
-It needs no Docker. Screenshots go to `web/e2e/screenshots/`. CI runs it in the
+It needs no Docker. It needs `openssl` (on Windows, the one of Git), which makes
+the test certificates. Screenshots go to `web/e2e/screenshots/`. CI runs it in the
 job **client**.
 
 The same test runs against the real app and the **real mower**. Warning: lift the
@@ -1585,7 +1623,8 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 - Listens on **`0.0.0.0:8080`** (HTTP; TLS is Caddy's job). Publish no port;
   Caddy reaches it over the Docker network.
 - Runs as uid **65532** (distroless `nonroot`), no shell. Needs no volumes
-  unless `FIRMWARE_DIR` is set (see [Firmware over MQTT](#firmware-over-mqtt)).
+  unless `FIRMWARE_DIR` (see [Firmware over MQTT](#firmware-over-mqtt)) or
+  `DIRECT_CERT_DIR` is set. Mount both read-only. This uid must be able to read the files.
 - `HEALTHCHECK` built in (`/app/rmx-server healthcheck` → `GET /health`).
 - Stops cleanly on SIGTERM (closes WebSockets, publishes MQTT `offline`).
 - Memory: about 15 MB at idle; a login briefly needs ~20 MB more (Argon2, one at
@@ -1611,6 +1650,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `DB_MAX_CONNECTIONS` | no | `5` | |
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
 | `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectories `gateway/` and `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
+| `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the gateways to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`

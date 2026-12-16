@@ -110,6 +110,7 @@ var Structs = []reflect.Type{
 	reflect.TypeFor[SettingValue](),
 	reflect.TypeFor[DeviceSummary](),
 	reflect.TypeFor[DeviceList](),
+	reflect.TypeFor[DirectCert](),
 	reflect.TypeFor[BoardState](),
 	reflect.TypeFor[CatalogueMetric](),
 	reflect.TypeFor[CataloguePart](),

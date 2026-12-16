@@ -75,7 +75,7 @@ function sendableCode(code: number): number {
 
 const mower = new SimMower();
 
-/** GET: what the simulated mower does. POST ?fault=, ?wifi=down|silent|up, ?battery=, ?server=start: provokes it. */
+/** GET: what the simulated mower does. POST ?fault=, ?wifi=down|silent|up, ?battery=, ?server=start, ?certDays=: provokes it. */
 function sim(req: Request): Response {
   if (req.method === "POST") {
     const p = new URL(req.url).searchParams;
@@ -85,6 +85,7 @@ function sim(req: Request): Response {
     if (wifi === "up") mower.wifiUp();
     else if (wifi) mower.wifiDown(wifi === "silent");
     if (p.has("battery")) mower.battery = Number(p.get("battery"));
+    if (p.has("certDays")) mower.cert = { ...mower.cert, until: Math.floor(Date.now() / 1000) + Number(p.get("certDays")) * 86400 };
     if (p.get("server") === "start") mower.serverStarts();
   }
   return Response.json(mower.snapshot());

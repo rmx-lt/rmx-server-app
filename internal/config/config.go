@@ -35,6 +35,10 @@ type Config struct {
 	// over MQTT, in the subdirectories "gateway" and "autopilot". Empty means
 	// no firmware is served.
 	FirmwareDir string
+	// DirectCertDir is DIRECT_CERT_DIR: the certificates of the mowers' direct
+	// links, as <mower>/fullchain.pem and <mower>/privkey.pem. Empty means the
+	// app brings the mowers no new certificates.
+	DirectCertDir string
 	// NTRIP is the correction caster the gateways use (NTRIP_* variables).
 	// The zero value means none is configured.
 	NTRIP NTRIP
@@ -137,8 +141,9 @@ func FromLookup(lookup func(string) (string, bool)) (*Config, error) {
 			ClientID:    "rmx-server",
 			TopicPrefix: "mower",
 		},
-		StaticDir:   get("STATIC_DIR"),
-		FirmwareDir: strings.TrimSpace(get("FIRMWARE_DIR")),
+		StaticDir:     get("STATIC_DIR"),
+		FirmwareDir:   strings.TrimSpace(get("FIRMWARE_DIR")),
+		DirectCertDir: strings.TrimSpace(get("DIRECT_CERT_DIR")),
 	}
 	if v := get("BIND_ADDR"); v != "" {
 		if _, err := netip.ParseAddrPort(strings.TrimSpace(v)); err != nil {

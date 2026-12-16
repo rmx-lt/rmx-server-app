@@ -59,6 +59,7 @@ func TestProtectedRoutes(t *testing.T) {
 		"GET /api/devices/{name}",
 		"GET /api/devices/{name}/commands",
 		"GET /api/devices/{name}/commands/{id}",
+		"GET /api/devices/{name}/direct-cert",
 		"GET /api/devices/{name}/events",
 		"GET /api/devices/{name}/history",
 		"GET /api/devices/{name}/monitor",

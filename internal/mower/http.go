@@ -23,6 +23,7 @@ func (s *Service) Routes(r *httpx.Router) {
 	p.HandleFunc("GET /api/devices/{name}/commands", s.handleCommands)
 	p.HandleFunc("GET /api/devices/{name}/commands/{id}", s.handleCommand)
 	p.HandleFunc("GET /api/devices/{name}/monitor", s.handleMonitor)
+	p.HandleFunc("GET /api/devices/{name}/direct-cert", s.handleDirectCert)
 	p.HandleFunc("GET /api/ntrip", s.handleNTRIP)
 }
 

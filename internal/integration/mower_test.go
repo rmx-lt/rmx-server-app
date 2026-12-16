@@ -60,6 +60,18 @@ func indexJSON(rev int, parts ...string) string {
 	return fmt.Sprintf(`{"revision": %d, "parts": [%s]}`, rev, strings.Join(quoted, ","))
 }
 
+// The certificate of the direct link needs a session; without DIRECT_CERT_DIR
+// there is none. The files themselves: internal/mower/cert_test.go.
+func TestDirectCertRoute(t *testing.T) {
+	t.Parallel()
+	a := startApp(t, newDatabase(t))
+	const path = "/api/devices/mower-01/direct-cert"
+	status, _, _ := a.req(a.anon, "GET", path, nil)
+	eq(t, status, 401)
+	status, _, _ = a.req(a.http, "GET", path, nil)
+	eq(t, status, 404)
+}
+
 func (a *testApp) device(name string) api.DeviceDetail {
 	a.t.Helper()
 	status, _, body := a.req(a.http, "GET", "/api/devices/"+name, nil)

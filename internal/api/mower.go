@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -243,3 +245,21 @@ type MsgTelemetry struct {
 	Boot   int64         `json:"boot"`
 	Values []MetricValue `json:"values"`
 }
+
+// DirectCert is the certificate of a mower's direct link with its private key
+// (wiki Mower-Protocol §17.6). Never log or store it.
+type DirectCert struct {
+	// When the certificate ends, Unix time.
+	CertUntil int64 `json:"cert_until"`
+	// PEM: the private key, the mower's certificate, the intermediate ones.
+	PEM string `json:"pem"`
+}
+
+// String hides the key, so a stray %v or %+v does not print it.
+func (c DirectCert) String() string { return fmt.Sprintf("certificate until %d", c.CertUntil) }
+
+// GoString is String for %#v.
+func (c DirectCert) GoString() string { return c.String() }
+
+// LogValue is what slog prints.
+func (c DirectCert) LogValue() slog.Value { return slog.StringValue(c.String()) }

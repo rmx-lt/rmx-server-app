@@ -75,6 +75,7 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	mower.Register(mq, mowerSvc)
 	mowerSvc.Connect(mq)
 	mowerSvc.SetNTRIP(cfg.NTRIP, cfg.MQTT.Password)
+	mowerSvc.SetDirectCertDir(cfg.DirectCertDir)
 	static, closeStatic := openStatic(cfg.StaticDir)
 	defer closeStatic()
 

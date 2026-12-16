@@ -55,6 +55,8 @@ type Service struct {
 	mon   monitors
 	drv   driving
 	ntrip *ntripSync
+	// certDir holds the certificates of the direct links (cert.go).
+	certDir string
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }

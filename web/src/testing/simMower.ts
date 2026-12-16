@@ -70,6 +70,8 @@ export class SimMower {
     bladeTarget = 0;
     bladeRpm = 0;
     cert: SimCert;
+    /** The end of the certificate that the open link used: a new one counts from the next connection. */
+    linkCertUntil: number | null = null;
     /** Every command that arrived, without the data of a certificate. */
     commands: Json[] = [];
     setpoints = 0;
@@ -112,6 +114,7 @@ export class SimMower {
             older.close(4001, "replaced");
         }
         this.client = socket;
+        this.linkCertUntil = this.cert.until;
         this.lastHeard = performance.now();
         this.send("state", this.state());
     }
@@ -423,7 +426,7 @@ export class SimMower {
     /** Everything a test wants to look at. */
     snapshot() {
         const { mode, control, left, right, bladeOn, bladeTarget, bladeRpm, limits, commands, setpoints } = this;
-        return { mode, control, left, right, bladeOn, bladeTarget, bladeRpm, limits, commands, setpoints, certUntil: this.cert.until, connected: this.client !== null };
+        return { mode, control, left, right, bladeOn, bladeTarget, bladeRpm, limits, commands, setpoints, certUntil: this.cert.until, linkCertUntil: this.linkCertUntil, connected: this.client !== null };
     }
 }
 
