@@ -23,8 +23,8 @@ describe("the remembered settings", () => {
     });
 
     test("come back, and junk gives the defaults", () => {
-        const defaults = { mower: "mower-01", maxSpeed: 0.3, bladeRpm: 1500 };
-        const own = { mower: "mower-02", maxSpeed: 1.5, bladeRpm: 0 };
+        const defaults = { mower: "mower-01", maxSpeed: 0.3, bladeRpm: 1500, certUntil: {} };
+        const own = { mower: "mower-02", maxSpeed: 1.5, bladeRpm: 0, certUntil: { "mower-02": 1802426000 } };
         expect(stored(JSON.stringify(own))).toEqual(own);
         for (const junk of [null, "null", "{", "7", '{"mower":"evil.example/","maxSpeed":9,"bladeRpm":"fast"}']) expect(stored(junk)).toEqual(defaults);
     });

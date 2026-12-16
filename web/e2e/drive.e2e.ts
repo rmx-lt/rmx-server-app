@@ -6,6 +6,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { makeCert } from "../src/testing/testCert";
 import { serveBackend } from "./backend";
 import { Browser, sleep, until, type Size } from "./browser";
 
@@ -28,7 +29,7 @@ let devServer: Bun.Subprocess | null = null;
 let url = REAL ?? "";
 
 /** A setting of the simulated mower, or what it does now. */
-async function sim(change?: string): Promise<{ mode: string; left: number; right: number; bladeOn: boolean; commands: { cmd: string }[]; setpoints: number }> {
+async function sim(change?: string): Promise<{ mode: string; left: number; right: number; certUntil: number; linkCertUntil: number }> {
     const res = await fetch(`${url}/sim${change ? `?${change}` : ""}`, { method: change ? "POST" : "GET" });
     return (await res.json()) as Awaited<ReturnType<typeof sim>>;
 }
@@ -59,7 +60,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
     devServer?.kill();
-    await backend?.stop(true);
+    await backend?.stop();
 });
 
 for (const size of SIZES) {
@@ -311,6 +312,30 @@ for (const size of SIZES) {
             await page.tap("Stop");
             await page.ready("Start");
         });
+
+        test.skipIf(!!REAL)("the mower gets its new certificate without a word", async () => {
+            const reconnect = async () => {
+                await wifi("down");
+                await until("lost", async () => (await page.text()).includes("Not connected"));
+                await wifi("up");
+                await connected();
+            };
+            await sim("certDays=5");
+            await reconnect(); // the server has none
+            await until("the warning", async () => (await page.text()).includes("The certificate of the mower ends on"));
+            await page.ready("Stop");
+            await shot("certificate");
+
+            const fresh = (backend!.direct.cert = await makeCert(60));
+            await reconnect();
+            await until("the new one", async () => (await sim()).certUntil === fresh.cert_until);
+            expect(await page.text()).not.toContain("certificate");
+            await reconnect();
+            expect((await sim()).linkCertUntil).toBe(fresh.cert_until);
+            // The key stays nowhere in the browser.
+            expect(await page.evaluate<string>("JSON.stringify([{ ...localStorage }, { ...sessionStorage }])")).not.toContain("KEY");
+            backend!.direct.cert = null;
+        }, 60_000);
 
         test("the sliders keep their values after a reload", async () => {
             await load();

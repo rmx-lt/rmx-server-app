@@ -41,7 +41,7 @@ function useCovered(): boolean {
 
 function Controls({ mower }: { mower: string }) {
     const control = useMowerControl(mower);
-    const { link, state, metrics, driving, stick, message } = useStore(control.store);
+    const { link, state, metrics, driving, stick, message, certEnds } = useStore(control.store);
     const maxSpeed = useDriveSettingsStore((s) => s.maxSpeed);
     const bladeRpm = useDriveSettingsStore((s) => s.bladeRpm);
     const covered = useCovered();
@@ -51,6 +51,10 @@ function Controls({ mower }: { mower: string }) {
     useEffect(() => {
         if (covered) control.stopOwn();
     }, [control, covered]);
+    const certUntil = state?.cert_until;
+    useEffect(() => {
+        if (certUntil) useDriveSettingsStore.setState((s) => ({ certUntil: { ...s.certUntil, [mower]: certUntil } }));
+    }, [mower, certUntil]);
     useWakeLock(driving);
     useDriveKeys(
         !covered,
@@ -86,6 +90,12 @@ function Controls({ mower }: { mower: string }) {
                             Clear fault
                         </PressButton>
                     </div>
+                )}
+                {certEnds !== null && (
+                    <p role="alert" className="text-sm text-warn">
+                        The certificate of the mower ends on {new Date(certEnds * 1000).toLocaleDateString()}, and the app could not replace it. Without it, the app can't connect. Turn on mobile data
+                        and open this screen again.
+                    </p>
                 )}
                 {message && (
                     <p role="alert" className="text-sm text-danger">

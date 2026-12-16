@@ -32,7 +32,7 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.BindAddr != "0.0.0.0:8080" || c.MQTT.Port != 1883 || c.MQTT.ClientID != "rmx-server" ||
 		c.MQTT.TopicPrefix != "mower" || c.DBMaxConnections != 5 || c.StaticDir != "" ||
-		c.FirmwareDir != "" || c.NTRIP.Configured() ||
+		c.FirmwareDir != "" || c.DirectCertDir != "" || c.NTRIP.Configured() ||
 		!slices.Equal(c.AllowedOrigins, []string{"https://app.rmx.lt"}) {
 		t.Fatalf("%+v", c)
 	}

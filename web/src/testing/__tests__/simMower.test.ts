@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { serveSimMower, SimMower, type SimSocket } from "@/testing/simMower";
+import { makeCert } from "@/testing/testCert";
 
 // The simulated mower against wiki Mower-Protocol 0.4, §17 and the sections it names.
 
@@ -162,4 +163,28 @@ test("only /link, and only for the app's origin", async () => {
     expect(await get("/")).toBe(404);
     expect(await get("/link", { origin: "https://evil.example" })).toBe(403);
     await server.stop(true);
+});
+
+test("a certificate comes in order, whole, for this mower, and not while it drives", async () => {
+    const { pem, cert_until } = await makeCert(30);
+    const other = await makeCert(30);
+    const cert = (part: unknown, parts: unknown, data: unknown) => client.cmd({ cmd: "cert", part, parts, data });
+    for (const [part, parts, data] of [[0, 1, "x"], [1, 9, "x"], [2, 1, "x"], [1, 1, ""], [1, 1, "x".repeat(2049)], [1, 1, "ą"], [2, 2, "x"]]) expect(cert(part, parts, data).error).toBe("bad_request");
+    expect(cert(1, 1, "no certificate").error).toBe("bad_cert");
+    const key = other.pem.slice(0, other.pem.indexOf("-----BEGIN CERTIFICATE"));
+    expect(cert(1, 1, key + pem.slice(pem.indexOf("-----BEGIN CERTIFICATE")))).toMatchObject({ error: "bad_cert", message: "The key does not fit the certificate" });
+
+    const half = pem.length >> 1;
+    expect(cert(1, 2, pem.slice(0, half)).result).toEqual({ part: 1 });
+    client.cmd({ cmd: "manual_start" });
+    expect(cert(2, 2, pem.slice(half)).error).toBe("wrong_mode");
+    client.cmd({ cmd: "stop" });
+    expect(cert(1, 2, pem.slice(0, half)).result).toEqual({ part: 1 });
+    expect(cert(2, 2, pem.slice(half)).result).toEqual({ cert_until });
+    expect(client.state.cert_until).toBe(cert_until);
+
+    // Parts do not outlive the link.
+    cert(1, 2, pem.slice(0, half));
+    const second = new Client(mower);
+    expect(second.cmd({ cmd: "cert", part: 2, parts: 2, data: pem.slice(half) }).error).toBe("bad_request");
 });

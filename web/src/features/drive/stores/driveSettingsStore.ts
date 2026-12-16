@@ -12,6 +12,8 @@ interface DriveSettings {
     mower: string;
     maxSpeed: number;
     bladeRpm: number;
+    /** When the certificate of each mower ends, as it said the last time. Unix time. */
+    certUntil: Record<string, number>;
 }
 
 const within = (v: unknown, max: number, fallback: number) => (typeof v === "number" && v >= 0 && v <= max ? v : fallback);
@@ -29,6 +31,7 @@ export function readDriveSettings(): DriveSettings {
         mower: typeof v.mower === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(v.mower) ? v.mower : DEFAULT_MOWER,
         maxSpeed: within(v.maxSpeed, MAX_SPEED, 0.3),
         bladeRpm: within(v.bladeRpm, MAX_BLADE_RPM, 1500),
+        certUntil: typeof v.certUntil === "object" && v.certUntil !== null ? (v.certUntil as Record<string, number>) : {},
     };
 }
 

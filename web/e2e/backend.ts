@@ -7,11 +7,13 @@
 const MAP = { id: 1, name: "Garden", revision: 1, updated_at: "2026-12-01T10:00:00Z" };
 
 export function serveBackend() {
+    /** What the server has for the mower's link; a test puts one here. */
+    const direct: { cert: { cert_until: number; pem: string } | null } = { cert: null };
     let loggedIn = false;
     const settings = new Map<string, unknown>();
     const none = (status: number) => new Response(null, { status });
     const session = (answer: () => Response) => () => (loggedIn ? answer() : Response.json({ code: "unauthorized", message: "no session" }, { status: 401 }));
-    return Bun.serve({
+    const server = Bun.serve({
         port: 0,
         routes: {
             "/api/auth/login": () => {
@@ -28,8 +30,13 @@ export function serveBackend() {
             },
             // The mower was never online at the server.
             "/api/devices": session(() => Response.json({ devices: [] })),
+            "/api/devices/mower-01/direct-cert": (req) => {
+                if (!loggedIn || !direct.cert) return Response.json({ code: "not_found", message: "no certificate for this mower" }, { status: 404 });
+                return direct.cert.cert_until > Number(new URL(req.url).searchParams.get("after")) ? Response.json(direct.cert) : none(204);
+            },
         },
         fetch: (req, server) => (new URL(req.url).pathname === "/ws" && server.upgrade(req) ? undefined : none(404)),
         websocket: { message() {} },
     });
+    return { port: server.port, direct, stop: () => server.stop(true) };
 }
