@@ -57,7 +57,8 @@ export const useUiShellStore = create<UiShellState>()((set) => ({
             // Not remembered; the default width applies next time.
         }
     },
-    sideOpen: wide(768),
+    // Not on a phone on its side, which is wide but low.
+    sideOpen: wide(768) && matchMedia("(min-height: 500px)").matches,
     rightOpen: wide(1024),
     rightTab: "details",
     settingsOpen: false,

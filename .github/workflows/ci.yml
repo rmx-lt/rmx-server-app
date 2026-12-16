@@ -74,6 +74,13 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run build
+      # The driving screen in the runner's Chrome, with the simulated mower.
+      - run: bun run e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-screenshots
+          path: web/e2e/screenshots
 
   integration:
     name: Integration tests (TimescaleDB + Mosquitto)

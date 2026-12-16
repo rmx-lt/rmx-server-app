@@ -1,10 +1,13 @@
 import CanvasEditor from "@/features/canvas-editing/components/canvas-editor/CanvasEditor";
 import CanvasViewControls from "@/features/canvas-editing/components/tool-strip/CanvasViewControls";
+import DriveScreen from "@/features/drive/components/DriveScreen";
+import { useModeStore } from "@/model/modeStore";
 import CanvasMapControls from "./CanvasMapControls";
 import CanvasTools from "./CanvasTools";
 
-/** The canvas fills the middle; the tools and the view controls float over it. */
+/** The canvas fills the middle; the tools and the view controls float over it. In Drive mode the driving screen covers it, or on a laptop the top of it. */
 export default function CanvasArea() {
+    const driving = useModeStore((s) => s.mode === "drive");
     return (
         <main className="relative min-h-0 flex-1 overflow-hidden">
             <CanvasEditor />
@@ -14,6 +17,7 @@ export default function CanvasArea() {
                 <CanvasViewControls />
                 <CanvasMapControls />
             </div>
+            {driving && <DriveScreen />}
         </main>
     );
 }

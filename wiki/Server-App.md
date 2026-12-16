@@ -990,14 +990,13 @@ whether the session still exists and shows the login form if not.
   |---|---|---|
   | Mow | plan job, start, pause, resume, go to point, follow path | areas, job path, progress, mower |
   | Plan | select (S), mowing area (Z), no-go area (O), delete (D), undo (Ctrl+Z), redo (Ctrl+Y) | areas |
-  | Drive | driving control, mower mode, blade, stop, record border, rewind, save as area | areas, mower, draft border |
+  | Drive | record border, rewind, save as area; the [driving screen](#the-driving-screen) lies over the canvas | areas, mower, draft border |
 
   Plan works fully; the tools and their shortcuts work in Plan mode only, and
-  leaving Plan puts the active tool away. Drive and Mow are the shell only:
-  their tools are inert (they stay in the Tab order and say in a tooltip what
+  leaving Plan puts the active tool away. Drive has the driving screen. The other tools of Drive and all of Mow are the shell only:
+  they are inert (they stay in the Tab order and say in a tooltip what
   they will do) and their layers have nothing to draw yet. The behaviour comes
-  with [rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94),
-  [#105](https://github.com/rmx-lt/rmx-server-app/issues/105) and
+  with [#105](https://github.com/rmx-lt/rmx-server-app/issues/105) and
   [#106](https://github.com/rmx-lt/rmx-server-app/issues/106).
 - **No algorithm providers.** The client does not connect to external algorithm
   providers: there is no provider, compute, debug, benchmark or performance
@@ -1056,6 +1055,31 @@ the slider: at the start, and 0.4 s after the slider rests. A limit of 0 means
 **Blade speed.** While the slider moves, the app sends one `blade` command at a
 time, at least 0.2 s apart, and always the last value. After the blade went off
 for any reason, the slider does not start it.
+
+### The driving screen
+
+The Drive mode shows it (`web/src/features/drive/`). On a phone and a tablet it
+covers the canvas. On a laptop it is a card over the top of the canvas.
+
+- **Connection line:** connected or not, and the mode of the mower. While there is
+  no connection, it shows the steps to connect.
+- **Which mower:** `mower-01`, unless the user chose another one. The choice
+  appears with the steps when the server knows more mowers. It needs no server.
+- **Start, then joystick.** Letting go stops the wheels, and the blade keeps its
+  state. On a keyboard the arrow keys or W, A, S, D steer, and Space stops.
+- **Sliders:** the maximum speed (0 to 1.5 m/s) and the blade speed (0 to
+  3,000 RPM). The browser keeps both (`localStorage`, key `rmx:drive`).
+- **Blade:** hold the button for 1 s to start it, tap it to stop it.
+- **Stop** is always on the screen. When a panel or the settings cover the
+  screen, the app stops the mower.
+- The buttons act when the finger goes down, because a phone makes no click for
+  a second finger while the first one holds the joystick.
+- The screen of the phone stays on while the user drives.
+
+The page does not set `viewport-fit=cover`, so the browser keeps it inside the
+safe areas of the phone. The server sends no content security policy and no
+`Permissions-Policy`. If one is added, it must allow `wss://*.direct.rmx.lt`, the wake
+lock and the local network access.
 
 ## Repository layout
 
@@ -1453,6 +1477,29 @@ Then open <http://localhost:8080/>.
 interface, over a real WebSocket (`web/src/data/mower/__tests__/`): a lost link,
 a hidden page, a second device, rejected commands, the blade and the speed limits.
 
+### Browser test
+
+`bun run e2e` (in `web/`) uses the driving screen in the installed Chrome at three
+sizes: a phone upright, a phone on its side (both with touch, also two fingers)
+and a laptop with a mouse and a keyboard. Bun drives the browser itself
+(`Bun.WebView`), so the test needs no package. It starts the web dev server with
+its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
+It needs no Docker. Screenshots go to `web/e2e/screenshots/`. CI runs it in the
+job **client**.
+
+The same test runs against the real app and the **real mower**. Warning: lift the
+mower first, because the wheels and the blade run. Then set these variables and
+run `bun run e2e`:
+
+| Variable | Value |
+|---|---|
+| `E2E_URL` | `https://app.rmx.lt`. When it is set, nothing is simulated |
+| `E2E_USER`, `E2E_PASSWORD` | A login of the app |
+| `E2E_WIFI_UP`, `E2E_WIFI_DOWN` | Optional commands (PowerShell, or `sh` outside Windows) that join the Wi-Fi of the mower and go back to the internet. The test loads the page after `DOWN` and connects after `UP`. Without them, the computer must reach both at the same time, and the test of the lost Wi-Fi is skipped |
+
+`bun run e2e -t "laptop"` runs one size. The tests of one size share the page, so
+one test alone (`-t "laptop the blade"`) does not work.
+
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).
 
@@ -1507,7 +1554,7 @@ required checks; a `development` → `production` PR reuses their results, so
 `production` gets no CI run of its own.
 
 1. **go**: gofmt, `go vet`, staticcheck, `go test -race` (with the import rules), TS types up to date.
-2. **client** (the web app in `web/`; the job keeps its name, a required check): `bun install --frozen-lockfile`, eslint, tsc, `bun test`, build.
+2. **client** (the web app in `web/`; the job keeps its name, a required check): `bun install --frozen-lockfile`, eslint, tsc, `bun test`, build, the [browser test](#browser-test).
 3. **integration**: `compose.dev.yaml` up, integration tests.
 4. **image**: builds the Docker image (cached in the GitHub Actions cache), in
    parallel with 1–3. Never pushed.
