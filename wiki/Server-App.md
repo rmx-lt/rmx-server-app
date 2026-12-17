@@ -1429,8 +1429,8 @@ still counts and relays the autopilot's topics as it would.
 | `link down` / `link up` | the gateway is cut off from the server: `gateway/status` `offline`, nothing sent or received, reliable messages held; after 10 s the autopilot treats the link as lost |
 | `board-link down` / `up` | the UART between the boards is cut: `autopilot_link` goes `down` after 3 s, commands to the autopilot are lost, and the autopilot loses the server link |
 | `fix none`, `single`, `dgps`, `rtk_float`, `rtk_fixed` | fix loss: a path pauses after 3 s, recording takes no points below `rtk_float` |
-| `fault motor_stall`, `blade_stall`, `battery_low`, `internal`, or `fault none` | the autopilot detects a fault; `clear_fault` fails while the cause is there |
-| `battery <pct>` | sets the battery level (the warning event at 15, the `battery_low` fault at 8) |
+| `fault motor_stall`, `blade_stall`, `internal`, or `fault none` | the autopilot detects a fault; `clear_fault` fails while the cause is there |
+| `battery <pct>` | sets the battery level; it never blocks the mower |
 | `signal <dBm>` | the modem's signal; an `ota` below -105 is refused with `low_signal` |
 | `ota-rollback on` | the next update does not confirm: the old image runs again, final ack `rolled_back` |
 | `ntrip ok` or `error` | the NTRIP client's state |

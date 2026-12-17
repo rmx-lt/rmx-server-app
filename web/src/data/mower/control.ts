@@ -190,8 +190,6 @@ export class MowerControl {
         if (event.event === "drive_timeout" && this.bladeWanted) {
             this.bladeWanted = false;
             this.store.setState({ message: "The connection was too slow, so the mower switched the blade off." });
-        } else if (event.event === "battery_low") {
-            this.store.setState({ message: "The battery is low." });
         }
     }
 

@@ -410,7 +410,7 @@ export class SimMower {
 
     private metrics(): Json {
         return {
-            "battery.v": 21 + this.battery * 0.05,
+            "battery.v": 11.8 + this.battery * 0.009,
             "battery.pct": this.battery,
             "drive.left.speed": this.left,
             "drive.right.speed": this.right,
