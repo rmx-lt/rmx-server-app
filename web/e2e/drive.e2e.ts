@@ -80,7 +80,8 @@ for (const size of SIZES) {
         /** Opens the app like a person, up to the Drive mode. The page needs the internet, so the mower's Wi-Fi comes after it. */
         async function load(): Promise<void> {
             await wifi("down");
-            await page.goto(url);
+            // Chrome can notice the change of the network late, and then it ends the load.
+            await until("the page", () => page.goto(url).then(() => true, () => false), CONNECT_MS);
             const on = async (text: string) => (await page.text()).includes(text);
             await until("the login or the app", async () => (await page.find("Password")) !== null || (await on("Server:")));
             if (await page.find("Password")) {
