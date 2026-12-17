@@ -132,7 +132,7 @@ func (m *mower) setMQTT(up bool) {
 //	link up|down        down: the gateway is away from the server (offline, nothing sent or received)
 //	board-link up|down  down: the UART between the boards is cut
 //	fix <name>          none, single, dgps, rtk_float or rtk_fixed
-//	fault <code>|none   a cause the autopilot detects: motor_stall, blade_stall, battery_low, internal
+//	fault <code>|none   a cause the autopilot detects: motor_stall, blade_stall, internal
 //	battery <pct>       set the battery level
 //	signal <dBm>        the modem's signal; below -105 an ota is refused with low_signal
 //	ota-rollback on|off the next update does not confirm and is rolled back

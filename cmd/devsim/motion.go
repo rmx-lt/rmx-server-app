@@ -108,11 +108,11 @@ func (a *autopilot) step(now time.Time) {
 	a.stepLink(now)
 	a.stepFix(now)
 	if a.mode != "fault" {
-		if cause := a.faultCause(); cause != "" {
+		if cause := a.sw.fault; cause != "" {
 			a.enterFault(cause, now)
 		}
 	}
-	a.stepBattery(now, dt)
+	a.stepBattery(dt)
 
 	// Live driving: no valid setpoint for 0.5 s stops the machine (§9).
 	if a.driving && now.Sub(a.lastDriveAt) >= driveTimeout {
@@ -215,16 +215,9 @@ func (a *autopilot) stepFix(now time.Time) {
 	}
 }
 
-func (a *autopilot) stepBattery(now time.Time, dt float64) {
+func (a *autopilot) stepBattery(dt float64) {
 	power := a.current() * a.voltage()
 	a.battery = clamp(a.battery-power*dt/(capacityWh*3600)*100, 0, 100)
-	if a.battery <= batteryWarn && !a.batteryWarned {
-		a.batteryWarned = true
-		a.event("battery_low", map[string]any{"v": roundTo(a.voltage(), 2)})
-	}
-	if a.battery > batteryWarn+5 {
-		a.batteryWarned = false
-	}
 }
 
 func (a *autopilot) current() float64 {
