@@ -18,12 +18,11 @@ import (
 // motion.go. Everything runs from step(now), so tests drive it with a fake
 // clock.
 
-var faultCodes = []string{"motor_stall", "blade_stall", "battery_low", "internal"}
+var faultCodes = []string{"motor_stall", "blade_stall", "internal"}
 
 var faultMessages = map[string]string{
 	"motor_stall": "A wheel does not turn",
 	"blade_stall": "The blade does not turn",
-	"battery_low": "The battery is below its critical level",
 	"internal":    "Internal error",
 }
 
@@ -50,8 +49,6 @@ type apState struct {
 const (
 	driveTimeout  = 500 * time.Millisecond
 	driveMaxAge   = time.Second
-	batteryWarn   = 15.0
-	batteryCrit   = 8.0
 	heartbeatDead = 3 * time.Second
 )
 
@@ -133,9 +130,8 @@ type autopilot struct {
 	lastStep      time.Time
 
 	// fix and faults
-	prevRTK       bool
-	fixLostAt     time.Time
-	batteryWarned bool
+	prevRTK   bool
+	fixLostAt time.Time
 
 	long *longCmd // the running long-running command
 	path *pathRun
@@ -174,7 +170,7 @@ func (a *autopilot) startUp(now time.Time, reason string) {
 	a.haveSeq, a.driving, a.tgtV, a.tgtW = false, false, 0, 0
 	a.speed, a.omega, a.vl, a.vr, a.blade, a.bladeRPM = 0, 0, 0, 0, false, 0
 	a.long, a.path, a.rec, a.ota = nil, nil, nil, nil
-	a.fixLostAt, a.batteryWarned = time.Time{}, false
+	a.fixLostAt = time.Time{}
 	a.prevRTK = a.fixLevel() == 4
 	a.tele = map[string]time.Time{}
 	a.pathDL.cancel()
@@ -356,7 +352,7 @@ func (a *autopilot) onCommand(payload []byte, now time.Time) {
 		}
 		r.done(env, nil)
 	case "clear_fault":
-		if cause := a.faultCause(); cause != "" {
+		if cause := a.sw.fault; cause != "" {
 			r.fail(env, cause, faultMessages[cause])
 			return
 		}
@@ -701,16 +697,6 @@ func (a *autopilot) updatePauseDL(now time.Time) {
 }
 
 // ---- faults -----------------------------------------------------------------------
-
-func (a *autopilot) faultCause() string {
-	if a.sw.fault != "" {
-		return a.sw.fault
-	}
-	if a.battery <= batteryCrit {
-		return "battery_low"
-	}
-	return ""
-}
 
 func (a *autopilot) enterFault(code string, now time.Time) {
 	if a.rec != nil {

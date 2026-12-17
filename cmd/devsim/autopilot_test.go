@@ -493,26 +493,14 @@ func TestFaultFromAnyMode(t *testing.T) {
 	}
 }
 
-func TestBatteryWarnAndCritical(t *testing.T) {
+func TestEmptyBatteryBlocksNothing(t *testing.T) {
 	r := newRig(t).online()
 	r.events()
-	_ = r.m.set("battery", "14")
-	r.advance(100 * time.Millisecond)
-	evs := r.events()
-	if len(evs) != 1 || evs[0]["event"] != "battery_low" || evs[0]["v"] == nil {
-		t.Fatalf("warning: %v", evs)
-	}
+	_ = r.m.set("battery", "0")
 	r.advance(time.Second)
-	if len(r.events()) != 0 {
-		t.Fatal("the warning repeated")
+	if evs := r.events(); len(evs) != 0 || r.m.ap.mode != "idle" {
+		t.Fatalf("mode %s, events %v", r.m.ap.mode, evs)
 	}
-	_ = r.m.set("battery", "5")
-	r.advance(100 * time.Millisecond)
-	if r.m.ap.mode != "fault" || r.m.ap.fault.Code != "battery_low" {
-		t.Fatalf("critical level: %s", r.m.ap.mode)
-	}
-	r.cmd("autopilot", "c", "clear_fault")
-	r.wantAck("autopilot", "c", "failed", "battery_low")
 }
 
 func TestEventsHaveBootAndSeq(t *testing.T) {
