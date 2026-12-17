@@ -813,7 +813,9 @@ whether the session still exists and shows the login form if not.
   Home, Ctrl+Alt+N) is created on the server at once. After login the app
   opens the map opened last in this browser (its id is kept in `localStorage`,
   key `rmx:last-map`), or shows Home when there is none, it no longer exists or
-  it can't be opened (the message is on Home, and the key is forgotten);
+  the server can't open it (the message is on Home, and the key is forgotten).
+  When the network goes away during this load, for example for the mower's
+  Wi-Fi, the page and the key stay;
   nothing is created by itself. Duplicate in a map's menu on Home makes a copy
   ("name (copy)") and makes it the open map, and Home stays. A change is saved
   one second after the last one (a burst is one save): the whole map with the
