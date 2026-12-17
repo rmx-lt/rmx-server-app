@@ -1084,6 +1084,27 @@ safe areas of the phone. The server sends no content security policy and no
 `Permissions-Policy`. If one is added, it must allow `wss://*.direct.rmx.lt`, the wake
 lock and the local network access.
 
+### First run with the phone
+
+Warning: lift the mower for the first run, because the wheels and the blade turn.
+
+1. Switch on the mower and wait 10 seconds.
+2. Turn on mobile data on the phone. The app comes over it.
+3. In the settings of the phone, join the Wi-Fi `mower`. If the phone says that this network has no internet, stay on it.
+4. Open Chrome, go to `https://app.rmx.lt` and log in.
+5. Open a map, open the side panel and tap **Drive**.
+6. When Chrome asks for the local network, allow it. The line at the top changes to **Connected to mower-01**.
+7. Set **Max speed** to 0.30 m/s and tap **Start**.
+8. Move the joystick and let it go. The wheels turn, then stop.
+9. Hold **Hold to start the blade** for 1 second. Tap **Stop the blade** to end it.
+10. Tap **Stop**. Wheels and blade stop.
+
+If it does not connect, do the steps on the screen. The permission for the local
+network is also in the settings of the phone, under Chrome.
+
+When the phone locks or Chrome goes to the background, the mower stops. Afterwards
+the app connects by itself, and you tap **Start** again.
+
 ### The certificate of the direct link
 
 The certificate of `<mower>.direct.rmx.lt` ends after some weeks, and the mower

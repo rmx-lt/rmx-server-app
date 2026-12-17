@@ -146,7 +146,7 @@ for (const size of SIZES) {
                 await wifi("up");
             }
             await connected();
-            expect((await reports()).battery).toBeGreaterThan(0);
+            await reported("the battery", (r) => r.battery > 0);
             await shot("connected");
         }, 120_000);
 
