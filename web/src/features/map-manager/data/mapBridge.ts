@@ -1,3 +1,4 @@
+import { ApiRequestError } from "@/data/api/planning";
 import { createMap, deleteMap, listMaps, loadMap as fetchContent, renameMap, MapFormatError, type MapContent } from "@/data/planning/maps";
 import type { MapInfo } from "@/data/planning/schemaTypes";
 import { FIRST_ZONE, useMapStore } from "@/model/mapStore";
@@ -61,7 +62,7 @@ async function createBlankMap(): Promise<number> {
     return createMap({ map: BLANK_MAP, zones: [FIRST_ZONE], activeZoneId: FIRST_ZONE.id, areas: [], geoAnchor: useGeoAnchorStore.getState().systemGeoAnchor }, BLANK_MAP.name);
 }
 
-/** At login: opens the map opened last in this browser; when there is none, it is gone or it can't be opened, shows Home. Nothing is saved first. */
+/** At login: opens the map opened last in this browser; when there is none, it is gone or the server can't open it, shows Home. Without the server the page stays. Nothing is saved first. */
 export async function openStartMap(): Promise<void> {
     const wanted = readLastMapId();
     const maps = await listMaps();
@@ -71,6 +72,8 @@ export async function openStartMap(): Promise<void> {
             usePageStore.getState().setPage("workbench");
             return;
         } catch (err) {
+            // The network went away, for example for the mower's Wi-Fi: the user may drive already, so the page stays.
+            if (err instanceof ApiRequestError && err.code === "unreachable") throw err;
             console.error("the last map could not be opened", err);
         }
     }
