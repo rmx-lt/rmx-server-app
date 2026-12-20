@@ -108,7 +108,7 @@ function Controls({ mower }: { mower: string }) {
                         <Value label="Left m/s">{number(metrics["drive.left.speed"], 2)}</Value>
                         <Value label="Right m/s">{number(metrics["drive.right.speed"], 2)}</Value>
                         <Value label="Blade RPM">{number(metrics["blade.rpm"])}</Value>
-                        <Value label="Battery V">{number(metrics["battery.v"], 1)}</Value>
+                        <Value label="Battery V">{number(metrics["battery.v"], 2)}</Value>
                     </dl>
                 )}
 
