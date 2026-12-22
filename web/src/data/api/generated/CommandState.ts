@@ -3,8 +3,8 @@
 /**
  * CommandState says where a command is. "sent": published, no ack yet (the
  * server sends it again after 5 s, up to 3 times). "accepted": a
- * long-running command is running. "done" and "failed" are the board's final
+ * long-running command is running. "done" and "failed" are the mower's final
  * ack. "unknown": no ack came after the last resend, or the server restarted
- * while the command was open; the outcome is read from the board's state.
+ * while the command was open; the outcome is read from the mower's state.
  */
 export type CommandState = "sent" | "accepted" | "done" | "failed" | "unknown";

@@ -162,7 +162,7 @@ func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 		// its three created (20261113000000_records_drop only drops, with IF EXISTS).
 		`DROP TABLE maps, user_settings`,
 		`DROP TABLE commands, ntrip_sent, paths`,
-		`DROP TABLE telemetry, metric_latest, device_events, catalogues, catalogue_parts, board_state, devices`,
+		`DROP TABLE telemetry, metric_latest, device_events, catalogues, catalogue_parts, devices`,
 		`CREATE TABLE _sqlx_migrations (version bigint PRIMARY KEY, description text NOT NULL,
 		   installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL,
 		   checksum bytea NOT NULL, execution_time bigint NOT NULL)`,
@@ -182,7 +182,7 @@ func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The three it adopted, plus the ones after them.
-	eq(t, applied, 9)
+	eq(t, applied, 10)
 	// Running again does nothing, and the old table is still there.
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)

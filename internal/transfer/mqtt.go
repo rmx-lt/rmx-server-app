@@ -21,21 +21,20 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
 )
 
-// Set is one of the three topic sets of wiki Mower-Protocol §12: the topic
+// Set is one of the two topic sets of wiki Mower-Protocol §12: the topic
 // prefix below <prefix>/<device>/. Requests come on "<set>/req", chunks go
 // out on "<set>/chunk", errors on "<set>/res".
 type Set string
 
 const (
-	GatewayFirmware   Set = "gateway/fw"
-	AutopilotFirmware Set = "autopilot/fw"
-	AutopilotPath     Set = "autopilot/path"
+	Firmware Set = "fw"
+	Path     Set = "path"
 )
 
-// Sets lists the three sets.
-var Sets = []Set{GatewayFirmware, AutopilotFirmware, AutopilotPath}
+// Sets lists the sets.
+var Sets = []Set{Firmware, Path}
 
-// Request is the suffix of the topic the board asks on.
+// Request is the suffix of the topic the mower asks on.
 func (s Set) Request() string { return string(s) + "/req" }
 
 // Chunk is the suffix of the topic the chunks go out on.
@@ -58,7 +57,7 @@ const (
 )
 
 // RequestIDHash is the first 8 bytes of SHA-256 over the raw UTF-8 request id.
-// The chunk header echoes it, so a board can match a chunk to its request.
+// The chunk header echoes it, so a mower can match a chunk to its request.
 func RequestIDHash(requestID string) [8]byte {
 	sum := sha256.Sum256([]byte(requestID))
 	var out [8]byte
@@ -101,7 +100,7 @@ func EncodeFrame(f Frame) ([]byte, error) {
 	return buf, nil
 }
 
-// ParseFrame reads a frame this server would write, the way a board does: it
+// ParseFrame reads a frame this server would write, the way a mower does: it
 // drops a frame whose fixed fields are wrong or whose length does not fit.
 func ParseFrame(b []byte) (Frame, error) {
 	if len(b) < HeaderSize {
@@ -214,58 +213,51 @@ type ErrorMessage struct {
 
 // ---- The service ---------------------------------------------------------------
 
-// Service serves the three sets of files. A firmware set whose directory is
-// not configured has no files: every request for it is not_found. The path
-// set is read from the paths table.
+// Service serves the two sets of files. Without a firmware directory every
+// firmware request is not_found. The path set is read from the paths table.
 type Service struct {
-	dirs map[Set]*Dir
+	firmware *Dir // nil: no firmware is served
 	// path returns the stored file of a path id and its SHA-256, or ErrNotFound.
 	path func(ctx context.Context, id string) ([]byte, [32]byte, error)
 }
 
-// Config names the firmware directory: FIRMWARE_DIR holds the images in
-// subdirectories named after the board ("gateway", "autopilot"). Empty means
-// the firmware sets are not served.
+// Config names the firmware directory: FIRMWARE_DIR holds the images in the
+// subdirectory "autopilot". Empty means that no firmware is served.
 type Config struct {
 	FirmwareDir string
 }
 
-// Open opens the firmware directories. A missing firmware subdirectory is
-// logged and leaves that set empty; FIRMWARE_DIR itself must exist. Paths are
-// read through paths.
+// Open opens the firmware directory. A missing subdirectory is logged and no
+// firmware is served; FIRMWARE_DIR itself must exist. Paths are read through
+// paths.
 func Open(cfg Config, paths db.DBTX) (*Service, error) {
-	s := &Service{dirs: map[Set]*Dir{}, path: func(ctx context.Context, id string) ([]byte, [32]byte, error) {
+	s := &Service{path: func(ctx context.Context, id string) ([]byte, [32]byte, error) {
 		return getPath(ctx, paths, id)
 	}}
-	if cfg.FirmwareDir != "" {
-		if _, err := os.Stat(cfg.FirmwareDir); err != nil {
-			return nil, fmt.Errorf("FIRMWARE_DIR: %w", err)
-		}
-		for _, p := range []struct {
-			set Set
-			sub string
-		}{{GatewayFirmware, "gateway"}, {AutopilotFirmware, "autopilot"}} {
-			path := filepath.Join(cfg.FirmwareDir, p.sub)
-			d, err := OpenDir(path, MaxFirmwareBytes)
-			switch {
-			case err == nil:
-				s.dirs[p.set] = d
-				slog.Info("transfer directory ready", "set", string(p.set), "dir", path)
-			case errors.Is(err, os.ErrNotExist):
-				slog.Warn("transfer directory is missing; the set serves no files", "set", string(p.set), "dir", path)
-			default:
-				s.Close()
-				return nil, fmt.Errorf("%s directory: %w", p.set, err)
-			}
-		}
+	if cfg.FirmwareDir == "" {
+		return s, nil
+	}
+	if _, err := os.Stat(cfg.FirmwareDir); err != nil {
+		return nil, fmt.Errorf("FIRMWARE_DIR: %w", err)
+	}
+	path := filepath.Join(cfg.FirmwareDir, "autopilot")
+	d, err := OpenDir(path, MaxFirmwareBytes)
+	switch {
+	case err == nil:
+		s.firmware = d
+		slog.Info("firmware directory ready", "dir", path)
+	case errors.Is(err, os.ErrNotExist):
+		slog.Warn("firmware directory is missing; no firmware is served", "dir", path)
+	default:
+		return nil, fmt.Errorf("firmware directory: %w", err)
 	}
 	return s, nil
 }
 
-// Close closes every directory.
+// Close closes the firmware directory.
 func (s *Service) Close() {
-	for _, d := range s.dirs {
-		_ = d.Close()
+	if s.firmware != nil {
+		_ = s.firmware.Close()
 	}
 }
 
@@ -275,7 +267,7 @@ func (s *Service) ReadChunk(ctx context.Context, set Set, file string, index uin
 	if !ValidFileName(file) {
 		return Meta{}, nil, ErrBadName
 	}
-	if set == AutopilotPath {
+	if set == Path {
 		id, ok := strings.CutSuffix(file, ".json")
 		if !ok {
 			return Meta{}, nil, ErrNotFound
@@ -286,11 +278,10 @@ func (s *Service) ReadChunk(ctx context.Context, set Set, file string, index uin
 		}
 		return sliceChunk(file, doc, sum, index)
 	}
-	d, ok := s.dirs[set]
-	if !ok {
+	if s.firmware == nil {
 		return Meta{}, nil, ErrNotFound
 	}
-	return d.ReadChunk(file, index)
+	return s.firmware.ReadChunk(file, index)
 }
 
 // ---- The request handler --------------------------------------------------------
@@ -300,7 +291,7 @@ type publisher interface {
 	Publish(ctx context.Context, device core.DeviceID, suffix string, payload []byte) error
 }
 
-// RegisterMQTT routes the requests of the three sets (<set>/req) to svc. The
+// RegisterMQTT routes the requests of the two sets (<set>/req) to svc. The
 // sets are served side by side: each request runs on its own, so a path file
 // and a firmware image download at the same time.
 func RegisterMQTT(c *mqtt.Client, svc *Service) {
@@ -323,9 +314,9 @@ type gateKey struct {
 	set    Set
 }
 
-// gate allows one request per device and topic set at a time (§12.4: a board
+// gate allows one request per device and topic set at a time (§12.4: a mower
 // has one request open per set). A second request that arrives before the
-// first answer is published is ignored; the board asks again after its timeout.
+// first answer is published is ignored; the mower asks again after its timeout.
 type gate struct {
 	mu   sync.Mutex
 	busy map[gateKey]struct{}

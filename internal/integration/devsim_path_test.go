@@ -26,7 +26,7 @@ import (
 )
 
 // startDevsim builds devsim and runs it against the app's broker under a new
-// device name; it returns the name once the simulated mower's states are in.
+// device name; it returns the name once the simulated mower's state is in.
 func startDevsim(t *testing.T, app *testApp) string {
 	bin := filepath.Join(t.TempDir(), "devsim")
 	if runtime.GOOS == "windows" {
@@ -37,14 +37,14 @@ func startDevsim(t *testing.T, app *testApp) string {
 	}
 	name := "it-" + randomHex(4)
 	ctx, stop := context.WithCancel(context.Background())
-	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", "", "-gateway-period", "2s")
+	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", "", "-usage-period", "2s")
 	sim.Env = append(os.Environ(), "MQTT_TOPIC_PREFIX="+app.prefix)
 	sim.Stdout, sim.Stderr = os.Stderr, os.Stderr
 	if err := sim.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stop(); _ = sim.Wait() })
-	app.waitDevice(name, "the simulated mower's state", func(d api.DeviceDetail) bool { return hasState(d.Gateway.State) && hasState(d.Autopilot.State) })
+	app.waitDevice(name, "the simulated mower's state", func(d api.DeviceDetail) bool { return hasState(d.State) })
 	return name
 }
 
@@ -77,7 +77,7 @@ func TestDevsimDownloadsAndFollowsAPathFromTheDatabase(t *testing.T) {
 		t.Fatalf("stored size %d, file %d", size, len(doc))
 	}
 
-	status, sent, _ := app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "path_start",
+	status, sent, _ := app.sendCommand(name, map[string]any{"cmd": "path_start",
 		"params": map[string]any{"path": "p-it", "size": size, "sha256": hex.EncodeToString(sum)}, "expires_in": 60})
 	eq(t, status, 202)
 	var done api.Command
@@ -125,13 +125,13 @@ func TestDevsimFollowsSegmentTypesAndSpeedLimits(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT size, sha256 FROM paths WHERE id = 'p-types'`).Scan(&size, &sum); err != nil {
 		t.Fatal(err)
 	}
-	status, sent, _ := app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "path_start",
+	status, sent, _ := app.sendCommand(name, map[string]any{"cmd": "path_start",
 		"params": map[string]any{"path": "p-types", "size": size, "sha256": hex.EncodeToString(sum)}, "expires_in": 60})
 	eq(t, status, 202)
 
 	latest := func(metric string) float64 {
 		for _, l := range app.device(name).Latest {
-			if l.Board == api.BoardAutopilot && l.Metric == metric && l.Value != nil {
+			if l.Metric == metric && l.Value != nil {
 				return *l.Value
 			}
 		}
@@ -141,19 +141,19 @@ func TestDevsimFollowsSegmentTypesAndSpeedLimits(t *testing.T) {
 		var st struct {
 			SpeedLimit map[string]float64 `json:"speed_limit"`
 		}
-		_ = json.Unmarshal(d.Autopilot.State, &st)
+		_ = json.Unmarshal(d.State, &st)
 		return st.SpeedLimit[key]
 	}
 	north := func() float64 { return (latest("position.lat") - lat0) * 111320 }
 
 	// In the fill segment, at its full speed: set the limit for fill.
 	eventuallyLong(t, "the fill segment at speed", func() bool { return north() > 4 && latest("position.speed") > 0.4 })
-	_, _, _ = app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "speed_limit",
+	_, _, _ = app.sendCommand(name, map[string]any{"cmd": "speed_limit",
 		"params": map[string]any{"limits": map[string]any{"fill": 0.2}}})
 	app.waitDevice(name, "the new limit in the state", func(d api.DeviceDetail) bool { return limit(d, "fill") == 0.2 })
 	eventuallyLong(t, "the speed at the new limit", func() bool { v := latest("position.speed"); return v > 0.1 && v < 0.25 })
 	// Back to the default, so the path ends in time.
-	_, _, _ = app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "speed_limit",
+	_, _, _ = app.sendCommand(name, map[string]any{"cmd": "speed_limit",
 		"params": map[string]any{"limits": map[string]any{"fill": nil}}})
 	app.waitDevice(name, "the default limit again", func(d api.DeviceDetail) bool { return limit(d, "fill") == 0.5 })
 
@@ -174,12 +174,12 @@ func TestDevsimFollowsSegmentTypesAndSpeedLimits(t *testing.T) {
 
 	// The blade follows the type: samples are one telemetry message each.
 	blade := map[time.Time]float64{}
-	for _, p := range app.history(name, "autopilot", "blade.on").Points {
+	for _, p := range app.history(name, "blade.on").Points {
 		blade[p.Time] = p.Value
 	}
-	lons := app.history(name, "autopilot", "position.lon").Points
+	lons := app.history(name, "position.lon").Points
 	lats := map[time.Time]float64{}
-	for _, p := range app.history(name, "autopilot", "position.lat").Points {
+	for _, p := range app.history(name, "position.lat").Points {
 		lats[p.Time] = p.Value
 	}
 	seen := map[string]bool{}

@@ -8,16 +8,12 @@ export type DeviceSummary = {
   first_seen_at: string,
   last_seen_at: string,
   /**
-   * "online" or "offline" (the gateway's retained status); null before the first one.
+   * "online" or "offline", the mower's retained status; null before the first
+   * one. While it is not "online", the state is out of date (wiki Mower-Protocol §7.1).
    */
-  gateway_status: string | null,
+  status: string | null,
   /**
-   * The autopilot's mode from its last state; null when it has none.
+   * The mode in the last state; null when it has none.
    */
-  autopilot_mode: string | null,
-  /**
-   * True when the autopilot's state is out of date: the gateway is not
-   * "online" or reports its autopilot link as not "up" (wiki Mower-Protocol §7.1).
-   */
-  autopilot_stale: boolean,
+  mode: string | null,
 };

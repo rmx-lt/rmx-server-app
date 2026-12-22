@@ -1,6 +1,6 @@
 //go:build integration
 
-// The mower domain: a simulated gateway publishes state, metric catalogues,
+// The mower domain: a simulated mower publishes status, state, metric catalogue,
 // telemetry and events as wiki Mower-Protocol defines them, and the API shows
 // what the server stored.
 //
@@ -20,8 +20,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 )
 
-// sim is a simulated mower: the gateway publishes both boards' topics (the
-// gateway passes autopilot payloads through, wiki Mower-Protocol §3).
+// sim is a simulated mower.
 type sim struct {
 	t   *testing.T
 	app *testApp
@@ -105,9 +104,9 @@ func (a *testApp) waitDevice(name, what string, cond func(api.DeviceDetail) bool
 	return d
 }
 
-func (a *testApp) history(name, board, metric string, extra ...string) api.MetricHistory {
+func (a *testApp) history(name, metric string, extra ...string) api.MetricHistory {
 	a.t.Helper()
-	q := url.Values{"board": {board}, "metric": {metric}}
+	q := url.Values{"metric": {metric}}
 	for i := 0; i+1 < len(extra); i += 2 {
 		q.Set(extra[i], extra[i+1])
 	}
@@ -116,7 +115,7 @@ func (a *testApp) history(name, board, metric string, extra ...string) api.Metri
 	return decode[api.MetricHistory](a.t, body)
 }
 
-// hasState reports whether a board's state was received: through JSON, a missing state is null.
+// hasState reports whether a state was received: through JSON, a missing state is null.
 func hasState(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
 
 func keyOf(d api.DeviceDetail, key string) api.KeyStatus {
@@ -126,15 +125,6 @@ func keyOf(d api.DeviceDetail, key string) api.KeyStatus {
 		}
 	}
 	panic("no key " + key)
-}
-
-func catalogueOf(d api.DeviceDetail, board api.Board) api.BoardCatalogue {
-	for _, c := range d.Catalogues {
-		if c.Board == board {
-			return c
-		}
-	}
-	panic("no catalogue for " + string(board))
 }
 
 func TestMowerIngestEndToEnd(t *testing.T) {
@@ -152,61 +142,50 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	// The browser listens on the WebSocket for what the server pushes.
 	socket := app.ws()
 
-	// Gateway: status (retained in production), state, catalogue.
-	m.pub("gateway/status", "online")
-	m.pub("gateway/state", `{"protocol": "0.1", "boot": 212, "firmware": "0.4.0", "previous": "0.3.2", "partition": "ota_0",
-	  "autopilot_link": "up", "ntrip": "streaming", "operator": "24601", "time": 1794650000}`)
-	m.pub("gateway/metrics/index", indexJSON(3, "signal", "usage"))
-	m.pub("gateway/metrics/signal", partJSON(3, "Signal", metricJSON("signal.rssi", "signal.strength", "number", "gauge", "dBm")))
-	m.pub("gateway/metrics/usage", partJSON(3, "Data usage",
+	// Status and state (retained in production), and a catalogue that leaves
+	// three keys unlinked (position.heading, path.point, path.points).
+	m.pub("status", "online")
+	m.pub("state", `{"protocol": "0.5", "boot": 57, "firmware": "0.1.0", "previous": null, "partition": "ota_0",
+	  "mode": "manual", "control": "link", "paused": null, "path": null, "recording": null, "fault": null,
+	  "cert_until": 1802426000, "time": 1794650000.00}`)
+	m.pub("metrics/index", indexJSON(12, "position", "battery", "signal", "usage"))
+	m.pub("metrics/signal", partJSON(12, "Signal", metricJSON("signal.rssi", "signal.strength", "number", "gauge", "dBm")))
+	m.pub("metrics/usage", partJSON(12, "Data usage",
 		metricJSON("usage.total.up", "", "number", "counter", "B"),
 		metricJSON("usage.mqtt.up.*", "", "number", "counter", "B")))
-
-	// Autopilot: state and a catalogue that leaves three keys unlinked (position.heading, path.point, path.points).
-	m.pub("autopilot/state", `{"protocol": "0.1", "boot": 57, "firmware": "0.1.0", "previous": null, "partition": "ota_0",
-	  "mode": "idle", "paused": null, "path": null, "recording": null, "fault": null, "time": 1794650000.00}`)
-	m.pub("autopilot/metrics/index", indexJSON(12, "position", "battery"))
-	m.pub("autopilot/metrics/position", partJSON(12, "Position",
+	m.pub("metrics/position", partJSON(12, "Position",
 		metricJSON("position.lat", "position.lat", "number", "gauge", "degrees"),
 		metricJSON("position.lon", "position.lon", "number", "gauge", "degrees"),
 		metricJSON("gnss.fix", "gnss.fix", "enum", "gauge", "")))
-	m.pub("autopilot/metrics/battery", partJSON(12, "Battery",
+	m.pub("metrics/battery", partJSON(12, "Battery",
 		metricJSON("battery.v", "", "number", "gauge", "V"),
 		metricJSON("battery.pct", "battery.level", "number", "gauge", "%"),
 		metricJSON("blade.on", "blade.on", "bool", "gauge", "")))
 
-	d := app.waitDevice(name, "state and catalogues", func(d api.DeviceDetail) bool {
-		return hasState(d.Autopilot.State) && catalogueOf(d, api.BoardAutopilot).Revision != nil &&
-			catalogueOf(d, api.BoardGateway).Revision != nil && d.GatewayStatus != nil
+	d := app.waitDevice(name, "state and catalogue", func(d api.DeviceDetail) bool {
+		return hasState(d.State) && d.Catalogue.Revision != nil && d.Status != nil
 	})
 	eq(t, d.Name, name)
-	eq(t, *d.GatewayStatus, "online")
-	if d.AutopilotStale {
-		t.Fatal("autopilot state is stale while the gateway is online and linked")
-	}
-	var gw, ap map[string]any
-	if err := json.Unmarshal(d.Gateway.State, &gw); err != nil {
+	eq(t, *d.Status, "online")
+	var st map[string]any
+	if err := json.Unmarshal(d.State, &st); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(d.Autopilot.State, &ap); err != nil {
-		t.Fatal(err)
-	}
-	eq(t, gw["firmware"], any("0.4.0"))
-	eq(t, ap["mode"], any("idle"))
-	eq(t, *d.Gateway.Boot, int64(212))
-	eq(t, *d.Autopilot.Boot, int64(57))
-	eq(t, *d.Gateway.ProtocolSupported, true)
+	eq(t, st["mode"], any("manual"))
+	eq(t, st["control"], any("link"))
+	eq(t, st["cert_until"], any(1802426000.0))
+	eq(t, *d.Boot, int64(57))
+	eq(t, *d.ProtocolSupported, true)
 
-	cat := catalogueOf(d, api.BoardAutopilot)
+	cat := d.Catalogue
 	eq(t, *cat.Revision, int64(12))
-	eq(t, len(cat.Parts), 2)
+	eq(t, len(cat.Parts), 4)
 	eq(t, cat.Parts[0].Name, "position")
 	eq(t, cat.Parts[1].Metrics[1].Name, "battery.pct")
 	eq(t, *cat.Parts[1].Metrics[1].Key, "battery.level")
-	eq(t, len(catalogueOf(d, api.BoardGateway).Parts), 2)
 
-	// Keys: linked across both boards, two reported as missing.
-	if k := keyOf(d, "signal.strength"); k.State != api.KeyLinked || *k.Board != api.BoardGateway || *k.Metric != "signal.rssi" {
+	// Keys: linked, three reported as missing.
+	if k := keyOf(d, "signal.strength"); k.State != api.KeyLinked || *k.Metric != "signal.rssi" {
 		t.Fatalf("%+v", k)
 	}
 	if k := keyOf(d, "battery.level"); k.State != api.KeyLinked || *k.Metric != "battery.pct" {
@@ -223,23 +202,23 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 		t.Fatalf("missing keys: %v", missing)
 	}
 
-	// Telemetry: gauges, a null value, a bool and a family member; the gateway's counters over two boots.
+	// Telemetry: gauges, a null value, a bool; then counters and a family member over two boots.
 	base := time.Now().Add(-10 * time.Minute).Unix()
 	ap1 := fmt.Sprintf(`{"time": %d.25, "boot": 57, "metrics": {"position.lat": 54.68712345, "position.lon": 25.27965432, "gnss.fix": 4,
 	  "battery.v": 25.3, "battery.pct": 78, "blade.on": true, "position.heading": null}}`, base)
-	m.pub("autopilot/telemetry", ap1)
+	m.pub("telemetry", ap1)
 	counters := []struct {
 		at, boot  int64
 		up, topic int
-	}{{0, 212, 1000, 100}, {60, 212, 4000, 400}, {120, 212, 7000, 700}, {180, 213, 500, 50}, {240, 213, 1100, 110}}
+	}{{1, 57, 1000, 100}, {61, 57, 4000, 400}, {121, 57, 7000, 700}, {181, 58, 500, 50}, {241, 58, 1100, 110}}
 	for _, c := range counters {
-		m.pub("gateway/telemetry", fmt.Sprintf(`{"time": %d, "boot": %d, "metrics": {"signal.rssi": -71, "usage.total.up": %d, "usage.mqtt.up.autopilot/telemetry": %d}}`,
+		m.pub("telemetry", fmt.Sprintf(`{"time": %d, "boot": %d, "metrics": {"signal.rssi": -71, "usage.total.up": %d, "usage.mqtt.up.telemetry": %d}}`,
 			base+c.at, c.boot, c.up, c.topic))
 	}
 
 	d = app.waitDevice(name, "latest values", func(d api.DeviceDetail) bool {
 		for _, l := range d.Latest {
-			if l.Board == api.BoardGateway && l.Metric == "usage.total.up" && l.Value != nil && *l.Value == 1100 {
+			if l.Metric == "usage.total.up" && l.Value != nil && *l.Value == 1100 {
 				return true
 			}
 		}
@@ -247,30 +226,30 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	})
 	latest := map[string]api.LatestValue{}
 	for _, l := range d.Latest {
-		latest[string(l.Board)+":"+l.Metric] = l
+		latest[l.Metric] = l
 	}
-	eq(t, *latest["autopilot:battery.v"].Value, 25.3)
-	eq(t, *latest["autopilot:blade.on"].Value, 1.0)
-	eq(t, *latest["autopilot:gnss.fix"].Value, 4.0)
-	if v, ok := latest["autopilot:position.heading"]; !ok || v.Value != nil {
+	eq(t, *latest["battery.v"].Value, 25.3)
+	eq(t, *latest["blade.on"].Value, 1.0)
+	eq(t, *latest["gnss.fix"].Value, 4.0)
+	if v, ok := latest["position.heading"]; !ok || v.Value != nil {
 		t.Fatalf("a null value is the latest value, shown as unknown: %+v", v)
 	}
-	eq(t, latest["gateway:usage.total.up"].Boot, int64(213))
-	// The gateway restarted: the server noticed the new boot.
-	eq(t, *d.Gateway.Boot, int64(213))
+	eq(t, latest["usage.total.up"].Boot, int64(58))
+	// The mower restarted: the server noticed the new boot.
+	eq(t, *d.Boot, int64(58))
 
 	// History: a gauge as stored, the null left out.
-	h := app.history(name, "autopilot", "battery.v")
+	h := app.history(name, "battery.v")
 	eq(t, h.MetricKind, "gauge")
 	eq(t, h.Rate, false)
 	eq(t, len(h.Points), 1)
 	eq(t, h.Points[0].Value, 25.3)
 	eq(t, h.Points[0].Time.UnixMilli(), base*1000+250)
-	if h := app.history(name, "autopilot", "position.heading"); len(h.Points) != 0 || h.Points == nil {
+	if h := app.history(name, "position.heading"); len(h.Points) != 0 || h.Points == nil {
 		t.Fatalf("%+v", h)
 	}
 	// A counter as a rate, per second, with no rate across the restart.
-	h = app.history(name, "gateway", "usage.total.up")
+	h = app.history(name, "usage.total.up")
 	eq(t, h.MetricKind, "counter")
 	eq(t, h.Rate, true)
 	var rates []float64
@@ -280,25 +259,24 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	if !slices.Equal(rates, []float64{50, 50, 10}) {
 		t.Fatalf("rates %v", rates)
 	}
-	eq(t, h.Points[2].Boot, int64(213))
+	eq(t, h.Points[2].Boot, int64(58))
 	// ... a family member through its family's entry, and the stored counts on request.
-	h = app.history(name, "gateway", "usage.mqtt.up.autopilot/telemetry")
+	h = app.history(name, "usage.mqtt.up.telemetry")
 	eq(t, h.MetricKind, "counter")
 	eq(t, len(h.Points), 3)
-	h = app.history(name, "gateway", "usage.total.up", "rate", "false")
+	h = app.history(name, "usage.total.up", "rate", "false")
 	eq(t, len(h.Points), 5)
 	eq(t, h.Points[3].Value, 500.0)
 	// Limit keeps the newest and says so.
-	h = app.history(name, "gateway", "usage.total.up", "rate", "false", "limit", "2")
+	h = app.history(name, "usage.total.up", "rate", "false", "limit", "2")
 	eq(t, h.Truncated, true)
 	eq(t, len(h.Points), 2)
 	eq(t, h.Points[1].Value, 1100.0)
-	eq(t, app.status(app.http, "GET", "/api/devices/"+name+"/history?board=gateway", nil), 400)
-	eq(t, app.status(app.http, "GET", "/api/devices/"+name+"/history?board=nope&metric=x", nil), 400)
-	eq(t, app.status(app.http, "GET", "/api/devices/unknown-device/history?board=gateway&metric=x", nil), 404)
+	eq(t, app.status(app.http, "GET", "/api/devices/"+name+"/history", nil), 400)
+	eq(t, app.status(app.http, "GET", "/api/devices/unknown-device/history?metric=x", nil), 404)
 
 	// Events: one of each, and the list shows them.
-	m.pub("autopilot/event", `{"time": 1794650020.03, "boot": 57, "seq": 14, "event": "fault", "code": "motor_stall", "message": "Left wheel does not turn"}`)
+	m.pub("event", `{"time": 1794650020.03, "boot": 57, "seq": 14, "event": "fault", "code": "motor_stall", "message": "Left wheel does not turn"}`)
 	eventually(t, "the event", func() bool {
 		return count(t, app.pool, "device_events") == 1
 	})
@@ -319,8 +297,8 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	list := decode[api.DeviceList](t, body).Devices
 	eq(t, len(list), 1)
 	eq(t, list[0].Name, name)
-	eq(t, *list[0].AutopilotMode, "idle")
-	eq(t, list[0].AutopilotStale, false)
+	eq(t, *list[0].Mode, "manual")
+	eq(t, *list[0].Status, "online")
 
 	// The same through the WebSocket: requests ...
 	socket.send("r1", api.RequestDevices{})
@@ -333,7 +311,7 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	if !ok || detail.Name != name || len(detail.Keys) != len(d.Keys) {
 		t.Fatalf("%+v", detail)
 	}
-	socket.send("r3", api.RequestMetricHistory{Device: name, Board: api.BoardGateway, Metric: "usage.total.up"})
+	socket.send("r3", api.RequestMetricHistory{Device: name, Metric: "usage.total.up"})
 	hist, ok := rpcData(t, socket.nextResponse("r3")).(api.MetricHistory)
 	if !ok || len(hist.Points) != 3 {
 		t.Fatalf("%+v", hist)
@@ -344,17 +322,17 @@ func TestMowerIngestEndToEnd(t *testing.T) {
 	}
 
 	// ... and the pushes: a change notice and the live telemetry of the next message.
-	m.pub("gateway/status", "offline")
-	m.pub("autopilot/telemetry", fmt.Sprintf(`{"time": %d, "boot": 57, "metrics": {"battery.v": 25.1}}`, time.Now().Unix()))
+	m.pub("status", "offline")
+	m.pub("telemetry", fmt.Sprintf(`{"time": %d, "boot": 58, "metrics": {"battery.v": 25.1}}`, time.Now().Unix()))
 	var sawTelemetry, sawChange bool
 	for i := 0; i < 200 && !(sawTelemetry && sawChange); i++ {
 		switch msg := socket.next().V.(type) {
 		case api.MsgTelemetry:
-			if msg.Device == name && msg.Board == api.BoardAutopilot && len(msg.Values) == 1 && *msg.Values[0].Value == 25.1 {
+			if msg.Device == name && len(msg.Values) == 1 && *msg.Values[0].Value == 25.1 {
 				sawTelemetry = true
 			}
 		case api.MsgDeviceChanged:
-			sawChange = sawChange || (msg.Device == name && msg.Change == "status" && msg.Board == nil)
+			sawChange = sawChange || (msg.Device == name && msg.Change == "status")
 		}
 	}
 	if !sawTelemetry || !sawChange {
@@ -398,12 +376,12 @@ func TestMowerCatalogueIsUsedOnlyWhenComplete(t *testing.T) {
 	}
 
 	// Parts before the index, and the index before the last part: not complete, nothing used.
-	m.pub("autopilot/metrics/a", partJSON(1, "A", nums("a.x")...))
-	m.pub("autopilot/metrics/index", indexJSON(1, "a", "b"))
+	m.pub("metrics/a", partJSON(1, "A", nums("a.x")...))
+	m.pub("metrics/index", indexJSON(1, "a", "b"))
 	d := app.waitDevice(name, "pending catalogue", func(d api.DeviceDetail) bool {
-		return slices.Equal(catalogueOf(d, api.BoardAutopilot).MissingParts, []string{"b"})
+		return slices.Equal(d.Catalogue.MissingParts, []string{"b"})
 	})
-	c := catalogueOf(d, api.BoardAutopilot)
+	c := d.Catalogue
 	if c.Revision != nil || len(c.Parts) != 0 || *c.PendingRevision != 1 || !slices.Equal(c.MissingParts, []string{"b"}) {
 		t.Fatalf("%+v", c)
 	}
@@ -413,40 +391,40 @@ func TestMowerCatalogueIsUsedOnlyWhenComplete(t *testing.T) {
 		}
 	}
 
-	m.pub("autopilot/metrics/b", partJSON(1, "B", nums("b.x")...))
-	d = app.waitDevice(name, "complete catalogue", func(d api.DeviceDetail) bool { return catalogueOf(d, api.BoardAutopilot).Revision != nil })
-	c = catalogueOf(d, api.BoardAutopilot)
+	m.pub("metrics/b", partJSON(1, "B", nums("b.x")...))
+	d = app.waitDevice(name, "complete catalogue", func(d api.DeviceDetail) bool { return d.Catalogue.Revision != nil })
+	c = d.Catalogue
 	if c.PendingRevision != nil || len(c.MissingParts) != 0 || len(c.Parts) != 2 {
 		t.Fatalf("%+v", c)
 	}
 
 	// A new revision: the index and one part arrive; the old catalogue stays in use until the rest does.
-	m.pub("autopilot/metrics/index", indexJSON(2, "a", "b"))
-	m.pub("autopilot/metrics/a", partJSON(2, "A", nums("a.x", "a.y")...))
+	m.pub("metrics/index", indexJSON(2, "a", "b"))
+	m.pub("metrics/a", partJSON(2, "A", nums("a.x", "a.y")...))
 	d = app.waitDevice(name, "pending revision 2", func(d api.DeviceDetail) bool {
-		return slices.Equal(catalogueOf(d, api.BoardAutopilot).MissingParts, []string{"b"})
+		return slices.Equal(d.Catalogue.MissingParts, []string{"b"})
 	})
-	c = catalogueOf(d, api.BoardAutopilot)
+	c = d.Catalogue
 	if *c.Revision != 1 || *c.PendingRevision != 2 || !slices.Equal(c.MissingParts, []string{"b"}) || len(c.Parts[0].Metrics) != 1 {
 		t.Fatalf("%+v", c)
 	}
-	m.pub("autopilot/metrics/b", partJSON(2, "B", nums("b.x")...))
+	m.pub("metrics/b", partJSON(2, "B", nums("b.x")...))
 	d = app.waitDevice(name, "revision 2 in use", func(d api.DeviceDetail) bool {
-		r := catalogueOf(d, api.BoardAutopilot).Revision
+		r := d.Catalogue.Revision
 		return r != nil && *r == 2
 	})
-	c = catalogueOf(d, api.BoardAutopilot)
+	c = d.Catalogue
 	if c.PendingRevision != nil || len(c.Parts[0].Metrics) != 2 {
 		t.Fatalf("%+v", c)
 	}
 
 	// A key linked twice counts as not linked; one that no metric links is missing.
 	dup := func(n string) string { return metricJSON(n, "battery.level", "number", "gauge", "%") }
-	m.pub("autopilot/metrics/index", indexJSON(3, "a", "b"))
-	m.pub("autopilot/metrics/a", partJSON(3, "A", dup("a.x")))
-	m.pub("autopilot/metrics/b", partJSON(3, "B", dup("b.x"), metricJSON("blade.on", "blade.on", "bool", "gauge", "")))
+	m.pub("metrics/index", indexJSON(3, "a", "b"))
+	m.pub("metrics/a", partJSON(3, "A", dup("a.x")))
+	m.pub("metrics/b", partJSON(3, "B", dup("b.x"), metricJSON("blade.on", "blade.on", "bool", "gauge", "")))
 	d = app.waitDevice(name, "revision 3 in use", func(d api.DeviceDetail) bool {
-		r := catalogueOf(d, api.BoardAutopilot).Revision
+		r := d.Catalogue.Revision
 		return r != nil && *r == 3
 	})
 	if k := keyOf(d, "battery.level"); k.State != api.KeyDuplicate || k.Metric != nil || len(k.Candidates) != 2 {
@@ -468,15 +446,15 @@ func TestMowerEventsAreDeduplicatedByBootAndSeq(t *testing.T) {
 	ev := func(boot, seq int, event string) string {
 		return fmt.Sprintf(`{"time": 1794650020.03, "boot": %d, "seq": %d, "event": %q}`, boot, seq, event)
 	}
-	m.pub("autopilot/event", ev(57, 14, "fault"))
-	m.pub("autopilot/event", ev(57, 14, "fault")) // sent again (QoS 1 repeats)
-	m.pub("autopilot/event", ev(57, 15, "fault_cleared"))
-	m.pub("autopilot/event", ev(58, 14, "boot"))  // same seq, another boot: a different event
-	m.pub("autopilot/event", ev(57, 14, "fault")) // a late repeat after the restart
-	m.pub("autopilot/event", `{"time": 1, "boot": 58, "event": "no_seq"}`)
-	m.pub("autopilot/event", `not json`)
-	m.pub("autopilot/state", `{"protocol": "0.1", "boot": 58, "mode": "idle"}`) // processed after the events above
-	app.waitDevice(name, "state after the events", func(d api.DeviceDetail) bool { return hasState(d.Autopilot.State) })
+	m.pub("event", ev(57, 14, "fault"))
+	m.pub("event", ev(57, 14, "fault")) // sent again (QoS 1 repeats)
+	m.pub("event", ev(57, 15, "fault_cleared"))
+	m.pub("event", ev(58, 14, "boot"))  // same seq, another boot: a different event
+	m.pub("event", ev(57, 14, "fault")) // a late repeat after the restart
+	m.pub("event", `{"time": 1, "boot": 58, "event": "no_seq"}`)
+	m.pub("event", `not json`)
+	m.pub("state", `{"protocol": "0.5", "boot": 58, "mode": "idle"}`) // processed after the events above
+	app.waitDevice(name, "state after the events", func(d api.DeviceDetail) bool { return hasState(d.State) })
 
 	status, _, body := app.req(app.http, "GET", "/api/devices/"+name+"/events", nil)
 	eq(t, status, 200)
@@ -490,35 +468,31 @@ func TestMowerEventsAreDeduplicatedByBootAndSeq(t *testing.T) {
 		t.Fatalf("%v", got)
 	}
 	eq(t, count(t, app.pool, "device_events"), 3)
-	// The late repeat of boot 57 did not look like a restart: the board is at boot 58.
-	eq(t, *app.device(name).Autopilot.Boot, int64(58))
+	// The late repeat of boot 57 did not look like a restart: the mower is at boot 58.
+	eq(t, *app.device(name).Boot, int64(58))
 }
 
-func TestMowerAutopilotStateIsOutOfDateWhileTheGatewayIsNot(t *testing.T) {
+// An unsupported protocol version and an offline mower show; the last state stays.
+func TestMowerStatusAndProtocol(t *testing.T) {
 	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
 
-	m.pub("gateway/status", "online")
-	m.pub("gateway/state", `{"protocol": "0.1", "boot": 1, "autopilot_link": "up"}`)
-	m.pub("autopilot/state", `{"protocol": "0.2", "boot": 1, "mode": "path"}`)
-	d := app.waitDevice(name, "states", func(d api.DeviceDetail) bool { return hasState(d.Autopilot.State) && hasState(d.Gateway.State) })
-	eq(t, d.AutopilotStale, false)
-	// A protocol version the server does not support is shown.
-	eq(t, *d.Autopilot.ProtocolSupported, false)
-	eq(t, *d.Gateway.ProtocolSupported, true)
+	m.pub("status", "online")
+	m.pub("state", `{"protocol": "0.1", "boot": 1, "mode": "path"}`)
+	d := app.waitDevice(name, "state", func(d api.DeviceDetail) bool { return hasState(d.State) })
+	eq(t, *d.ProtocolSupported, false)
+	status, _, _ := app.sendCommand(name, map[string]any{"cmd": "stop"})
+	eq(t, status, 409)
 
-	m.pub("gateway/state", `{"protocol": "0.1", "boot": 1, "autopilot_link": "down"}`)
-	d = app.waitDevice(name, "link down", func(d api.DeviceDetail) bool { return d.AutopilotStale })
-	eq(t, hasState(d.Autopilot.State), true) // still shown, marked out of date
-
-	m.pub("gateway/state", `{"protocol": "0.1", "boot": 1, "autopilot_link": "up"}`)
-	app.waitDevice(name, "link up", func(d api.DeviceDetail) bool { return !d.AutopilotStale })
-
-	m.pub("gateway/status", "offline")
-	d = app.waitDevice(name, "gateway offline", func(d api.DeviceDetail) bool { return d.AutopilotStale })
-	eq(t, *d.GatewayStatus, "offline")
+	m.pub("state", `{"protocol": "0.5", "boot": 1, "mode": "path"}`)
+	app.waitDevice(name, "a supported protocol", func(d api.DeviceDetail) bool { return *d.ProtocolSupported })
+	m.pub("status", "offline")
+	d = app.waitDevice(name, "offline", func(d api.DeviceDetail) bool { return *d.Status == "offline" })
+	eq(t, hasState(d.State), true)
+	status, _, _ = app.sendCommand(name, map[string]any{"cmd": "stop"})
+	eq(t, status, 409)
 }
 
 func TestMowerBadMessagesAreDroppedAndTheServerKeepsGoing(t *testing.T) {
@@ -527,19 +501,22 @@ func TestMowerBadMessagesAreDroppedAndTheServerKeepsGoing(t *testing.T) {
 	m := app.sim()
 	name := m.name()
 
-	m.pub("gateway/status", "maybe")
-	m.pub("gateway/state", `[1,2]`)
-	m.pub("gateway/telemetry", `{"boot": 1}`)
-	m.pub("gateway/telemetry", `{"time": 1, "metrics": {"a": 1}}`)
-	m.pub("gateway/metrics/index", `{"revision": "x"}`)
-	m.pub("gateway/metrics/Bad_Part", `{}`)
-	m.pub("gateway/metrics/big", `{"revision": 1, "label": "`+strings.Repeat("x", 5000)+`", "metrics": []}`)
-	m.pub("gateway/cmd", `{"id": "c1", "cmd": "ping"}`) // not this domain's
-	m.pub("gateway/telemetry", `{"boot": 1, "metrics": {"signal.rssi": -60, "text": "x"}}`)
+	m.pub("status", "maybe")
+	m.pub("state", `[1,2]`)
+	m.pub("telemetry", `{"boot": 1}`)
+	m.pub("telemetry", `{"time": 1, "metrics": {"a": 1}}`)
+	m.pub("metrics/index", `{"revision": "x"}`)
+	m.pub("metrics/Bad_Part", `{}`)
+	m.pub("metrics/big", `{"revision": 1, "label": "`+strings.Repeat("x", 5000)+`", "metrics": []}`)
+	m.pub("cmd", `{"id": "c1", "cmd": "stop"}`) // the server's own topic
+	// The topics of the two boards before protocol 0.2.
+	m.pub("gateway/telemetry", `{"boot": 1, "metrics": {"old.gateway": 1}}`)
+	m.pub("autopilot/telemetry", `{"boot": 1, "metrics": {"old.autopilot": 1}}`)
+	m.pub("telemetry", `{"boot": 1, "metrics": {"signal.rssi": -60, "text": "x"}}`)
 	d := app.waitDevice(name, "the valid telemetry", func(d api.DeviceDetail) bool { return len(d.Latest) > 0 })
 	eq(t, len(d.Latest), 1)
 	eq(t, d.Latest[0].Metric, "signal.rssi")
-	eq(t, d.GatewayStatus == nil, true)
-	eq(t, hasState(d.Gateway.State), false)
+	eq(t, d.Status == nil, true)
+	eq(t, hasState(d.State), false)
 	eq(t, count(t, app.pool, "catalogue_parts"), 0)
 }

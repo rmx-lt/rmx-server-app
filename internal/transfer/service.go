@@ -1,16 +1,14 @@
-// Package transfer serves files to the mower's boards as MQTT chunks (wiki
-// Mower-Protocol §12): signed firmware images for the gateway and for the
-// autopilot, and the autopilot's path files.
+// Package transfer serves files to the mowers as MQTT chunks (wiki
+// Mower-Protocol §12): signed firmware images and path files.
 //
-// The board checks the image signature and the path file itself. This domain
+// The mower checks the image signature and the path file itself. This domain
 // only reads a file, splits it into 4096-byte chunks and builds the binary
-// frame. The firmware sets (gateway/fw, autopilot/fw) each have their own
-// directory; the path set (autopilot/path) is read from the paths table. A
-// request on one set can only reach that set's files. The topic layout and the
-// byte layout are the contract; the server's side is in wiki Server-App,
-// "Chunk transfer".
+// frame. The firmware set (fw) is read from its directory, the path set (path)
+// from the paths table; a request on one set can only reach that set's files.
+// The topic layout and the byte layout are the contract; the server's side is
+// in wiki Server-App, "Chunk transfer".
 //
-// Files: service.go (the directories), store.go (the paths table), mqtt.go (the
+// Files: service.go (the directory), store.go (the paths table), mqtt.go (the
 // device payloads, the topic sets and the request handler).
 package transfer
 
@@ -60,7 +58,7 @@ func ValidFileName(name string) bool {
 }
 
 // ChunkCount is how many chunks a file of size bytes splits into. An empty
-// file is one chunk of length 0, so the board still gets the header (and the
+// file is one chunk of length 0, so the mower still gets the header (and the
 // SHA-256 of empty input).
 func ChunkCount(size int64) uint32 {
 	if size <= 0 {
