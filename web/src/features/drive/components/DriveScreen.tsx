@@ -1,5 +1,5 @@
 import { OctagonX } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import PressButton from "@/components/ui/PressButton";
 import RangeSlider from "@/components/ui/RangeSlider";
@@ -7,6 +7,7 @@ import type { MowerState } from "@/data/mower/channel";
 import ConnectionHelp from "@/features/drive/components/ConnectionHelp";
 import HoldButton from "@/features/drive/components/HoldButton";
 import Joystick from "@/features/drive/components/Joystick";
+import { chooseConnection, type Connection } from "@/features/drive/data/connection";
 import { useDriveKeys } from "@/features/drive/hooks/useDriveKeys";
 import { useMowerControl } from "@/features/drive/hooks/useMowerControl";
 import { useWakeLock } from "@/features/drive/hooks/useWakeLock";
@@ -39,9 +40,9 @@ function useCovered(): boolean {
     return settingsOpen || (sideOpen && sideFloats) || (rightOpen && rightFloats);
 }
 
-function Controls({ mower }: { mower: string }) {
-    const control = useMowerControl(mower);
-    const { link, state, metrics, driving, stick, message, certEnds } = useStore(control.store);
+function Controls({ connection, mower }: { connection: Connection; mower: string }) {
+    const control = useMowerControl(connection, mower);
+    const { link, reason, notice, state, metrics, driving, canStart, otherDriver, stick, message } = useStore(control.store);
     const maxSpeed = useDriveSettingsStore((s) => s.maxSpeed);
     const bladeRpm = useDriveSettingsStore((s) => s.bladeRpm);
     const covered = useCovered();
@@ -51,10 +52,6 @@ function Controls({ mower }: { mower: string }) {
     useEffect(() => {
         if (covered) control.stopOwn();
     }, [control, covered]);
-    const certUntil = state?.cert_until;
-    useEffect(() => {
-        if (certUntil) useDriveSettingsStore.setState((s) => ({ certUntil: { ...s.certUntil, [mower]: certUntil } }));
-    }, [mower, certUntil]);
     useWakeLock(driving);
     useDriveKeys(
         !covered,
@@ -71,9 +68,9 @@ function Controls({ mower }: { mower: string }) {
                 <div className="flex min-h-8 items-center gap-2 text-sm">
                     <span aria-hidden className={`h-2.5 w-2.5 shrink-0 rounded-full ${connected ? "bg-ok" : "bg-warn"}`} />
                     <span role="status" className="min-w-0 flex-1 truncate text-fg">
-                        {connected ? `Connected to ${mower}` : link === "replaced" ? "Another device uses the mower" : `Not connected to ${mower}`}
+                        {connected ? `Connected to ${mower}` : (reason ?? `Not connected to ${mower}`)}
                     </span>
-                    {link === "replaced" && (
+                    {link === "waiting" && (
                         <PressButton onPress={() => control.open()} className={`${button} border-line-strong text-fg hover:bg-hover`}>
                             Connect
                         </PressButton>
@@ -81,8 +78,8 @@ function Controls({ mower }: { mower: string }) {
                     {state && <span className="shrink-0 text-muted">{MODE_TEXT[state.mode]}</span>}
                 </div>
 
-                {link === "connecting" && <ConnectionHelp />}
-                {state?.control === "server" && <p className="text-sm text-warn">The server drives the mower. Press Stop to take over.</p>}
+                {link === "connecting" && <ConnectionHelp Steps={connection.Steps} />}
+                {otherDriver && <p className="text-sm text-warn">{otherDriver} drives the mower. Press Stop to take over.</p>}
                 {state?.fault && (
                     <div role="alert" className="flex items-center gap-3 rounded-xl border border-danger bg-danger-soft py-2 pr-2 pl-3 text-sm text-danger">
                         <span className="min-w-0 flex-1">{state.fault.message || state.fault.code}</span>
@@ -91,10 +88,9 @@ function Controls({ mower }: { mower: string }) {
                         </PressButton>
                     </div>
                 )}
-                {certEnds !== null && (
+                {notice && (
                     <p role="alert" className="text-sm text-warn">
-                        The certificate of the mower ends on {new Date(certEnds * 1000).toLocaleDateString()}, and the app could not replace it. Without it, the app can't connect. Turn on mobile data
-                        and open this screen again.
+                        {notice}
                     </p>
                 )}
                 {message && (
@@ -147,7 +143,7 @@ function Controls({ mower }: { mower: string }) {
                 <Joystick x={stick.x} y={stick.y} disabled={!driving} onMove={(x, y) => control.steer(x, y)} />
                 <div className="flex min-w-0 flex-1 flex-col gap-3 @lg:w-32">
                     <PressButton
-                        disabled={state?.mode !== "idle" || driving}
+                        disabled={!canStart}
                         onPress={() => void control.start()}
                         className={`${button} border-accent bg-accent text-on-accent enabled:hover:bg-accent-hover`}
                     >
@@ -173,13 +169,14 @@ function Controls({ mower }: { mower: string }) {
  */
 export default function DriveScreen() {
     const mower = useDriveSettingsStore((s) => s.mower);
+    const [connection] = useState(chooseConnection);
     return (
         <section
             aria-label="Drive"
             className="@container absolute inset-0 z-10 touch-none bg-surface [-webkit-touch-callout:none] lg:inset-x-3 lg:top-3 lg:bottom-auto lg:max-h-[calc(100%-1.5rem)] lg:overflow-y-auto lg:rounded-2xl lg:border lg:border-line lg:shadow-lg"
         >
             <div className="flex h-full flex-col gap-3 p-3 @lg:flex-row @lg:gap-5">
-                <Controls key={mower} mower={mower} />
+                <Controls key={mower} connection={connection} mower={mower} />
             </div>
         </section>
     );

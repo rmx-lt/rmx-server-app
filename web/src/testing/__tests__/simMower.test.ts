@@ -128,7 +128,7 @@ describe("driving and the blade", () => {
 
 describe("who is in control", () => {
     test("the server: only stop, clear_fault and speed_limit work", () => {
-        mower.serverStarts();
+        mower.takenBy("server");
         for (const cmd of ["manual_start", "manual_stop", "blade"]) expect(client.cmd({ cmd, on: false }).error).toBe("not_in_control");
         client.drive(0.5);
         expect(mower.setpoints).toBe(0);
@@ -155,6 +155,33 @@ describe("who is in control", () => {
         expect(mower.mode).toBe("idle");
         expect(client.closed).toEqual([undefined]);
     }, 8000);
+});
+
+test("the server's side: its own command ids and acks, no certificate, and no old setpoints", () => {
+    const frames: Frame[] = [];
+    const server: SimSocket = { send: (text) => frames.push(JSON.parse(text) as Frame), ping() {}, close() {}, terminate() {} };
+    const send = (type: string, data: Record<string, unknown>) => mower.received(server, JSON.stringify({ type, data }));
+    const acks = () => frames.filter((f) => f.type === "cmd/ack").map((f) => f.data);
+    mower.serverConnected(server);
+    expect(frames[0]).toMatchObject({ type: "state", data: { mode: "idle" } });
+
+    client.cmd({ id: "same", cmd: "speed_limit", limits: { max: 1 } });
+    expect(acks()).toHaveLength(0);
+    send("cmd", { id: "same", cmd: "manual_start" });
+    expect(acks()).toMatchObject([{ id: "same", cmd: "manual_start", state: "done" }]);
+    expect(client.state).toMatchObject({ mode: "manual", control: "server" });
+    expect(client.cmd({ cmd: "manual_stop" }).error).toBe("not_in_control");
+    send("cmd", { id: "c", cmd: "cert", part: 1, parts: 1, data: "x" });
+    expect(acks().at(-1)).toMatchObject({ error: "unknown_cmd" });
+
+    const now = Date.now() / 1000;
+    send("drive", { seq: 1, time: now - 1.5, v: 0.5, w: 0 });
+    expect(mower.setpoints).toBe(0);
+    send("drive", { seq: 1, time: now, v: 0.5, w: 0 });
+    expect(mower.setpoints).toBe(1);
+
+    mower.disconnected(client); // the side that is not in control
+    expect(mower.mode).toBe("manual");
 });
 
 test("only /link, and only for the app's origin", async () => {
