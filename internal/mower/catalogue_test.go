@@ -120,17 +120,17 @@ func TestAssembleNeedsIndexAndEveryPartAtItsRevision(t *testing.T) {
 	oldDrive := mustPart(t, part(11, metric("drive.left.speed", "", "number")))
 
 	// A part is missing.
-	if _, missing := Assemble(api.BoardAutopilot, idx, map[string]Part{"battery": battery}); !slices.Equal(missing, []string{"drive"}) {
+	if _, missing := Assemble(idx, map[string]Part{"battery": battery}); !slices.Equal(missing, []string{"drive"}) {
 		t.Fatalf("missing %v", missing)
 	}
 	// A part has another revision: it counts as missing.
-	if _, missing := Assemble(api.BoardAutopilot, idx, map[string]Part{"battery": battery, "drive": oldDrive}); !slices.Equal(missing, []string{"drive"}) {
+	if _, missing := Assemble(idx, map[string]Part{"battery": battery, "drive": oldDrive}); !slices.Equal(missing, []string{"drive"}) {
 		t.Fatalf("missing %v", missing)
 	}
 	// Complete; a retained part the index does not list is ignored.
 	extra := mustPart(t, part(12, metric("gone.metric", "", "number")))
-	cat, missing := Assemble(api.BoardAutopilot, idx, map[string]Part{"battery": battery, "drive": drive, "gone": extra})
-	if len(missing) != 0 || cat.Revision == nil || *cat.Revision != 12 || cat.Board != api.BoardAutopilot {
+	cat, missing := Assemble(idx, map[string]Part{"battery": battery, "drive": drive, "gone": extra})
+	if len(missing) != 0 || cat.Revision == nil || *cat.Revision != 12 {
 		t.Fatalf("%+v %v", cat, missing)
 	}
 	if len(cat.Parts) != 2 || cat.Parts[0].Name != "battery" || cat.Parts[1].Name != "drive" || cat.Parts[1].Label != "Group" {
@@ -145,28 +145,28 @@ func TestAssembleStoredFollowsTheIndexRevision(t *testing.T) {
 		"b":       part(1, metric("b.x", "", "number")),
 		"retired": part(1, metric("retired.x", "", "number")),
 	}
-	if _, ok := assembleStored(api.BoardGateway, stored); ok {
+	if _, ok := assembleStored(stored); ok {
 		t.Fatal("complete with a part of the old revision")
 	}
 	stored["b"] = part(2, metric("b.x", "", "number"))
-	cat, ok := assembleStored(api.BoardGateway, stored)
+	cat, ok := assembleStored(stored)
 	if !ok || *cat.Revision != 2 || len(cat.Parts) != 2 {
 		t.Fatalf("%+v %v", cat, ok)
 	}
 	delete(stored, "index")
-	if _, ok := assembleStored(api.BoardGateway, stored); ok {
+	if _, ok := assembleStored(stored); ok {
 		t.Fatal("complete without an index")
 	}
 }
 
-func catalogue(t *testing.T, board api.Board, metrics ...string) *api.BoardCatalogue {
+func catalogue(t *testing.T, metrics ...string) api.Catalogue {
 	t.Helper()
 	idx := Index{Revision: 1, Parts: []string{"all"}}
-	cat, missing := Assemble(board, idx, map[string]Part{"all": mustPart(t, part(1, metrics...))})
+	cat, missing := Assemble(idx, map[string]Part{"all": mustPart(t, part(1, metrics...))})
 	if len(missing) != 0 {
 		t.Fatal(missing)
 	}
-	return &cat
+	return cat
 }
 
 func keyState(keys []api.KeyStatus, key string) api.KeyStatus {
@@ -178,21 +178,19 @@ func keyState(keys []api.KeyStatus, key string) api.KeyStatus {
 	panic("no key " + key)
 }
 
-func TestResolveKeysAcrossBothBoards(t *testing.T) {
-	autopilot := catalogue(t, api.BoardAutopilot,
+func TestResolveKeys(t *testing.T) {
+	keys := ResolveKeys(catalogue(t,
+		metric("signal.rssi", "signal.strength", "number"),
 		metric("position.lat", "position.lat", "number"),
 		metric("position.lon", "position.lon", "number"),
 		metric("gnss.fix", "gnss.fix", "enum"),
 		metric("battery.pct", "battery.level", "number"),
 		metric("blade.on", "blade.on", "bool"),
-	)
-	gateway := catalogue(t, api.BoardGateway, metric("signal.rssi", "signal.strength", "number"))
-	keys := ResolveKeys(autopilot, gateway)
+	))
 	if len(keys) != len(Keys) {
 		t.Fatalf("%d keys, want %d", len(keys), len(Keys))
 	}
-	// A key may be linked by a metric of either board.
-	if k := keyState(keys, "signal.strength"); k.State != api.KeyLinked || *k.Board != api.BoardGateway || *k.Metric != "signal.rssi" {
+	if k := keyState(keys, "signal.strength"); k.State != api.KeyLinked || *k.Metric != "signal.rssi" {
 		t.Fatalf("%+v", k)
 	}
 	if k := keyState(keys, "battery.level"); k.State != api.KeyLinked || *k.Metric != "battery.pct" {
@@ -200,39 +198,31 @@ func TestResolveKeysAcrossBothBoards(t *testing.T) {
 	}
 	// Not linked by any metric: reported as missing.
 	for _, key := range []string{"position.heading", "path.point", "path.points"} {
-		if k := keyState(keys, key); k.State != api.KeyMissing || k.Metric != nil || k.Board != nil || len(k.Candidates) != 0 {
+		if k := keyState(keys, key); k.State != api.KeyMissing || k.Metric != nil || len(k.Candidates) != 0 {
 			t.Fatalf("%s: %+v", key, k)
 		}
 	}
 }
 
 func TestResolveKeysLinkedTwiceCountsAsNotLinked(t *testing.T) {
-	autopilot := catalogue(t, api.BoardAutopilot,
+	keys := ResolveKeys(catalogue(t,
 		metric("battery.pct", "battery.level", "number"),
 		metric("battery.alt", "battery.level", "number"),
-	)
-	gateway := catalogue(t, api.BoardGateway, metric("signal.rssi", "signal.strength", "number"), metric("signal.alt", "signal.strength", "number"))
-	// The same key on both boards counts too.
-	autopilot2 := catalogue(t, api.BoardAutopilot, metric("signal.x", "signal.strength", "number"))
-	keys := ResolveKeys(autopilot, gateway, autopilot2)
-
-	if k := keyState(keys, "battery.level"); k.State != api.KeyDuplicate || k.Metric != nil || k.Board != nil ||
-		!slices.Equal(k.Candidates, []string{"autopilot:battery.pct", "autopilot:battery.alt"}) {
-		t.Fatalf("%+v", k)
-	}
-	if k := keyState(keys, "signal.strength"); k.State != api.KeyDuplicate || len(k.Candidates) != 3 {
+	))
+	if k := keyState(keys, "battery.level"); k.State != api.KeyDuplicate || k.Metric != nil ||
+		!slices.Equal(k.Candidates, []string{"battery.pct", "battery.alt"}) {
 		t.Fatalf("%+v", k)
 	}
 }
 
 func TestResolveKeysWithoutACatalogue(t *testing.T) {
-	for _, k := range ResolveKeys(nil, nil) {
+	for _, k := range ResolveKeys(api.Catalogue{}) {
 		if k.State != api.KeyMissing {
 			t.Fatalf("%+v", k)
 		}
 	}
 	// A key the server does not know changes nothing.
-	keys := ResolveKeys(catalogue(t, api.BoardGateway, metric("x.y", "unknown.key", "number")))
+	keys := ResolveKeys(catalogue(t, metric("x.y", "unknown.key", "number")))
 	if len(keys) != len(Keys) {
 		t.Fatalf("%d keys", len(keys))
 	}
@@ -244,7 +234,7 @@ func TestResolveKeysWithoutACatalogue(t *testing.T) {
 }
 
 func TestResolveKeysChecksTheKeysType(t *testing.T) {
-	cat := catalogue(t, api.BoardAutopilot,
+	cat := catalogue(t,
 		metric("blade.on", "blade.on", "number"), // a bool key
 		metric("gnss.fix", "gnss.fix", "number"), // an enum key
 		metric("path.point", "path.point", "number"),
@@ -260,27 +250,27 @@ func TestResolveKeysChecksTheKeysType(t *testing.T) {
 	}
 	// An enum key needs the key's values in the key's order.
 	swapped := strings.Replace(metric("gnss.fix", "gnss.fix", "enum"), `"none", "single"`, `"single", "none"`, 1)
-	if k := keyState(ResolveKeys(catalogue(t, api.BoardAutopilot, swapped)), "gnss.fix"); k.State != api.KeyWrongType {
+	if k := keyState(ResolveKeys(catalogue(t, swapped)), "gnss.fix"); k.State != api.KeyWrongType {
 		t.Fatalf("%+v", k)
 	}
-	if k := keyState(ResolveKeys(catalogue(t, api.BoardAutopilot, metric("gnss.fix", "gnss.fix", "enum"))), "gnss.fix"); k.State != api.KeyLinked {
+	if k := keyState(ResolveKeys(catalogue(t, metric("gnss.fix", "gnss.fix", "enum"))), "gnss.fix"); k.State != api.KeyLinked {
 		t.Fatalf("%+v", k)
 	}
 }
 
 func TestFindMetricMatchesFamilyMembers(t *testing.T) {
-	cat := catalogue(t, api.BoardGateway,
+	cat := catalogue(t,
 		metric("usage.total.up", "", "number"),
 		strings.Replace(metric("usage.mqtt.up.*", "", "number"), `"gauge"`, `"counter"`, 1),
 	)
-	if m, ok := FindMetric(*cat, "usage.total.up"); !ok || m.Name != "usage.total.up" {
+	if m, ok := FindMetric(cat, "usage.total.up"); !ok || m.Name != "usage.total.up" {
 		t.Fatal(m, ok)
 	}
-	if m, ok := FindMetric(*cat, "usage.mqtt.up.autopilot/telemetry"); !ok || m.Kind != "counter" {
+	if m, ok := FindMetric(cat, "usage.mqtt.up.cmd/ack"); !ok || m.Kind != "counter" {
 		t.Fatal(m, ok)
 	}
 	for _, name := range []string{"usage.mqtt.up.", "usage.mqtt.up.a.b", "usage.mqtt.down.x", "usage"} {
-		if _, ok := FindMetric(*cat, name); ok {
+		if _, ok := FindMetric(cat, name); ok {
 			t.Errorf("%s found", name)
 		}
 	}
@@ -297,7 +287,7 @@ func TestMetricNames(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if !ValidMetricName("usage.mqtt.up.autopilot/telemetry") || !ValidMetricName("usage.mqtt.up.mower/status/server") {
+	if !ValidMetricName("usage.mqtt.up.cmd/ack") || !ValidMetricName("usage.mqtt.up.mower/status/server") {
 		t.Error("family member rejected")
 	}
 	if ValidMetricName("") || ValidMetricName("a\x00b") || ValidMetricName("a\nb") || ValidMetricName("\xff") {

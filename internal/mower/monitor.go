@@ -18,8 +18,8 @@ import (
 )
 
 // Monitor streams (wiki Mower-Protocol §15): a short, fast stream of chosen
-// metrics of one board, started with monitor_start and kept alive while a
-// client watches. The board ends a stream by itself `hold` seconds after the
+// metrics of one mower, started with monitor_start and kept alive while a
+// client watches. The mower ends a stream by itself `hold` seconds after the
 // last monitor_start, so a stream nobody watches costs nothing: the server
 // only extends it while the last watch request is recent, and says
 // monitor_stop when the watching stops.
@@ -37,7 +37,6 @@ const (
 
 type streamKey struct {
 	device core.DeviceID
-	board  api.Board
 	rate   float64
 	// metrics, sorted and joined by a newline.
 	metrics string
@@ -53,31 +52,26 @@ type stream struct {
 	lastStart time.Time
 }
 
-type budgetKey struct {
-	device core.DeviceID
-	board  api.Board
-}
-
 type budget struct{ total, used float64 }
 
 type monitors struct {
 	mu      sync.Mutex
 	streams map[streamKey]*stream
-	budgets map[budgetKey]budget
+	budgets map[core.DeviceID]budget
 }
 
 func (m *monitors) init() {
 	m.streams = map[streamKey]*stream{}
-	m.budgets = map[budgetKey]budget{}
+	m.budgets = map[core.DeviceID]budget{}
 }
 
 // describe is the API view of a stream; call it with mu held.
 func (m *monitors) describe(st *stream) api.MonitorWatching {
 	w := api.MonitorWatching{
-		Device: string(st.key.device), Board: st.key.board, Session: st.session, State: st.state,
+		Device: string(st.key.device), Session: st.session, State: st.state,
 		Metrics: slices.Clone(st.metrics), Rate: st.key.rate,
 	}
-	if b, ok := m.budgets[budgetKey{st.key.device, st.key.board}]; ok {
+	if b, ok := m.budgets[st.key.device]; ok {
 		total, used := b.total, b.used
 		w.Budget, w.Used = &total, &used
 	}
@@ -85,15 +79,12 @@ func (m *monitors) describe(st *stream) api.MonitorWatching {
 }
 
 // Watch starts a stream, or keeps the one that already runs for the same
-// board, metrics and rate. It returns at once: the board's answer arrives as a
+// metrics and rate. It returns at once: the mower's answer arrives as a
 // MsgMonitor. The client sends it again every few seconds while it watches.
 func (s *Service) Watch(ctx context.Context, user core.CurrentUser, req api.RequestMonitorWatch) (api.MonitorWatching, error) {
 	device, ok := core.ParseDeviceID(req.Device)
 	if !ok {
 		return api.MonitorWatching{}, apperr.NotFound("device not found")
-	}
-	if req.Board != api.BoardGateway && req.Board != api.BoardAutopilot {
-		return api.MonitorWatching{}, apperr.BadRequest("board must be gateway or autopilot")
 	}
 	if len(req.Metrics) < 1 || len(req.Metrics) > maxMonitorMetrics {
 		return api.MonitorWatching{}, apperr.BadRequest("metrics takes 1 to %d names", maxMonitorMetrics)
@@ -116,18 +107,18 @@ func (s *Service) Watch(ctx context.Context, user core.CurrentUser, req api.Requ
 	if err != nil {
 		return api.MonitorWatching{}, apperr.DB(err)
 	}
-	if err := checkAllowed(row, req.Board, "monitor_start"); err != nil {
+	if err := checkAllowed(row, "monitor_start"); err != nil {
 		return api.MonitorWatching{}, err
 	}
-	cats, err := loadCatalogues(ctx, s.pool, device)
+	cat, err := loadCatalogue(ctx, s.pool, device)
 	if err != nil {
 		return api.MonitorWatching{}, apperr.DB(err)
 	}
-	if err := checkMetricsOffered(cats[req.Board], req.Board, metrics, req.Rate); err != nil {
+	if err := checkMetricsOffered(cat, metrics, req.Rate); err != nil {
 		return api.MonitorWatching{}, err
 	}
 
-	key := streamKey{device, req.Board, req.Rate, strings.Join(metrics, "\n")}
+	key := streamKey{device, req.Rate, strings.Join(metrics, "\n")}
 	now := s.now()
 	s.mon.mu.Lock()
 	if st, ok := s.mon.streams[key]; ok {
@@ -153,15 +144,15 @@ func (s *Service) Watch(ctx context.Context, user core.CurrentUser, req api.Requ
 
 // checkMetricsOffered checks the metrics and the rate against the catalogue in
 // use, when there is one: every metric exists and offers the rate (§15). The
-// board checks too; this saves the trip. Without a catalogue the board decides.
-func checkMetricsOffered(cat api.BoardCatalogue, board api.Board, metrics []string, rate float64) error {
+// mower checks too; this saves the trip. Without a catalogue the mower decides.
+func checkMetricsOffered(cat api.Catalogue, metrics []string, rate float64) error {
 	if cat.Revision == nil {
 		return nil
 	}
 	for _, name := range metrics {
 		m, ok := FindMetric(cat, name)
 		if !ok {
-			return apperr.BadRequest("the %s has no metric %q", board, truncate(name, 40))
+			return apperr.BadRequest("the mower has no metric %q", truncate(name, 40))
 		}
 		if !slices.Contains(m.Rates, rate) {
 			return apperr.BadRequest("metric %q is not offered at %g samples per second", truncate(name, 40), rate)
@@ -218,7 +209,7 @@ func (s *Service) Streams(name string) (api.MonitorStreams, error) {
 func (s *Service) sendMonitorStart(ctx context.Context, st *stream) error {
 	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 	_, err := s.dispatch(ctx, outgoing{
-		device: st.key.device, board: st.key.board, cmd: "monitor_start",
+		device: st.key.device, cmd: "monitor_start",
 		params: map[string]json.RawMessage{
 			"session": raw(st.session), "metrics": raw(st.metrics), "rate": raw(st.key.rate), "hold": raw(monitorHold),
 		},
@@ -239,7 +230,7 @@ func (s *Service) monitorStartAck(st *stream, a Ack) {
 	}
 	s.mon.mu.Lock()
 	if res.Budget != nil && res.Used != nil {
-		s.mon.budgets[budgetKey{st.key.device, st.key.board}] = budget{*res.Budget, *res.Used}
+		s.mon.budgets[st.key.device] = budget{*res.Budget, *res.Used}
 	}
 	current := s.mon.streams[st.key] == st
 	switch {
@@ -279,7 +270,7 @@ func (s *Service) stopStream(ctx context.Context, st *stream, state api.MonitorS
 	if state == api.MonitorStopped {
 		raw, _ := json.Marshal(st.session)
 		if _, err := s.dispatch(ctx, outgoing{
-			device: st.key.device, board: st.key.board, cmd: "monitor_stop",
+			device: st.key.device, cmd: "monitor_stop",
 			params: map[string]json.RawMessage{"session": raw},
 		}); err != nil {
 			slog.Warn("sending monitor_stop failed", "device", string(st.key.device), "error", err)
@@ -326,7 +317,7 @@ type Samples struct {
 	Samples [][]*float64
 }
 
-// ParseSamples checks a samples message from <board>/monitor. A value is a
+// ParseSamples checks a samples message. A value is a
 // number, a bool (1 or 0) or null.
 func ParseSamples(payload []byte) (Samples, error) {
 	var raw struct {
@@ -380,7 +371,7 @@ func ParseSamples(payload []byte) (Samples, error) {
 
 // ingestSamples relays the samples of a stream somebody watches to the
 // WebSocket. Samples of a stream nobody watches (it just ended) are dropped.
-func (s *Service) ingestSamples(device core.DeviceID, board api.Board, payload []byte) error {
+func (s *Service) ingestSamples(device core.DeviceID, payload []byte) error {
 	smp, err := ParseSamples(payload)
 	if err != nil {
 		return bad(err)
@@ -388,7 +379,7 @@ func (s *Service) ingestSamples(device core.DeviceID, board api.Board, payload [
 	s.mon.mu.Lock()
 	var st *stream
 	for _, c := range s.mon.streams {
-		if c.key.device == device && c.key.board == board && c.session == smp.Session {
+		if c.key.device == device && c.session == smp.Session {
 			st = c
 			break
 		}
@@ -405,7 +396,7 @@ func (s *Service) ingestSamples(device core.DeviceID, board api.Board, payload [
 		return bad(errors.New("samples carry other metrics than the stream asked for"))
 	}
 	s.send(api.MsgMonitorSamples{
-		Device: string(device), Board: board, Session: smp.Session, Index: smp.Index,
+		Device: string(device), Session: smp.Session, Index: smp.Index,
 		Time: smp.Time.UTC(), Rate: smp.Rate, Metrics: smp.Metrics, Samples: smp.Samples,
 	})
 	return nil

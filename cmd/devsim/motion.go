@@ -3,10 +3,11 @@ package main
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"time"
 )
 
-// The autopilot's clock tick: link, fix and faults, live driving, the path
+// The mower's clock tick: link, fix and faults, live driving, the path
 // follower, recording, a simple motion and battery model, telemetry.
 
 const (
@@ -101,10 +102,7 @@ func (a *autopilot) step(now time.Time) {
 		a.finishRestart(now)
 		dt = 0
 	}
-	if a.lastHB.IsZero() || now.Sub(a.lastHB) >= time.Second {
-		a.lastHB = now
-		a.gw.apHeartbeat(now)
-	}
+	a.updateReach(now)
 	a.stepLink(now)
 	a.stepFix(now)
 	if a.mode != "fault" {
@@ -113,6 +111,7 @@ func (a *autopilot) step(now time.Time) {
 		}
 	}
 	a.stepBattery(dt)
+	a.stepNTRIP(dt)
 
 	// Live driving: no valid setpoint for 0.5 s stops the machine (§9).
 	if a.driving && now.Sub(a.lastDriveAt) >= driveTimeout {
@@ -124,8 +123,8 @@ func (a *autopilot) step(now time.Time) {
 	a.integrate(dt)
 	a.stepRecording(now)
 
-	if a.boardUp(now) {
-		a.publishState(now) // a change while the link is down is held or retained for the server
+	if a.online && a.linkSeen {
+		a.publishState(now) // a change while the server is away is retained for it
 	}
 	if a.rawUp {
 		a.confirmUpdate()
@@ -145,13 +144,13 @@ func (a *autopilot) finishRestart(now time.Time) {
 	a.startUp(now, a.bootReason)
 }
 
-// stepLink follows the server link of §4.2: up when the gateway says MQTT and
-// the server are up and the board link works; lost after 10 s down.
+// stepLink follows the server link of §4.2: up when MQTT and the server are up,
+// lost after 10 s down.
 func (a *autopilot) stepLink(now time.Time) {
-	raw := a.boardUp(now) && a.gwMQTT && a.gwServer
+	raw := a.online && a.serverOnline
 	switch {
 	case raw && !a.rawUp:
-		a.rawUp, a.lost, a.downSince = true, false, time.Time{}
+		a.rawUp, a.linkSeen, a.lost, a.downSince = true, true, false, time.Time{}
 		a.lastState = ""
 		a.publishCatalogue()
 	case !raw && a.rawUp:
@@ -163,10 +162,14 @@ func (a *autopilot) stepLink(now time.Time) {
 	}
 }
 
-// onLinkLost is what the autopilot does when the server link is lost (§7.1).
+// onLinkLost is what the mower does when the server link is lost (§7.1, §15).
+// It goes on driving for the direct link (§17.5).
 func (a *autopilot) onLinkLost(now time.Time) {
-	a.blade = false
 	a.mon.endAll()
+	if a.control == "link" {
+		return
+	}
+	a.blade = false
 	switch a.mode {
 	case "path":
 		if a.paused == nil || *a.paused == "fix" {
@@ -281,7 +284,7 @@ func (a *autopilot) stepPath(now time.Time) {
 		v = -v
 	}
 	a.tgtV, a.tgtW = v, w
-	a.blade = p.bladeOn[p.idx] // back to the segment's blade state after any pause
+	a.blade, a.bladeSet = p.bladeOn[p.idx], pathBladeRPM // back to the segment's blade state after any pause
 }
 
 // ---- the machine ------------------------------------------------------------------
@@ -306,7 +309,7 @@ func (a *autopilot) integrate(dt float64) {
 	a.vr = a.speed + a.omega*trackWidth/2
 	target := 0.0
 	if a.blade {
-		target = 2900
+		target = a.bladeSet
 	}
 	a.bladeRPM = approach(a.bladeRPM, target, 3000, 3000, dt)
 }
@@ -388,6 +391,9 @@ func (a *autopilot) stopRecording(now time.Time, flush bool) int {
 // ---- telemetry --------------------------------------------------------------------
 
 func (a *autopilot) stepTelemetry(now time.Time) {
+	if !a.online {
+		return
+	}
 	metrics := map[string]any{}
 	for _, d := range a.defs {
 		period := d.Period
@@ -396,11 +402,20 @@ func (a *autopilot) stepTelemetry(now time.Time) {
 		}
 		last := a.tele[d.Name]
 		if last.IsZero() || now.Sub(last) >= time.Duration(period*float64(time.Second))-50*time.Millisecond {
-			metrics[d.Name] = a.value(d.Name)
 			a.tele[d.Name] = now
+			family, isFamily := strings.CutSuffix(d.Name, "*")
+			if !isFamily {
+				metrics[d.Name] = a.value(d.Name)
+				continue
+			}
+			for topic := range a.usage {
+				if v := a.value(family + topic); v != nil {
+					metrics[family+topic] = v
+				}
+			}
 		}
 	}
-	if len(metrics) == 0 || !a.boardUp(now) {
+	if len(metrics) == 0 {
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{"time": a.timeOrNil(now), "boot": a.st.Boot, "metrics": metrics})
@@ -517,10 +532,8 @@ func (a *autopilot) value(name string) any {
 		return 12
 	case "system.temperature":
 		return roundTo(41+math.Abs(a.speed)*8+wobble(up, 240, 1.5), 1)
-	case "link.crc_errors":
-		return 0
-	case "link.dropped":
-		return a.dropped
+	case "signal.rssi":
+		return int(math.Round(float64(a.sw.signal) + wobble(up, 90, 2)))
 	}
-	return nil
+	return a.usageValue(name)
 }

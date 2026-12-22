@@ -1,8 +1,7 @@
 // Package mower is the server's view of the mowers (wiki Mower-Protocol and
 // wiki Server-App, "Mower ingest"): the devices it learns from the topics
-// under mower/<name>/gateway/ and mower/<name>/autopilot/, the state and
-// metric catalogues of both boards, the telemetry as time series by metric
-// name, the autopilot's events, and the API and WebSocket that show it.
+// under mower/<name>/, their state and metric catalogue, the telemetry as time
+// series by metric name, the events, and the API and WebSocket that show it.
 //
 // The server holds no formulas or hardware constants here: it stores and
 // shows what the mower sends. The only things it knows about a mower are the
@@ -22,6 +21,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/apperr"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
 )
 
 // Limits of the history and events queries.
@@ -57,6 +57,8 @@ type Service struct {
 	ntrip *ntripSync
 	// certDir holds the certificates of the direct links (cert.go).
 	certDir string
+	// enroll gives mowers their certificates (enroll.go).
+	enroll enrolling
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }
@@ -71,6 +73,7 @@ func New(pool *db.Pool, push Pusher) *Service {
 	}
 	s.mon.init()
 	s.drv.init()
+	s.enroll.init()
 	return s
 }
 
@@ -79,17 +82,22 @@ func New(pool *db.Pool, push Pusher) *Service {
 func (s *Service) Connect(pub Publisher) { s.pub = pub }
 
 // Run sends again the commands that get no ack, keeps the monitor streams
-// alive, and returns when ctx ends. Commands that were open when the server
+// alive, renews the revocation list, and returns when ctx ends. Commands that were open when the server
 // last stopped are closed with an unknown outcome first.
 func (s *Service) Run(ctx context.Context) {
 	s.base.Store(&ctx)
 	s.recoverOpen(ctx)
+	s.maintainEnroll(ctx)
 	tick := time.NewTicker(tickInterval)
 	defer tick.Stop()
+	maintain := time.NewTicker(maintainEvery)
+	defer maintain.Stop()
 	for {
 		select {
 		case <-tick.C:
 			s.tick(ctx, s.now())
+		case <-maintain.C:
+			s.maintainEnroll(ctx)
 		case <-ctx.Done():
 			return
 		}
@@ -115,21 +123,17 @@ func (s *Service) send(msg any) {
 	}
 }
 
-func (s *Service) changed(device core.DeviceID, board *api.Board, change string) {
-	s.send(api.MsgDeviceChanged{Device: string(device), Board: board, Change: change})
+func (s *Service) changed(device core.DeviceID, change string) {
+	s.send(api.MsgDeviceChanged{Device: string(device), Change: change})
 }
 
 // ---- Ingest -------------------------------------------------------------------------------
 
-// HandleMessage handles one message under mower/<device>/gateway/ or
-// mower/<device>/autopilot/. suffix is the topic below the device ("gateway/state").
+// HandleMessage handles one message on a topic of Register. suffix is the topic
+// below the device ("metrics/battery").
 // A message that does not follow the contract is logged and dropped: nothing a
 // device sends may stop the server or damage what it holds.
 func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffix string, payload []byte) {
-	board, kind, part := parseSuffix(suffix)
-	if kind == topicOther {
-		return // commands, recording, chunk transfer: not handled here
-	}
 	if len(payload) == 0 {
 		return // an emptied retained topic
 	}
@@ -139,27 +143,32 @@ func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffi
 		return
 	}
 	var err error
-	switch kind {
-	case topicStatus:
+	switch suffix {
+	case "status":
 		err = s.ingestStatus(ctx, device, payload)
-	case topicState:
-		err = s.ingestState(ctx, device, board, payload)
-	case topicTelemetry:
-		err = s.ingestTelemetry(ctx, device, board, payload)
-	case topicEvent:
-		err = s.ingestEvent(ctx, device, board, payload)
-	case topicMetrics:
-		err = s.ingestCatalogue(ctx, device, board, part, payload)
-	case topicAck:
-		err = s.ingestAck(ctx, device, board, payload)
-	case topicMonitor:
-		err = s.ingestSamples(device, board, payload)
+	case "state":
+		err = s.ingestState(ctx, device, payload)
+	case "telemetry":
+		err = s.ingestTelemetry(ctx, device, payload)
+	case "event":
+		err = s.ingestEvent(ctx, device, payload)
+	case "cmd/ack":
+		err = s.ingestAck(ctx, device, payload)
+	case "monitor":
+		err = s.ingestSamples(device, payload)
+	default:
+		part, _ := strings.CutPrefix(suffix, "metrics/")
+		if !ValidPartName(part) {
+			err = bad(errors.New("not a catalogue part name"))
+			break
+		}
+		err = s.ingestCatalogue(ctx, device, part, payload)
 	}
-	var bad badMessage
+	var badMsg badMessage
 	switch {
 	case err == nil:
-	case errors.As(err, &bad):
-		log.Warn("dropping a message that does not follow the contract", "reason", bad.Error())
+	case errors.As(err, &badMsg):
+		log.Warn("dropping a message that does not follow the contract", "reason", badMsg.Error())
 	case ctx.Err() == nil:
 		log.Error("storing a message failed", "error", err)
 	}
@@ -182,15 +191,18 @@ func (s *Service) ingestStatus(ctx context.Context, device core.DeviceID, payloa
 		if err := touchDevice(ctx, tx, device, now); err != nil {
 			return err
 		}
-		return setGatewayStatus(ctx, tx, device, status, now)
+		return setStatus(ctx, tx, device, status, now)
 	})
 	if err == nil {
-		s.changed(device, nil, "status")
+		if status == StatusOnline && !mqtt.Retained(ctx) {
+			s.noteOnline(ctx, device)
+		}
+		s.changed(device, "status")
 	}
 	return err
 }
 
-func (s *Service) ingestState(ctx context.Context, device core.DeviceID, board api.Board, payload []byte) error {
+func (s *Service) ingestState(ctx context.Context, device core.DeviceID, payload []byte) error {
 	st, err := ParseState(payload)
 	if err != nil {
 		return bad(err)
@@ -203,33 +215,34 @@ func (s *Service) ingestState(ctx context.Context, device core.DeviceID, board a
 		}
 		if st.Boot != nil {
 			var err error
-			if restarted, err = noteBoot(ctx, tx, device, board, *st.Boot, now); err != nil {
+			if restarted, err = noteBoot(ctx, tx, device, *st.Boot, now); err != nil {
 				return err
 			}
 		}
-		return saveState(ctx, tx, device, board, payload, now)
+		return saveState(ctx, tx, device, payload, now)
 	})
 	if err == nil {
 		if restarted {
-			s.boardRestarted(ctx, device, board)
-			s.changed(device, &board, "boot")
+			s.mowerRestarted(ctx, device)
+			s.changed(device, "boot")
 		}
-		s.changed(device, &board, "state")
-		if board == api.BoardGateway {
-			s.syncNTRIP(ctx, device, st)
+		s.changed(device, "state")
+		s.syncNTRIP(ctx, device, st)
+		if st.CertUntil != nil {
+			s.noteCertUntil(ctx, device, *st.CertUntil)
 		}
 	}
 	return err
 }
 
-func (s *Service) ingestTelemetry(ctx context.Context, device core.DeviceID, board api.Board, payload []byte) error {
+func (s *Service) ingestTelemetry(ctx context.Context, device core.DeviceID, payload []byte) error {
 	t, err := ParseTelemetry(payload)
 	if err != nil {
 		return bad(err)
 	}
 	if t.Skipped > 0 {
 		slog.Warn("telemetry values left out: not a number, bool or null, or an invalid name",
-			"device", string(device), "board", string(board), "count", t.Skipped)
+			"device", string(device), "count", t.Skipped)
 	}
 	now := s.now()
 	at := StoredTime(t.Time, now)
@@ -239,27 +252,27 @@ func (s *Service) ingestTelemetry(ctx context.Context, device core.DeviceID, boa
 			return err
 		}
 		var err error
-		if restarted, err = noteBoot(ctx, tx, device, board, t.Boot, now); err != nil {
+		if restarted, err = noteBoot(ctx, tx, device, t.Boot, now); err != nil {
 			return err
 		}
-		return saveTelemetry(ctx, tx, device, board, t.Boot, at, t.Readings)
+		return saveTelemetry(ctx, tx, device, t.Boot, at, t.Readings)
 	})
 	if err != nil {
 		return err
 	}
 	if restarted {
-		s.boardRestarted(ctx, device, board)
-		s.changed(device, &board, "boot")
+		s.mowerRestarted(ctx, device)
+		s.changed(device, "boot")
 	}
 	values := make([]api.MetricValue, len(t.Readings))
 	for i, r := range t.Readings {
 		values[i] = api.MetricValue{Metric: r.Metric, Value: r.Value}
 	}
-	s.send(api.MsgTelemetry{Device: string(device), Board: board, Time: at, Boot: t.Boot, Values: values})
+	s.send(api.MsgTelemetry{Device: string(device), Time: at, Boot: t.Boot, Values: values})
 	return nil
 }
 
-func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, board api.Board, payload []byte) error {
+func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload []byte) error {
 	e, err := ParseEvent(payload)
 	if err != nil {
 		return bad(err)
@@ -271,28 +284,28 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, board a
 			return err
 		}
 		var err error
-		if restarted, err = noteBoot(ctx, tx, device, board, e.Boot, now); err != nil {
+		if restarted, err = noteBoot(ctx, tx, device, e.Boot, now); err != nil {
 			return err
 		}
-		fresh, err = saveEvent(ctx, tx, device, board, e, StoredTime(e.Time, now), now)
+		fresh, err = saveEvent(ctx, tx, device, e, StoredTime(e.Time, now), now)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 	if restarted {
-		s.boardRestarted(ctx, device, board)
-		s.changed(device, &board, "boot")
+		s.mowerRestarted(ctx, device)
+		s.changed(device, "boot")
 	}
 	if fresh {
-		s.changed(device, &board, "event")
+		s.changed(device, "event")
 	} else {
 		slog.Debug("dropping an event already seen", "device", string(device), "boot", e.Boot, "seq", e.Seq)
 	}
 	return nil
 }
 
-func (s *Service) ingestCatalogue(ctx context.Context, device core.DeviceID, board api.Board, part string, payload []byte) error {
+func (s *Service) ingestCatalogue(ctx context.Context, device core.DeviceID, part string, payload []byte) error {
 	var revision int64
 	if part == IndexPart {
 		idx, err := ParseIndex(payload)
@@ -307,7 +320,7 @@ func (s *Service) ingestCatalogue(ctx context.Context, device core.DeviceID, boa
 		}
 		revision = p.Revision
 		if len(p.Skipped) > 0 {
-			slog.Warn("catalogue entries left out", "device", string(device), "board", string(board), "part", part, "reasons", p.Skipped)
+			slog.Warn("catalogue entries left out", "device", string(device), "part", part, "reasons", p.Skipped)
 		}
 	}
 	now := s.now()
@@ -316,34 +329,34 @@ func (s *Service) ingestCatalogue(ctx context.Context, device core.DeviceID, boa
 		if err := touchDevice(ctx, tx, device, now); err != nil {
 			return err
 		}
-		if err := savePart(ctx, tx, device, board, part, revision, payload, now); err != nil {
+		if err := savePart(ctx, tx, device, part, revision, payload, now); err != nil {
 			return err
 		}
-		stored, err := loadParts(ctx, tx, device, board)
+		stored, err := loadParts(ctx, tx, device)
 		if err != nil {
 			return err
 		}
-		cat, ok := assembleStored(board, stored)
+		cat, ok := assembleStored(stored)
 		if !ok {
 			return nil
 		}
-		changed, err = saveCatalogue(ctx, tx, device, board, cat, now)
+		changed, err = saveCatalogue(ctx, tx, device, cat, now)
 		return err
 	})
 	if err == nil && changed {
-		s.changed(device, &board, "catalogue")
+		s.changed(device, "catalogue")
 	}
 	return err
 }
 
-// assembleStored builds the catalogue the stored messages of a board
+// assembleStored builds the catalogue the stored messages of a mower
 // describe, if they are complete (see Assemble).
-func assembleStored(board api.Board, stored map[string][]byte) (api.BoardCatalogue, bool) {
+func assembleStored(stored map[string][]byte) (api.Catalogue, bool) {
 	idx, parts, ok := parseStored(stored)
 	if !ok {
-		return api.BoardCatalogue{}, false
+		return api.Catalogue{}, false
 	}
-	cat, missing := Assemble(board, idx, parts)
+	cat, missing := Assemble(idx, parts)
 	return cat, len(missing) == 0
 }
 
@@ -380,29 +393,13 @@ func (s *Service) Devices(ctx context.Context) (api.DeviceList, error) {
 	}
 	out := api.DeviceList{Devices: make([]api.DeviceSummary, 0, len(rows))}
 	for _, r := range rows {
-		sum := api.DeviceSummary{Name: r.name, FirstSeen: r.firstSeen, LastSeen: r.lastSeen, GatewayStatus: r.gatewayStatus}
-		if st, err := ParseState(r.autopilot.state); err == nil && r.autopilot.state != nil && st.Mode != "" {
-			mode := st.Mode
-			sum.AutopilotMode = &mode
+		sum := api.DeviceSummary{Name: r.name, FirstSeen: r.firstSeen, LastSeen: r.lastSeen, Status: r.status}
+		if st, err := ParseState(r.state); err == nil && st.Mode != "" {
+			sum.Mode = &st.Mode
 		}
-		sum.AutopilotStale = stale(r)
 		out.Devices = append(out.Devices, sum)
 	}
 	return out, nil
-}
-
-func stale(r deviceRow) bool {
-	status := ""
-	if r.gatewayStatus != nil {
-		status = *r.gatewayStatus
-	}
-	link := ""
-	if r.gateway.state != nil {
-		if st, err := ParseState(r.gateway.state); err == nil {
-			link = st.AutopilotLink
-		}
-	}
-	return AutopilotStale(status, link)
 }
 
 // Device returns everything the server knows about one device except the metric history and the events.
@@ -418,8 +415,12 @@ func (s *Service) Device(ctx context.Context, name string) (api.DeviceDetail, er
 	if err != nil {
 		return api.DeviceDetail{}, apperr.DB(err)
 	}
-	cats, err := loadCatalogues(ctx, s.pool, id)
+	cat, err := loadCatalogue(ctx, s.pool, id)
 	if err != nil {
+		return api.DeviceDetail{}, apperr.DB(err)
+	}
+	keys := ResolveKeys(cat)
+	if err := s.pending(ctx, id, &cat); err != nil {
 		return api.DeviceDetail{}, apperr.DB(err)
 	}
 	latest, err := listLatest(ctx, s.pool, id)
@@ -428,35 +429,23 @@ func (s *Service) Device(ctx context.Context, name string) (api.DeviceDetail, er
 	}
 	d := api.DeviceDetail{
 		Name: row.name, FirstSeen: row.firstSeen, LastSeen: row.lastSeen,
-		GatewayStatus:  row.gatewayStatus,
-		AutopilotStale: stale(row),
-		Gateway:        boardState(api.BoardGateway, row.gateway),
-		Autopilot:      boardState(api.BoardAutopilot, row.autopilot),
-		Latest:         latest,
+		Status: row.status, Boot: row.boot, BootSeenAt: row.bootSeenAt,
+		State: json.RawMessage(row.state), StateReceivedAt: row.receivedAt,
+		Catalogue: cat, Keys: keys, Latest: latest,
+	}
+	if st, err := ParseState(row.state); err == nil && st.Protocol != "" {
+		ok := ProtocolSupported(st.Protocol)
+		d.ProtocolSupported = &ok
 	}
 	if d.Latest == nil {
 		d.Latest = []api.LatestValue{}
 	}
-	var inUse []*api.BoardCatalogue
-	for _, board := range []api.Board{api.BoardGateway, api.BoardAutopilot} {
-		cat, have := cats[board]
-		if !have {
-			cat = api.BoardCatalogue{Board: board, Parts: []api.CataloguePart{}, MissingParts: []string{}}
-		} else {
-			inUse = append(inUse, &cat)
-		}
-		if err := s.pending(ctx, id, board, &cat); err != nil {
-			return api.DeviceDetail{}, apperr.DB(err)
-		}
-		d.Catalogues = append(d.Catalogues, cat)
-	}
-	d.Keys = ResolveKeys(inUse...)
 	return d, nil
 }
 
 // pending fills in a newer revision the index announces and the parts of it still missing.
-func (s *Service) pending(ctx context.Context, id core.DeviceID, board api.Board, cat *api.BoardCatalogue) error {
-	stored, err := loadParts(ctx, s.pool, id, board)
+func (s *Service) pending(ctx context.Context, id core.DeviceID, cat *api.Catalogue) error {
+	stored, err := loadParts(ctx, s.pool, id)
 	if err != nil {
 		return err
 	}
@@ -464,25 +453,13 @@ func (s *Service) pending(ctx context.Context, id core.DeviceID, board api.Board
 	if !ok || (cat.Revision != nil && *cat.Revision == idx.Revision) {
 		return nil
 	}
-	_, missing := Assemble(board, idx, parts)
+	_, missing := Assemble(idx, parts)
 	if len(missing) == 0 {
 		return nil // complete: saveCatalogue has it, or is about to
 	}
 	rev := idx.Revision
 	cat.PendingRevision, cat.MissingParts = &rev, missing
 	return nil
-}
-
-func boardState(board api.Board, r boardRow) api.BoardState {
-	b := api.BoardState{Board: board, Boot: r.boot, BootSeenAt: r.bootSeenAt, StateReceivedAt: r.receivedAt}
-	if r.state != nil {
-		b.State = json.RawMessage(r.state)
-		if st, err := ParseState(r.state); err == nil && st.Protocol != "" {
-			ok := ProtocolSupported(st.Protocol)
-			b.ProtocolSupported = &ok
-		}
-	}
-	return b
 }
 
 // History returns the stored values of one metric. A counter is returned as
@@ -492,9 +469,6 @@ func (s *Service) History(ctx context.Context, req api.RequestMetricHistory) (ap
 	id, ok := core.ParseDeviceID(req.Device)
 	if !ok {
 		return api.MetricHistory{}, apperr.NotFound("device not found")
-	}
-	if req.Board != api.BoardGateway && req.Board != api.BoardAutopilot {
-		return api.MetricHistory{}, apperr.BadRequest("board must be gateway or autopilot")
 	}
 	if !ValidMetricName(req.Metric) {
 		return api.MetricHistory{}, apperr.BadRequest("metric is not a valid metric name")
@@ -523,20 +497,18 @@ func (s *Service) History(ctx context.Context, req api.RequestMetricHistory) (ap
 		return api.MetricHistory{}, apperr.DB(err)
 	}
 	kind := ""
-	cats, err := loadCatalogues(ctx, s.pool, id)
+	cat, err := loadCatalogue(ctx, s.pool, id)
 	if err != nil {
 		return api.MetricHistory{}, apperr.DB(err)
 	}
-	if cat, ok := cats[req.Board]; ok {
-		if m, ok := FindMetric(cat, req.Metric); ok {
-			kind = m.Kind
-		}
+	if m, ok := FindMetric(cat, req.Metric); ok {
+		kind = m.Kind
 	}
 	rate := kind == "counter"
 	if req.Rate != nil {
 		rate = *req.Rate
 	}
-	samples, truncated, err := history(ctx, s.pool, id, req.Board, req.Metric, from, to, limit)
+	samples, truncated, err := history(ctx, s.pool, id, req.Metric, from, to, limit)
 	if err != nil {
 		return api.MetricHistory{}, apperr.DB(err)
 	}
@@ -544,7 +516,7 @@ func (s *Service) History(ctx context.Context, req api.RequestMetricHistory) (ap
 		samples = CounterRates(samples)
 	}
 	out := api.MetricHistory{
-		Device: req.Device, Board: req.Board, Metric: req.Metric, MetricKind: kind, Rate: rate,
+		Device: req.Device, Metric: req.Metric, MetricKind: kind, Rate: rate,
 		Points: make([]api.MetricPoint, len(samples)), Truncated: truncated,
 	}
 	for i, p := range samples {
@@ -554,8 +526,8 @@ func (s *Service) History(ctx context.Context, req api.RequestMetricHistory) (ap
 }
 
 // FindMetric looks a metric name up in a catalogue: an exact name, or a
-// member of a family ("usage.mqtt.up.*" covers "usage.mqtt.up.autopilot/telemetry").
-func FindMetric(cat api.BoardCatalogue, name string) (api.CatalogueMetric, bool) {
+// member of a family ("usage.mqtt.up.*" covers "usage.mqtt.up.cmd/ack").
+func FindMetric(cat api.Catalogue, name string) (api.CatalogueMetric, bool) {
 	for _, p := range cat.Parts {
 		for _, m := range p.Metrics {
 			if m.Name == name {

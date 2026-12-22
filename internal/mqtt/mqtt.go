@@ -6,12 +6,10 @@
 //   - Domains register a handler per suffix (Handle) before Start; the client
 //     subscribes to <prefix>/+/<suffix> for each, and answers with Publish on
 //     the device's own topics.
-//   - HandleTree routes a whole subtree of a device's topics
-//     (<prefix>/+/<root>/#) to one handler, which gets messages one at a time,
-//     in the order they arrived: state, catalogues and telemetry depend on it.
-//     A suffix registered with Handle inside such a subtree (the chunk
-//     transfer topics under gateway/ and autopilot/) is served by its own
-//     handler instead, concurrently with the subtree's.
+//   - HandleOrdered does the same for suffixes whose messages must be handled
+//     one at a time, in the order they arrived (over all these suffixes
+//     together): state, catalogues, telemetry and acks depend on it. Such a
+//     suffix may end in "/#" ("metrics/#").
 //   - It keeps a retained "online" on <prefix>/status/server, replaced by
 //     "offline" on clean shutdown or, via the last will, when the connection dies.
 //
@@ -23,6 +21,7 @@ package mqtt
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"slices"
@@ -50,12 +49,26 @@ const (
 // Each message runs in its own goroutine; ctx ends when the client stops.
 type Handler func(ctx context.Context, device core.DeviceID, payload []byte)
 
-// TreeHandler handles one message under a registered root. suffix is the topic
-// below <prefix>/<device>/, including the root ("gateway/metrics/battery").
-// Messages reach it one at a time, in arrival order.
-type TreeHandler func(ctx context.Context, device core.DeviceID, suffix string, payload []byte)
+type retainedKey struct{}
 
-// orderedQueue is how many tree messages may wait for the handler; a message
+// WithRetained marks the context of an ordered message that the broker had
+// stored and sent because the server subscribed, so it can be old.
+func WithRetained(ctx context.Context, retained bool) context.Context {
+	return context.WithValue(ctx, retainedKey{}, retained)
+}
+
+// Retained reports the mark of WithRetained.
+func Retained(ctx context.Context) bool {
+	retained, _ := ctx.Value(retainedKey{}).(bool)
+	return retained
+}
+
+// OrderedHandler handles one message of a suffix registered with HandleOrdered.
+// suffix is the topic below <prefix>/<device>/ ("metrics/battery").
+// Messages reach it one at a time, in arrival order.
+type OrderedHandler func(ctx context.Context, device core.DeviceID, suffix string, payload []byte)
+
+// orderedQueue is how many ordered messages may wait for their handler; a message
 // that arrives when it is full is dropped (and logged).
 const orderedQueue = 4096
 
@@ -63,8 +76,9 @@ const orderedQueue = 4096
 type Client struct {
 	cfg      config.MQTT
 	handlers map[string]Handler
-	trees    map[string]TreeHandler
-	// ordered carries the messages for tree handlers to their one worker.
+	// orderedHandlers is keyed by suffix as registered ("state", "metrics/#").
+	orderedHandlers map[string]OrderedHandler
+	// ordered carries the messages for the ordered handlers to their one worker.
 	ordered chan func(context.Context)
 	cm      *autopaho.ConnectionManager
 
@@ -78,7 +92,7 @@ type Client struct {
 
 // New returns a client that is not connected yet: register handlers, then Start.
 func New(cfg config.MQTT) *Client {
-	c := &Client{cfg: cfg, handlers: map[string]Handler{}, trees: map[string]TreeHandler{}, ordered: make(chan func(context.Context), orderedQueue)}
+	c := &Client{cfg: cfg, handlers: map[string]Handler{}, orderedHandlers: map[string]OrderedHandler{}, ordered: make(chan func(context.Context), orderedQueue)}
 	c.workersCtx, c.stopWorkers = context.WithCancel(context.Background())
 	return c
 }
@@ -87,37 +101,34 @@ func New(cfg config.MQTT) *Client {
 // Start, once per suffix: two handlers for one suffix panic (two domains
 // claiming the same topic).
 func (c *Client) Handle(suffix string, h Handler) {
-	if c.cm != nil {
-		panic("mqtt: Handle after Start")
-	}
-	if _, dup := c.handlers[suffix]; dup {
-		panic("mqtt: a second handler for " + suffix)
-	}
+	c.claim(suffix)
 	c.handlers[suffix] = h
 }
 
-// HandleTree routes every message on <prefix>/<device>/<root>/... to h, in
-// arrival order. Call it before Start. root is one topic level ("gateway").
-func (c *Client) HandleTree(root string, h TreeHandler) {
-	if c.cm != nil {
-		panic("mqtt: HandleTree after Start")
-	}
-	if _, dup := c.trees[root]; dup {
-		panic("mqtt: a second handler for " + root + "/#")
-	}
-	c.trees[root] = h
+// HandleOrdered routes messages on <prefix>/<device>/<suffix> to h, in arrival
+// order with the messages of every other ordered suffix. suffix may be
+// "<level>/#", which matches everything below that level. The rules of Handle
+// apply; a suffix must not be claimed exactly and by a "/#" at the same time,
+// because the broker may then deliver its messages twice.
+func (c *Client) HandleOrdered(suffix string, h OrderedHandler) {
+	c.claim(suffix)
+	c.orderedHandlers[suffix] = h
 }
 
-// Routes lists what is registered, sorted: suffixes as they are, trees as
-// "<root>/#". The arch test compares it with each domain's contract.
+// claim panics when the client runs already or suffix has a handler.
+func (c *Client) claim(suffix string) {
+	if c.cm != nil {
+		panic("mqtt: a handler registered after Start")
+	}
+	if slices.Contains(c.Routes(), suffix) {
+		panic("mqtt: a second handler for " + suffix)
+	}
+}
+
+// Routes lists the registered suffixes, sorted. The arch test compares it with
+// each domain's contract.
 func (c *Client) Routes() []string {
-	out := make([]string, 0, len(c.handlers)+len(c.trees))
-	for suffix := range c.handlers {
-		out = append(out, suffix)
-	}
-	for root := range c.trees {
-		out = append(out, root+"/#")
-	}
+	out := slices.Concat(slices.Collect(maps.Keys(c.handlers)), slices.Collect(maps.Keys(c.orderedHandlers)))
 	slices.Sort(out)
 	return out
 }
@@ -126,7 +137,7 @@ func (c *Client) Routes() []string {
 // connected, subscribed and announced the server, Connected is false.
 func (c *Client) Start() {
 	cfg := c.cfg
-	if len(c.trees) > 0 {
+	if len(c.orderedHandlers) > 0 {
 		c.workers.Add(1)
 		go c.runOrdered()
 	}
@@ -170,7 +181,7 @@ func (c *Client) Start() {
 			ClientID: cfg.ClientID,
 			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
 				func(pr paho.PublishReceived) (bool, error) {
-					c.receive(pr.Packet.Topic, pr.Packet.Payload)
+					c.receive(pr.Packet.Topic, pr.Packet.Payload, pr.Packet.Retain)
 					return true, nil
 				},
 			},
@@ -198,16 +209,10 @@ func (c *Client) Connected() bool { return c != nil && c.connected.Load() }
 func (c *Client) ready(cm *autopaho.ConnectionManager) {
 	ctx, cancel := context.WithTimeout(c.workersCtx, publishTimeout)
 	defer cancel()
-	if len(c.handlers)+len(c.trees) > 0 {
-		subs := make([]paho.SubscribeOptions, 0, len(c.handlers)+len(c.trees))
-		for suffix := range c.handlers {
-			if _, covered := c.trees[firstLevel(suffix)]; covered {
-				continue // the tree's subscription delivers it; a second one would deliver it twice
-			}
+	if routes := c.Routes(); len(routes) > 0 {
+		subs := make([]paho.SubscribeOptions, 0, len(routes))
+		for _, suffix := range routes {
 			subs = append(subs, paho.SubscribeOptions{Topic: DeviceFilter(c.cfg.TopicPrefix, suffix), QoS: 1})
-		}
-		for root := range c.trees {
-			subs = append(subs, paho.SubscribeOptions{Topic: TreeFilter(c.cfg.TopicPrefix, root), QoS: 1})
 		}
 		if _, err := cm.Subscribe(ctx, &paho.Subscribe{Subscriptions: subs}); err != nil {
 			slog.Error("mqtt subscribe failed", "error", err)
@@ -227,10 +232,9 @@ func (c *Client) ready(cm *autopaho.ConnectionManager) {
 	c.connected.Store(true)
 }
 
-// receive routes one incoming message. A suffix with its own handler runs in
-// its own goroutine; any other message under a tree root is queued for the
-// ordered worker.
-func (c *Client) receive(topic string, payload []byte) {
+// receive routes one incoming message: to its handler in its own goroutine, or
+// to the queue of the ordered worker.
+func (c *Client) receive(topic string, payload []byte, retained bool) {
 	device, suffix, ok := ParseDeviceTopic(c.cfg.TopicPrefix, topic)
 	if !ok {
 		slog.Debug("ignoring message on unexpected topic", "topic", topic)
@@ -244,10 +248,16 @@ func (c *Client) receive(topic string, payload []byte) {
 		}()
 		return
 	}
-	if th, ok := c.trees[firstLevel(suffix)]; ok {
+	oh, ok := c.orderedHandlers[suffix]
+	if !ok {
+		first, _, below := strings.Cut(suffix, "/")
+		oh, ok = c.orderedHandlers[first+"/#"]
+		ok = ok && below // "<level>/#" also matches "<level>" on the broker, but no topic is meant by it
+	}
+	if ok {
 		payload = slices.Clone(payload)
 		select {
-		case c.ordered <- func(ctx context.Context) { th(ctx, device, suffix, payload) }:
+		case c.ordered <- func(ctx context.Context) { oh(WithRetained(ctx, retained), device, suffix, payload) }:
 		default:
 			slog.Warn("mqtt queue is full; dropping a message", "topic", topic)
 		}
@@ -256,7 +266,7 @@ func (c *Client) receive(topic string, payload []byte) {
 	slog.Debug("ignoring message on unexpected topic", "topic", topic)
 }
 
-// runOrdered runs the tree messages one after another until the client stops.
+// runOrdered runs the ordered messages one after another until the client stops.
 func (c *Client) runOrdered() {
 	defer c.workers.Done()
 	for {
@@ -267,11 +277,6 @@ func (c *Client) runOrdered() {
 			return
 		}
 	}
-}
-
-func firstLevel(suffix string) string {
-	first, _, _ := strings.Cut(suffix, "/")
-	return first
 }
 
 // Publish sends payload (QoS 1, not retained) on <prefix>/<device>/<suffix>.

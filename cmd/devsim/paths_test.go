@@ -29,7 +29,7 @@ func (r *rig) bigPath(id string, points int) []byte {
 func TestPathDownloadAndFollow(t *testing.T) {
 	r := newRig(t).online()
 	r.startPath("j-2031", r.twoSegmentPath("j-2031"))
-	r.wantAck("autopilot", "c-j-2031", "accepted", "")
+	r.wantAck("c-j-2031", "accepted", "")
 	r.advance(200 * time.Millisecond)
 	s := r.apState()
 	if s["mode"] != "path" || s["path"] != "j-2031" || s["paused"] != nil {
@@ -79,7 +79,7 @@ func TestPathDownloadAndFollow(t *testing.T) {
 	if bladeBefore2 || !bladeLast {
 		t.Fatalf("blade on before the blade segment: %v, on in it: %v", bladeBefore2, bladeLast)
 	}
-	a := r.wantAck("autopilot", "c-j-2031", "done", "")
+	a := r.wantAck("c-j-2031", "done", "")
 	if a["result"].(map[string]any)["points"].(float64) != 4 {
 		t.Fatalf("result %v", a["result"])
 	}
@@ -108,7 +108,7 @@ func TestPathFromPoint(t *testing.T) {
 		t.Fatal("path.point before the first point is reached must be null")
 	}
 	r.advance(15 * time.Second)
-	a := r.wantAck("autopilot", "c-j-1", "done", "")
+	a := r.wantAck("c-j-1", "done", "")
 	// The result counts all points of the path, also those skipped.
 	if a["result"].(map[string]any)["points"].(float64) != 4 {
 		t.Fatalf("result %v", a["result"])
@@ -130,7 +130,7 @@ func TestPathDownloadMultipleChunks(t *testing.T) {
 		t.Fatalf("%d chunk requests for %d chunks", r.served["path"], want)
 	}
 	r.advance(5 * time.Second)
-	a := r.wantAck("autopilot", "c-j-big", "done", "")
+	a := r.wantAck("c-j-big", "done", "")
 	if a["result"].(map[string]any)["points"].(float64) != 700 {
 		t.Fatalf("result %v", a["result"])
 	}
@@ -151,7 +151,7 @@ func TestPathDownloadRetriesLostAnswers(t *testing.T) {
 	}
 	r.advance(10 * time.Second) // 20 s: third request is answered
 	r.advance(5 * time.Second)
-	r.wantAck("autopilot", "c-j-retry", "done", "")
+	r.wantAck("c-j-retry", "done", "")
 	// Every retry carried a new request id.
 	ids := map[string]bool{}
 	for _, id := range r.reqIDs["path"] {
@@ -168,11 +168,11 @@ func TestPathDownloadFailsAfterFiveRetries(t *testing.T) {
 	r.drop["path"] = 100
 	r.startPath("j-dead", file)
 	r.advance(59 * time.Second) // the fifth retry went out at 50 s
-	if a := r.acks("autopilot", "c-j-dead"); len(a) != 1 {
+	if a := r.acks("c-j-dead"); len(a) != 1 {
 		t.Fatalf("ended early: %v", a)
 	}
 	r.advance(2 * time.Second)
-	r.wantAck("autopilot", "c-j-dead", "failed", "download_failed")
+	r.wantAck("c-j-dead", "failed", "download_failed")
 	if r.served["path"] != 6 {
 		t.Fatalf("%d requests, want the first and five retries", r.served["path"])
 	}
@@ -207,9 +207,9 @@ func TestPathBadFiles(t *testing.T) {
 			if tc.sha != "" {
 				sha = tc.sha
 			}
-			r.cmd("autopilot", "c-x", "path_start", `"path":"j-x","size":`+strconv.Itoa(len(file)+tc.size)+`,"sha256":"`+sha+`"`)
+			r.cmd("c-x", "path_start", `"path":"j-x","size":`+strconv.Itoa(len(file)+tc.size)+`,"sha256":"`+sha+`"`)
 			r.advance(time.Second)
-			r.wantAck("autopilot", "c-x", "failed", tc.code)
+			r.wantAck("c-x", "failed", tc.code)
 			if r.m.ap.mode != "idle" {
 				t.Fatalf("mode %s", r.m.ap.mode)
 			}
@@ -217,14 +217,14 @@ func TestPathBadFiles(t *testing.T) {
 	}
 
 	r := newRig(t).online()
-	r.cmd("autopilot", "c-nf", "path_start", `"path":"j-missing","size":5,"sha256":"`+sha64+`"`)
+	r.cmd("c-nf", "path_start", `"path":"j-missing","size":5,"sha256":"`+sha64+`"`)
 	r.advance(time.Second)
-	r.wantAck("autopilot", "c-nf", "failed", "download_failed") // the server's not_found
+	r.wantAck("c-nf", "failed", "download_failed") // the server's not_found
 
 	r = newRig(t).online()
 	r.startPath("j-x", r.twoSegmentPath("j-x"), `"from_point":9`)
 	r.advance(time.Second)
-	r.wantAck("autopilot", "c-j-x", "failed", "bad_path")
+	r.wantAck("c-j-x", "failed", "bad_path")
 }
 
 func TestPathStartParameters(t *testing.T) {
@@ -238,8 +238,8 @@ func TestPathStartParameters(t *testing.T) {
 		"p6": `"path":"bad id","size":5,"sha256":"` + sha64 + `"`,
 		"p7": `"path":"j","size":5,"sha256":"` + sha64 + `","from_point":-1`,
 	} {
-		r.cmd("autopilot", id, "path_start", params)
-		r.wantAck("autopilot", id, "failed", "bad_request")
+		r.cmd(id, "path_start", params)
+		r.wantAck(id, "failed", "bad_request")
 	}
 	if r.m.ap.mode != "idle" {
 		t.Fatal("mode changed")
@@ -254,8 +254,8 @@ func TestPathPauseDuringDownload(t *testing.T) {
 		t.Fatalf("only %d chunks", chunks)
 	}
 	r.startPath("j-p", file) // chunk 0 answered, chunk 1 requested
-	r.cmd("autopilot", "pz", "pause")
-	r.wantAck("autopilot", "pz", "done", "")
+	r.cmd("pz", "pause")
+	r.wantAck("pz", "done", "")
 	n := r.served["path"]
 	r.advance(15 * time.Second)
 	if r.served["path"] > n+1 {
@@ -264,17 +264,17 @@ func TestPathPauseDuringDownload(t *testing.T) {
 	if r.m.ap.mode != "path" {
 		t.Fatal("left path mode")
 	}
-	r.cmd("autopilot", "rz", "resume")
+	r.cmd("rz", "resume")
 	r.advance(10 * time.Second)
-	r.wantAck("autopilot", "c-j-p", "done", "")
+	r.wantAck("c-j-p", "done", "")
 }
 
 func TestPathStopCancels(t *testing.T) {
 	r := newRig(t).online()
 	r.startPath("j-s", r.twoSegmentPath("j-s"))
 	r.advance(time.Second)
-	r.cmd("autopilot", "st", "stop")
-	r.wantAck("autopilot", "c-j-s", "failed", "cancelled")
+	r.cmd("st", "stop")
+	r.wantAck("c-j-s", "failed", "cancelled")
 	r.advance(100 * time.Millisecond)
 	if s := r.apState(); s["mode"] != "idle" || s["path"] != nil {
 		t.Fatalf("%v", s)
@@ -282,7 +282,7 @@ func TestPathStopCancels(t *testing.T) {
 	// To continue, the server sends path_start again with from_point.
 	r.startPath("j-s2", r.twoSegmentPath("j-s2"), `"from_point":2`)
 	r.advance(15 * time.Second)
-	r.wantAck("autopilot", "c-j-s2", "done", "")
+	r.wantAck("c-j-s2", "done", "")
 }
 
 func TestPathFaultEndsWithFaultCode(t *testing.T) {
@@ -291,7 +291,7 @@ func TestPathFaultEndsWithFaultCode(t *testing.T) {
 	r.advance(time.Second)
 	_ = r.m.set("fault", "blade_stall")
 	r.advance(100 * time.Millisecond)
-	r.wantAck("autopilot", "c-j-f", "failed", "blade_stall")
+	r.wantAck("c-j-f", "failed", "blade_stall")
 }
 
 // The blade goes off at a pause and comes back, with the segment's state, when
@@ -304,11 +304,11 @@ func TestPathBladeBackAfterResume(t *testing.T) {
 	if !r.m.ap.blade || r.m.ap.mode != "path" {
 		t.Fatal("blade not on inside the blade segment")
 	}
-	r.cmd("autopilot", "pz", "pause")
+	r.cmd("pz", "pause")
 	if r.m.ap.blade {
 		t.Fatal("blade on at the pause")
 	}
-	r.cmd("autopilot", "rz", "resume")
+	r.cmd("rz", "resume")
 	r.advance(100 * time.Millisecond)
 	if !r.m.ap.blade {
 		t.Fatal("blade not back after resume by command")
@@ -320,7 +320,7 @@ func TestPathBladeBackAfterResume(t *testing.T) {
 	}
 	r.serverStatus("online")
 	r.advance(2 * time.Second)
-	r.cmd("autopilot", "rz2", "resume")
+	r.cmd("rz2", "resume")
 	r.advance(100 * time.Millisecond)
 	if !r.m.ap.blade {
 		t.Fatal("blade not back after resume from a link pause")
@@ -332,21 +332,21 @@ func TestFinalPathPointPublishedBeforePathEnds(t *testing.T) {
 	r := newRig(t).online()
 	r.startPath("j-2031", r.twoSegmentPath("j-2031"))
 	r.advance(20 * time.Second)
-	r.wantAck("autopilot", "c-j-2031", "done", "")
+	r.wantAck("c-j-2031", "done", "")
 	lastPoint, finalAck, idle := -1, -1, -1
 	for i, m := range r.out {
 		switch m.topic {
-		case "autopilot/telemetry":
+		case "telemetry":
 			var v struct{ Metrics map[string]any }
 			_ = json.Unmarshal(m.payload, &v)
 			if p, ok := v.Metrics["path.point"].(float64); ok && p == 3 {
 				lastPoint = i
 			}
-		case "autopilot/cmd/ack":
+		case "cmd/ack":
 			if bytes.Contains(m.payload, []byte(`"c-j-2031"`)) && bytes.Contains(m.payload, []byte(`"done"`)) {
 				finalAck = i
 			}
-		case "autopilot/state":
+		case "state":
 			if bytes.Contains(m.payload, []byte(`"mode":"idle"`)) {
 				idle = i
 			}

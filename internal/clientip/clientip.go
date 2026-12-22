@@ -1,4 +1,4 @@
-// Package clientip finds the client's IP address, for the login rate limit.
+// Package clientip finds the client's IP address, for the rate limits.
 package clientip
 
 import (

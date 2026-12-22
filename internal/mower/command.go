@@ -23,10 +23,10 @@ import (
 )
 
 // Commands and acks (wiki Mower-Protocol §5). Only the server publishes
-// commands. A command gets an id, is published on <board>/cmd, and is sent
+// commands. A command gets an id, is published on cmd, and is sent
 // again with the same id when no ack comes within 5 s, up to 3 times; after
-// that the outcome is unknown. A new boot value of the board fails every open
-// command of it. The board answers with one final ack, and first with
+// that the outcome is unknown. A new boot value of the mower fails every open
+// command of it, except an update, which restarts the mower itself. The mower answers with one final ack, and first with
 // "accepted" when the command is long-running.
 
 const (
@@ -34,15 +34,21 @@ const (
 	AckTimeout = 5 * time.Second
 	// MaxResends is how often a command is sent again (§5).
 	MaxResends = 3
+	// updateWait is how long an update may take to report after a restart of the
+	// mower. Without a limit, an update that the restart ended stays open for ever.
+	updateWait = 10 * time.Minute
 	// maxExpiresIn is the longest expires_in the API takes, in seconds.
 	maxExpiresIn = 3600
 	// tickInterval is how often the open commands and the monitor streams are looked at.
 	tickInterval = 250 * time.Millisecond
 )
 
-// Error codes the server itself puts on a command; the boards' are in §5.
+// errUnknownCmd is the mower's answer when its firmware is older than the command (§2).
+const errUnknownCmd = "unknown_cmd"
+
+// Error codes the server itself puts on a command; the mower's are in §5.
 const (
-	errBoardRestarted = "board_restarted"
+	errMowerRestarted = "mower_restarted"
 	errNoAck          = "no_ack"
 	errServerRestart  = "server_restarted"
 )
@@ -119,10 +125,10 @@ func isOpen(c api.Command) bool {
 
 // applyAck moves a command by an ack. It reports whether anything changed.
 // A final ack is never overwritten, with one exception: a command the server
-// failed because the board restarted may still get its own final ack, because
-// the id is kept across a restart (an update ends that way, §6.5).
+// failed because the mower restarted may still get its own final ack, because
+// the id is kept across a restart (an update ends that way, §6).
 func applyAck(c api.Command, a Ack, now time.Time) (api.Command, bool) {
-	revivable := c.State == api.CommandFailed && c.Error != nil && *c.Error == errBoardRestarted
+	revivable := c.State == api.CommandFailed && c.Error != nil && *c.Error == errMowerRestarted
 	switch c.State {
 	case api.CommandSent, api.CommandAccepted, api.CommandUnknown:
 	case api.CommandFailed:
@@ -159,7 +165,9 @@ func applyAck(c api.Command, a Ack, now time.Time) (api.Command, bool) {
 		code = "failed"
 	}
 	c.Error = &code
-	if a.Message != "" {
+	if code == errUnknownCmd {
+		c.Message = strp("The firmware of the mower does not know the command " + c.Cmd + ". A newer firmware can bring it")
+	} else if a.Message != "" {
 		c.Message = strp(a.Message)
 	}
 	return c, true
@@ -172,18 +180,18 @@ func markLost(c api.Command, now time.Time) (api.Command, bool) {
 	}
 	c.State, c.UpdatedAt, c.FinishedAt = api.CommandUnknown, now, &now
 	c.Error = strp(errNoAck)
-	c.Message = strp("No ack after the last resend; read the board's state to see whether it ran")
+	c.Message = strp("No ack after the last resend; read the mower's state to see whether it ran")
 	return c, true
 }
 
-// markBoardRestarted fails a command whose board started again (§5).
-func markBoardRestarted(c api.Command, now time.Time) (api.Command, bool) {
+// markMowerRestarted fails a command whose mower started again (§5).
+func markMowerRestarted(c api.Command, now time.Time) (api.Command, bool) {
 	if !isOpen(c) {
 		return c, false
 	}
 	c.State, c.UpdatedAt, c.FinishedAt = api.CommandFailed, now, &now
-	c.Error = strp(errBoardRestarted)
-	c.Message = strp("The board restarted; the command is gone")
+	c.Error = strp(errMowerRestarted)
+	c.Message = strp("The mower restarted; the command is gone")
 	return c, true
 }
 
@@ -194,7 +202,7 @@ func markServerRestarted(c api.Command, now time.Time) (api.Command, bool) {
 	}
 	c.State, c.UpdatedAt, c.FinishedAt = api.CommandUnknown, now, &now
 	c.Error = strp(errServerRestart)
-	c.Message = strp("The server restarted while the command was open; read the board's state to see whether it ran")
+	c.Message = strp("The server restarted while the command was open; read the mower's state to see whether it ran")
 	return c, true
 }
 
@@ -206,8 +214,8 @@ func markServerRestarted(c api.Command, now time.Time) (api.Command, bool) {
 type ledger interface {
 	insert(ctx context.Context, c api.Command) error
 	update(ctx context.Context, id string, fn func(api.Command) (api.Command, bool)) (api.Command, bool, error)
-	// openIDs lists the ids of the open commands of a board; board "" is every board of every device.
-	openIDs(ctx context.Context, device core.DeviceID, board api.Board) ([]string, error)
+	// openIDs lists the ids of the open commands of a device; device "" is every device.
+	openIDs(ctx context.Context, device core.DeviceID) ([]string, error)
 }
 
 // ---- The open commands ------------------------------------------------------------------
@@ -217,14 +225,15 @@ type ledger interface {
 type pending struct {
 	id      string
 	device  core.DeviceID
-	board   api.Board
 	cmd     string
 	payload []byte
 	// sends is how often it has been published; nextAt when to look at it again.
 	sends  int
 	nextAt time.Time
-	// accepted stops the resends: the board has it.
+	// accepted stops the resends: the mower has it.
 	accepted bool
+	// failAt is when an update is given up after a restart of the mower; zero before one.
+	failAt time.Time
 	// persist: the command is in the ledger. Monitor keep-alives are not.
 	persist bool
 	// hook is told about every ack that changes the command, and with a
@@ -235,7 +244,6 @@ type pending struct {
 // outgoing is a command to send.
 type outgoing struct {
 	device core.DeviceID
-	board  api.Board
 	cmd    string
 	// params are stored and shown; secret ones go on the wire only.
 	params map[string]json.RawMessage
@@ -300,7 +308,7 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 		return api.Command{}, err
 	}
 	cmd := api.Command{
-		ID: id, Device: string(o.device), Board: o.board, Cmd: o.cmd, Params: o.storedParams(),
+		ID: id, Device: string(o.device), Cmd: o.cmd, Params: o.storedParams(),
 		State: api.CommandSent, Attempts: 1, RequestedBy: o.by, CreatedAt: now, UpdatedAt: now,
 	}
 	if o.persist {
@@ -309,7 +317,7 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 		}
 	}
 	p := &pending{
-		id: id, device: o.device, board: o.board, cmd: o.cmd, payload: payload,
+		id: id, device: o.device, cmd: o.cmd, payload: payload,
 		sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook,
 	}
 	s.cmds.mu.Lock()
@@ -327,8 +335,8 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 func (s *Service) transmit(p *pending) {
 	ctx, cancel := context.WithTimeout(s.runCtx(), 15*time.Second)
 	defer cancel()
-	if err := s.pub.Publish(ctx, p.device, CommandTopic(p.board), p.payload); err != nil && ctx.Err() == nil {
-		slog.Warn("publishing a command failed", "device", string(p.device), "board", string(p.board), "cmd", p.cmd, "id", p.id, "error", err)
+	if err := s.pub.Publish(ctx, p.device, CommandTopic, p.payload); err != nil && ctx.Err() == nil {
+		slog.Warn("publishing a command failed", "device", string(p.device), "cmd", p.cmd, "id", p.id, "error", err)
 	}
 }
 
@@ -338,9 +346,14 @@ func (s *Service) transmit(p *pending) {
 // with the same id, up to 3 times; after the last resend and another 5 s its
 // outcome is unknown. It also runs the monitor keep-alives.
 func (s *Service) tick(ctx context.Context, now time.Time) {
-	var resend, lost []*pending
+	var resend, lost, restarted []*pending
 	s.cmds.mu.Lock()
 	for id, p := range s.cmds.open {
+		if !p.failAt.IsZero() && now.After(p.failAt) {
+			delete(s.cmds.open, id)
+			restarted = append(restarted, p)
+			continue
+		}
 		if p.accepted || now.Before(p.nextAt) {
 			continue
 		}
@@ -375,8 +388,11 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 		go s.transmit(p)
 	}
 	for _, p := range lost {
-		slog.Warn("a command got no ack", "device", string(p.device), "board", string(p.board), "cmd", p.cmd, "id", p.id)
+		slog.Warn("a command got no ack", "device", string(p.device), "cmd", p.cmd, "id", p.id)
 		s.finishLost(ctx, p, now)
+	}
+	for _, p := range restarted {
+		s.failRestarted(ctx, p.id, now)
 	}
 	s.monitorTick(ctx, now)
 }
@@ -398,7 +414,7 @@ func (s *Service) finishLost(ctx context.Context, p *pending, now time.Time) {
 
 // ---- Acks arriving ------------------------------------------------------------------------
 
-func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, board api.Board, payload []byte) error {
+func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, payload []byte) error {
 	a, err := ParseAck(payload)
 	if err != nil {
 		return bad(err)
@@ -407,7 +423,7 @@ func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, board api
 
 	var p *pending
 	s.cmds.mu.Lock()
-	if q, ok := s.cmds.open[a.ID]; ok && q.device == device && q.board == board {
+	if q, ok := s.cmds.open[a.ID]; ok && q.device == device {
 		p = q
 		if a.Final() {
 			delete(s.cmds.open, a.ID)
@@ -422,7 +438,7 @@ func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, board api
 		// A persisted command, or one no longer open here (a late ack after
 		// "unknown", or after a restart of the server).
 		c, ok, err := s.cmds.ledger.update(ctx, a.ID, func(c api.Command) (api.Command, bool) {
-			if c.Device != string(device) || c.Board != board {
+			if c.Device != string(device) {
 				return c, false
 			}
 			return applyAck(c, a, now)
@@ -445,36 +461,49 @@ func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, board api
 	return nil
 }
 
-// boardRestarted fails every open command of a board whose boot value changed (§5).
-func (s *Service) boardRestarted(ctx context.Context, device core.DeviceID, board api.Board) {
+// mowerRestarted fails every open command of a mower whose boot value changed
+// (§5). An update stays open: its final ack comes after the restart (§6).
+func (s *Service) mowerRestarted(ctx context.Context, device core.DeviceID) {
 	now := s.now()
 	var gone []*pending
+	updates := map[string]bool{}
 	s.cmds.mu.Lock()
 	for id, p := range s.cmds.open {
-		if p.device == device && p.board == board {
+		switch {
+		case p.device != device:
+		case p.cmd == "ota":
+			p.accepted, p.failAt = true, now.Add(updateWait) // it had it: no resends
+			updates[id] = true
+		default:
 			delete(s.cmds.open, id)
 			gone = append(gone, p)
 		}
 	}
 	s.cmds.mu.Unlock()
 
-	ids, err := s.cmds.ledger.openIDs(ctx, device, board)
+	ids, err := s.cmds.ledger.openIDs(ctx, device)
 	if err != nil {
 		slog.Error("listing the open commands failed", "device", string(device), "error", err)
 	}
 	for _, id := range ids {
-		c, changed, err := s.cmds.ledger.update(ctx, id, func(c api.Command) (api.Command, bool) { return markBoardRestarted(c, now) })
-		switch {
-		case err != nil:
-			slog.Error("failing an open command failed", "id", id, "error", err)
-		case changed:
-			s.send(api.MsgCommand{Command: c})
+		if !updates[id] {
+			s.failRestarted(ctx, id, now)
 		}
 	}
 	for _, p := range gone {
 		if p.hook != nil {
-			p.hook(Ack{ID: p.id, Cmd: p.cmd, State: "failed", Error: errBoardRestarted, Message: "the board restarted"})
+			p.hook(Ack{ID: p.id, Cmd: p.cmd, State: "failed", Error: errMowerRestarted, Message: "the mower restarted"})
 		}
+	}
+}
+
+func (s *Service) failRestarted(ctx context.Context, id string, now time.Time) {
+	c, changed, err := s.cmds.ledger.update(ctx, id, func(c api.Command) (api.Command, bool) { return markMowerRestarted(c, now) })
+	switch {
+	case err != nil:
+		slog.Error("failing an open command failed", "id", id, "error", err)
+	case changed:
+		s.send(api.MsgCommand{Command: c})
 	}
 }
 
@@ -482,7 +511,7 @@ func (s *Service) boardRestarted(ctx context.Context, device core.DeviceID, boar
 // stopped are not waited for any more, and their outcome is unknown.
 func (s *Service) recoverOpen(ctx context.Context) {
 	now := s.now()
-	ids, err := s.cmds.ledger.openIDs(ctx, "", "")
+	ids, err := s.cmds.ledger.openIDs(ctx, "")
 	if err != nil {
 		slog.Error("listing the open commands failed", "error", err)
 		return
@@ -515,44 +544,45 @@ const (
 	pSHA256                // 64 lower-case hex characters
 	pPoints                // 1 to 100 points [lat, lon]
 	pType                  // a segment type (§11)
+	pRPM                   // a number from 0 to maxRPM (§7.1)
 	pLimits                // speed limits (§8): one or more of limitNames, each a number of 0 or above or null
+	pLogLevel              // a log level (§19.2)
+	pSeconds               // a whole number from 1 to maxLogSeconds (§19.2)
 )
 
-// commandSpecs lists the commands a user may send (§6.4, §8) and their
+// commandSpecs lists the commands a user may send (§8) and their
 // parameters. Left out: monitor_start and monitor_stop (the monitor sends
 // them), ntrip_set and ntrip_clear (the server sends them when its settings
-// change).
-var commandSpecs = map[api.Board]map[string][]param{
-	api.BoardGateway: {
-		"ping":    nil,
-		"restart": nil,
-		"ota": {
-			{"version", pString, true}, {"file", pFile, false}, {"size", pCount, false},
-		},
-		"autopilot_reset": nil,
+// change), and cert (only over the direct link, §5.1).
+var commandSpecs = map[string][]param{
+	"stop":         nil,
+	"manual_start": nil,
+	"manual_stop":  nil,
+	// rpm is required with on: true (ParseCommandParams).
+	"blade": {{"on", pBool, true}, {"rpm", pRPM, false}},
+	"follow": {
+		{"points", pPoints, true}, {"reverse", pBool, false}, {"type", pType, false},
 	},
-	api.BoardAutopilot: {
-		"stop":         nil,
-		"manual_start": nil,
-		"manual_stop":  nil,
-		"blade":        {{"on", pBool, true}},
-		"follow": {
-			{"points", pPoints, true}, {"reverse", pBool, false}, {"type", pType, false},
-		},
-		"speed_limit":  {{"limits", pLimits, true}},
-		"record_start": {{"session", pID, true}, {"spacing", pPositive, false}},
-		"record_stop":  nil,
-		"path_start": {
-			{"path", pID, true}, {"size", pCount, true}, {"sha256", pSHA256, true}, {"from_point", pCount, false},
-		},
-		"pause":       nil,
-		"resume":      nil,
-		"clear_fault": nil,
-		"ota": {
-			{"version", pString, true}, {"file", pFile, false}, {"size", pCount, false},
-		},
-		"restart": nil,
+	"speed_limit":  {{"limits", pLimits, true}},
+	"record_start": {{"session", pID, true}, {"spacing", pPositive, false}},
+	"record_stop":  nil,
+	"path_start": {
+		{"path", pID, true}, {"size", pCount, true}, {"sha256", pSHA256, true}, {"from_point", pCount, false},
 	},
+	"pause":       nil,
+	"resume":      nil,
+	"clear_fault": nil,
+	"ota": {
+		{"version", pString, true}, {"file", pFile, false}, {"size", pCount, false},
+	},
+	"restart":  nil,
+	"geometry": nil,
+	// The condition of the mower (§8.1).
+	"status":    nil,
+	"tasks":     nil,
+	"memory":    nil,
+	"network":   nil,
+	"log_level": {{"level", pLogLevel, true}, {"seconds", pSeconds, false}},
 }
 
 var (
@@ -561,32 +591,37 @@ var (
 	sha256RE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// segmentTypes are the path segment types (§11); limitNames the speed limits (§7.1).
+// segmentTypes are the path segment types (§11); limitNames the speed limits (§7.1); logLevels the log levels (§19.2).
 var (
 	segmentTypes = []string{"transit", "edge", "fill"}
 	limitNames   = []string{"max", "transit", "edge", "fill", "manual"}
+	logLevels    = []string{"error", "warning", "info", "debug"}
 )
 
-// maxPoints is how many points a follow command takes (§8).
-const maxPoints = 100
+const (
+	// maxPoints is how many points a follow command takes (§8).
+	maxPoints = 100
+	// maxRPM is the highest blade speed (§8).
+	maxRPM = 3000
+	// maxLogSeconds is how long a log level can hold (§19.2).
+	maxLogSeconds = 3600
+)
 
 // ParseCommandParams checks the parameters of a command a user asked for and
 // returns them as they go on the wire. Unknown parameters are refused: the
 // server sends only what the contract defines.
-func ParseCommandParams(board api.Board, cmd string, raw *json.RawMessage) (map[string]json.RawMessage, error) {
-	specs, ok := commandSpecs[board]
-	if !ok {
-		return nil, apperr.BadRequest("board must be gateway or autopilot")
-	}
-	spec, ok := specs[cmd]
+func ParseCommandParams(cmd string, raw *json.RawMessage) (map[string]json.RawMessage, error) {
+	spec, ok := commandSpecs[cmd]
 	if !ok {
 		switch cmd {
 		case "monitor_start", "monitor_stop":
 			return nil, apperr.BadRequest("%s is sent by the monitor: use the monitor_watch request on the WebSocket", cmd)
 		case "ntrip_set", "ntrip_clear":
 			return nil, apperr.BadRequest("%s is sent by the server when its NTRIP settings change", cmd)
+		case "cert":
+			return nil, apperr.BadRequest("cert works only over the Wi-Fi of the mower: the app sends it there")
 		}
-		return nil, apperr.BadRequest("%q is not a command of the %s", cmd, board)
+		return nil, apperr.BadRequest("%q is not a command", truncate(cmd, 40))
 	}
 	given := map[string]json.RawMessage{}
 	if raw != nil {
@@ -620,6 +655,9 @@ func ParseCommandParams(board api.Board, cmd string, raw *json.RawMessage) (map[
 	}
 	for name := range given {
 		return nil, apperr.BadRequest("%s has no parameter %s", cmd, name)
+	}
+	if cmd == "blade" && string(out["on"]) == "true" && out["rpm"] == nil {
+		return nil, apperr.BadRequest("blade needs the parameter rpm to switch on")
 	}
 	return out, nil
 }
@@ -655,6 +693,11 @@ func checkParam(p param, v json.RawMessage) (json.RawMessage, error) {
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || !numberLiteral(v) {
 			return nil, errors.New("must be a number above 0")
 		}
+	case pRPM:
+		f, err := strconv.ParseFloat(string(v), 64)
+		if err != nil || math.IsNaN(f) || f < 0 || f > maxRPM || !numberLiteral(v) {
+			return nil, fmt.Errorf("must be a number from 0 to %d", maxRPM)
+		}
 	case pCount:
 		n, err := strconv.ParseUint(string(v), 10, 32)
 		if err != nil || !numberLiteral(v) {
@@ -665,6 +708,15 @@ func checkParam(p param, v json.RawMessage) (json.RawMessage, error) {
 		var t string
 		if err := json.Unmarshal(v, &t); err != nil || !slices.Contains(segmentTypes, t) {
 			return nil, fmt.Errorf("must be one of %s", strings.Join(segmentTypes, ", "))
+		}
+	case pLogLevel:
+		var l string
+		if err := json.Unmarshal(v, &l); err != nil || !slices.Contains(logLevels, l) {
+			return nil, fmt.Errorf("must be one of %s", strings.Join(logLevels, ", "))
+		}
+	case pSeconds:
+		if n, err := strconv.ParseUint(string(v), 10, 32); err != nil || n < 1 || n > maxLogSeconds {
+			return nil, fmt.Errorf("must be a whole number from 1 to %d", maxLogSeconds)
 		}
 	case pLimits:
 		var m map[string]json.RawMessage
@@ -704,67 +756,27 @@ func numberLiteral(v json.RawMessage) bool {
 
 // ---- Rules before a command is sent ------------------------------------------------------
 
-// checkAllowed applies the rules of the contract on what the server may send
-// to a device in its current state (§2, §7.1, §6.4):
-//   - a board whose protocol the server does not support gets nothing but ota;
-//   - the gateway is told to restart or update only while the autopilot is idle,
-//     because both take the mower offline and pause a running path.
-func checkAllowed(row deviceRow, board api.Board, cmd string) error {
-	br := row.gateway
-	if board == api.BoardAutopilot {
-		br = row.autopilot
+// checkAllowed applies the rules on what the server may send to a device in
+// its current state: a mower whose protocol the server does not support gets
+// nothing but ota (§2), and one that is offline gets nothing.
+func checkAllowed(row deviceRow, cmd string) error {
+	if st, err := ParseState(row.state); err == nil && cmd != "ota" && st.Protocol != "" && !ProtocolSupported(st.Protocol) {
+		return apperr.Conflict("the mower reports protocol %s, which this server does not support; only ota is sent to it", st.Protocol)
 	}
-	if br.state != nil && cmd != "ota" {
-		if st, err := ParseState(br.state); err == nil && st.Protocol != "" && !ProtocolSupported(st.Protocol) {
-			return apperr.Conflict("the %s reports protocol %s, which this server does not support; only ota is sent to it", board, st.Protocol)
-		}
-	}
-	if row.gatewayStatus != nil && *row.gatewayStatus == StatusOffline {
-		return apperr.Conflict("the mower is offline (the gateway reports offline)")
-	}
-	if board == api.BoardGateway && (cmd == "restart" || cmd == "ota") {
-		return checkAutopilotIdle(row, cmd)
+	if row.status != nil && *row.status == StatusOffline {
+		return apperr.Conflict("the mower is offline")
 	}
 	return nil
 }
 
-// checkAutopilotIdle refuses a gateway restart or update only when the
-// autopilot is known and not idle. It is allowed when no autopilot state was
-// ever received, and when the gateway's state reports the board link as not up
-// ("down" or "incompatible"): then the autopilot cannot be working under the
-// gateway's control. With the link up (or not reported), the autopilot's state
-// must say "idle".
-func checkAutopilotIdle(row deviceRow, cmd string) error {
-	if row.autopilot.state == nil {
-		return nil
-	}
-	if row.gateway.state != nil {
-		if gw, err := ParseState(row.gateway.state); err == nil && gw.AutopilotLink != "" && gw.AutopilotLink != "up" {
-			return nil
-		}
-	}
-	st, err := ParseState(row.autopilot.state)
-	if err != nil || st.Mode == "" {
-		return apperr.Conflict("the gateway %s is refused: the autopilot's state does not say its mode", cmd)
-	}
-	if st.Mode != "idle" {
-		return apperr.Conflict("the gateway %s is refused: the autopilot is %s, not idle", cmd, st.Mode)
-	}
-	return nil
-}
-
-// SendCommand sends a command a user asked for to one of a device's boards.
-// It returns at once with the command in state "sent"; the outcome follows as
+// SendCommand sends a command a user asked for to a device. It returns at once with the command in state "sent"; the outcome follows as
 // pushed MsgCommand messages and in GET /api/devices/{name}/commands.
 func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device string, req api.CommandRequest) (api.Command, error) {
 	id, ok := core.ParseDeviceID(device)
 	if !ok {
 		return api.Command{}, apperr.NotFound("device not found")
 	}
-	if req.Board != api.BoardGateway && req.Board != api.BoardAutopilot {
-		return api.Command{}, apperr.BadRequest("board must be gateway or autopilot")
-	}
-	params, err := ParseCommandParams(req.Board, req.Cmd, req.Params)
+	params, err := ParseCommandParams(req.Cmd, req.Params)
 	if err != nil {
 		return api.Command{}, err
 	}
@@ -782,12 +794,12 @@ func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device
 	if err != nil {
 		return api.Command{}, apperr.DB(err)
 	}
-	if err := checkAllowed(row, req.Board, req.Cmd); err != nil {
+	if err := checkAllowed(row, req.Cmd); err != nil {
 		return api.Command{}, err
 	}
 	by := user.Username
 	return s.dispatch(ctx, outgoing{
-		device: id, board: req.Board, cmd: req.Cmd, params: params, expiresIn: expires,
+		device: id, cmd: req.Cmd, params: params, expiresIn: expires,
 		by: &by, persist: true,
 	})
 }

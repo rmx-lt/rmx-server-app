@@ -2,8 +2,8 @@
 
 /**
  * MonitorState says where a monitor stream is: "starting" (monitor_start sent),
- * "running" (the board accepted it), "failed" (the board refused it, or it was
- * never acknowledged) or "stopped" (it ended: unwatched, the board restarted,
+ * "running" (the mower accepted it), "failed" (the mower refused it, or it was
+ * never acknowledged) or "stopped" (it ended: unwatched, the mower restarted,
  * or the watcher went away).
  */
 export type MonitorState = "starting" | "running" | "failed" | "stopped";

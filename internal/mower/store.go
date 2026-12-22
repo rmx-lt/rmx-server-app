@@ -11,11 +11,12 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/deviceca"
 )
 
-// All SQL of the mower domain, which owns the devices, board_state,
-// catalogue_parts, catalogues, device_events, metric_latest and telemetry
-// tables. Each function runs on q: the pool, or a transaction from db.InTx.
+// All SQL of the mower domain, which owns the devices,
+// catalogue_parts, catalogues, device_events, metric_latest, telemetry,
+// commands, ntrip_sent, mower_certs and mower_codes tables. Each function runs on q: the pool, or a transaction from db.InTx.
 
 var errNoDevice = errors.New("no such device")
 
@@ -28,58 +29,50 @@ func touchDevice(ctx context.Context, q db.DBTX, device core.DeviceID, at time.T
 	return err
 }
 
-func setGatewayStatus(ctx context.Context, q db.DBTX, device core.DeviceID, status string, at time.Time) error {
+func setStatus(ctx context.Context, q db.DBTX, device core.DeviceID, status string, at time.Time) error {
 	_, err := q.Exec(ctx,
-		`UPDATE devices SET gateway_status = $2, gateway_status_at = $3 WHERE name = $1`,
+		`UPDATE devices SET status = $2, status_at = $3 WHERE name = $1`,
 		string(device), status, at)
 	return err
 }
 
-// noteBoot records the boot counter a board sent. It reports whether the
-// board has restarted: it had a boot value and this one differs (wiki
-// Mower-Protocol §4.1). The first value the server sees is not a restart,
-// and neither is a lower one: the counter only grows, so a lower value is a
-// message that was held up (an event sent again) from before the restart.
-func noteBoot(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, boot int64, at time.Time) (restarted bool, err error) {
+// noteBoot records the boot counter a mower sent; touchDevice made its row. It
+// reports whether the mower has restarted: it had a boot value and this one
+// differs (wiki Mower-Protocol §4.1). The first value the server sees is not a
+// restart, and neither is a lower one: the counter only grows, so a lower value
+// is a message that was held up (an event sent again) from before the restart.
+func noteBoot(ctx context.Context, q db.DBTX, device core.DeviceID, boot int64, at time.Time) (restarted bool, err error) {
 	var prev *int64
-	err = q.QueryRow(ctx,
-		`SELECT boot FROM board_state WHERE device = $1 AND board = $2 FOR UPDATE`,
-		string(device), string(board)).Scan(&prev)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	err = q.QueryRow(ctx, `SELECT boot FROM devices WHERE name = $1 FOR UPDATE`, string(device)).Scan(&prev)
+	if err != nil {
 		return false, err
 	}
 	if prev != nil && boot <= *prev {
 		return false, nil
 	}
-	_, err = q.Exec(ctx,
-		`INSERT INTO board_state (device, board, boot, boot_seen_at) VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (device, board) DO UPDATE SET boot = EXCLUDED.boot, boot_seen_at = EXCLUDED.boot_seen_at`,
-		string(device), string(board), boot, at)
+	_, err = q.Exec(ctx, `UPDATE devices SET boot = $2, boot_seen_at = $3 WHERE name = $1`, string(device), boot, at)
 	return prev != nil, err
 }
 
-// saveState keeps the board's state message as published.
-func saveState(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, state []byte, at time.Time) error {
-	_, err := q.Exec(ctx,
-		`INSERT INTO board_state (device, board, state, state_received_at) VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (device, board) DO UPDATE SET state = EXCLUDED.state, state_received_at = EXCLUDED.state_received_at`,
-		string(device), string(board), state, at)
+// saveState keeps the state message as published.
+func saveState(ctx context.Context, q db.DBTX, device core.DeviceID, state []byte, at time.Time) error {
+	_, err := q.Exec(ctx, `UPDATE devices SET state = $2, state_received_at = $3 WHERE name = $1`, string(device), state, at)
 	return err
 }
 
 // ---- Catalogues ---------------------------------------------------------------------------
 
-func savePart(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, part string, revision int64, doc []byte, at time.Time) error {
+func savePart(ctx context.Context, q db.DBTX, device core.DeviceID, part string, revision int64, doc []byte, at time.Time) error {
 	_, err := q.Exec(ctx,
-		`INSERT INTO catalogue_parts (device, board, part, revision, doc, received_at) VALUES ($1, $2, $3, $4, $5, $6)
-		 ON CONFLICT (device, board, part) DO UPDATE SET revision = EXCLUDED.revision, doc = EXCLUDED.doc, received_at = EXCLUDED.received_at`,
-		string(device), string(board), part, revision, doc, at)
+		`INSERT INTO catalogue_parts (device, part, revision, doc, received_at) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (device, part) DO UPDATE SET revision = EXCLUDED.revision, doc = EXCLUDED.doc, received_at = EXCLUDED.received_at`,
+		string(device), part, revision, doc, at)
 	return err
 }
 
-// loadParts returns every stored catalogue message of a board by part name.
-func loadParts(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board) (map[string][]byte, error) {
-	rows, err := q.Query(ctx, `SELECT part, doc FROM catalogue_parts WHERE device = $1 AND board = $2`, string(device), string(board))
+// loadParts returns every stored catalogue message of a mower by part name.
+func loadParts(ctx context.Context, q db.DBTX, device core.DeviceID) (map[string][]byte, error) {
+	rows, err := q.Query(ctx, `SELECT part, doc FROM catalogue_parts WHERE device = $1`, string(device))
 	if err != nil {
 		return nil, err
 	}
@@ -97,14 +90,13 @@ func loadParts(ctx context.Context, q db.DBTX, device core.DeviceID, board api.B
 }
 
 // saveCatalogue stores the catalogue in use and reports whether it differs from the one before.
-func saveCatalogue(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, cat api.BoardCatalogue, at time.Time) (changed bool, err error) {
+func saveCatalogue(ctx context.Context, q db.DBTX, device core.DeviceID, cat api.Catalogue, at time.Time) (changed bool, err error) {
 	doc, err := json.Marshal(cat)
 	if err != nil {
 		return false, err
 	}
 	var same bool
-	err = q.QueryRow(ctx, `SELECT doc = $3::jsonb FROM catalogues WHERE device = $1 AND board = $2`,
-		string(device), string(board), doc).Scan(&same)
+	err = q.QueryRow(ctx, `SELECT doc = $2::jsonb FROM catalogues WHERE device = $1`, string(device), doc).Scan(&same)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
@@ -112,45 +104,36 @@ func saveCatalogue(ctx context.Context, q db.DBTX, device core.DeviceID, board a
 		return false, nil
 	}
 	_, err = q.Exec(ctx,
-		`INSERT INTO catalogues (device, board, revision, doc, updated_at) VALUES ($1, $2, $3, $4, $5)
-		 ON CONFLICT (device, board) DO UPDATE SET revision = EXCLUDED.revision, doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at`,
-		string(device), string(board), *cat.Revision, doc, at)
+		`INSERT INTO catalogues (device, revision, doc, updated_at) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (device) DO UPDATE SET revision = EXCLUDED.revision, doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at`,
+		string(device), *cat.Revision, doc, at)
 	return err == nil, err
 }
 
-// loadCatalogues returns the catalogues in use of a device, by board.
-func loadCatalogues(ctx context.Context, q db.DBTX, device core.DeviceID) (map[api.Board]api.BoardCatalogue, error) {
-	rows, err := q.Query(ctx, `SELECT board, doc FROM catalogues WHERE device = $1`, string(device))
+// loadCatalogue returns the catalogue in use of a mower, or an empty one (no revision).
+func loadCatalogue(ctx context.Context, q db.DBTX, device core.DeviceID) (api.Catalogue, error) {
+	c := api.Catalogue{Parts: []api.CataloguePart{}, MissingParts: []string{}}
+	var doc []byte
+	err := q.QueryRow(ctx, `SELECT doc FROM catalogues WHERE device = $1`, string(device)).Scan(&doc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, nil
+	}
 	if err != nil {
-		return nil, err
+		return c, err
 	}
-	defer rows.Close()
-	out := map[api.Board]api.BoardCatalogue{}
-	for rows.Next() {
-		var board string
-		var doc []byte
-		if err := rows.Scan(&board, &doc); err != nil {
-			return nil, err
-		}
-		var c api.BoardCatalogue
-		if err := json.Unmarshal(doc, &c); err != nil {
-			return nil, err
-		}
-		out[api.Board(board)] = c
-	}
-	return out, rows.Err()
+	return c, json.Unmarshal(doc, &c)
 }
 
 // ---- Events -------------------------------------------------------------------------------
 
-// saveEvent stores an event unless its (board, boot, seq) is already stored;
+// saveEvent stores an event unless its (boot, seq) is already stored;
 // it reports whether the event was new.
-func saveEvent(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, e Event, at time.Time, arrived time.Time) (bool, error) {
+func saveEvent(ctx context.Context, q db.DBTX, device core.DeviceID, e Event, at time.Time, arrived time.Time) (bool, error) {
 	tag, err := q.Exec(ctx,
-		`INSERT INTO device_events (device, board, boot, seq, time, event, data, received_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		 ON CONFLICT (device, board, boot, seq) DO NOTHING`,
-		string(device), string(board), e.Boot, e.Seq, at, e.Name, []byte(e.Data), arrived)
+		`INSERT INTO device_events (device, boot, seq, time, event, data, received_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 ON CONFLICT (device, boot, seq) DO NOTHING`,
+		string(device), e.Boot, e.Seq, at, e.Name, []byte(e.Data), arrived)
 	if err != nil {
 		return false, err
 	}
@@ -159,17 +142,16 @@ func saveEvent(ctx context.Context, q db.DBTX, device core.DeviceID, board api.B
 
 func listEvents(ctx context.Context, q db.DBTX, device core.DeviceID, limit int) ([]api.DeviceEvent, error) {
 	rows, err := q.Query(ctx,
-		`SELECT board, boot, seq, time, event, data, received_at FROM device_events
+		`SELECT boot, seq, time, event, data, received_at FROM device_events
 		 WHERE device = $1 ORDER BY time DESC, boot DESC, seq DESC LIMIT $2`, string(device), limit)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (api.DeviceEvent, error) {
 		var e api.DeviceEvent
-		var board string
 		var data []byte
-		err := row.Scan(&board, &e.Boot, &e.Seq, &e.Time, &e.Event, &data, &e.ReceivedAt)
-		e.Board, e.Data = api.Board(board), json.RawMessage(data)
+		err := row.Scan(&e.Boot, &e.Seq, &e.Time, &e.Event, &data, &e.ReceivedAt)
+		e.Data = json.RawMessage(data)
 		return e, err
 	})
 }
@@ -178,7 +160,7 @@ func listEvents(ctx context.Context, q db.DBTX, device core.DeviceID, limit int)
 
 // saveTelemetry stores one message: every known value into the time series,
 // and every value (known or not) as the metric's latest.
-func saveTelemetry(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, boot int64, at time.Time, readings []Reading) error {
+func saveTelemetry(ctx context.Context, q db.DBTX, device core.DeviceID, boot int64, at time.Time, readings []Reading) error {
 	names := make([]string, 0, len(readings))
 	values := make([]*float64, 0, len(readings))
 	for _, r := range readings {
@@ -189,44 +171,42 @@ func saveTelemetry(ctx context.Context, q db.DBTX, device core.DeviceID, board a
 		return nil
 	}
 	if _, err := q.Exec(ctx,
-		`INSERT INTO telemetry (time, device, board, metric, boot, value)
-		 SELECT $1::timestamptz, $2::text, $3::text, m.metric, $4::bigint, m.value FROM unnest($5::text[], $6::float8[]) AS m(metric, value)
+		`INSERT INTO telemetry (time, device, metric, boot, value)
+		 SELECT $1::timestamptz, $2::text, m.metric, $3::bigint, m.value FROM unnest($4::text[], $5::float8[]) AS m(metric, value)
 		 WHERE m.value IS NOT NULL`,
-		at, string(device), string(board), boot, names, values); err != nil {
+		at, string(device), boot, names, values); err != nil {
 		return err
 	}
 	_, err := q.Exec(ctx,
-		`INSERT INTO metric_latest (device, board, metric, time, boot, value)
-		 SELECT $2::text, $3::text, m.metric, $1::timestamptz, $4::bigint, m.value FROM unnest($5::text[], $6::float8[]) AS m(metric, value)
-		 ON CONFLICT (device, board, metric) DO UPDATE SET time = EXCLUDED.time, boot = EXCLUDED.boot, value = EXCLUDED.value
+		`INSERT INTO metric_latest (device, metric, time, boot, value)
+		 SELECT $2::text, m.metric, $1::timestamptz, $3::bigint, m.value FROM unnest($4::text[], $5::float8[]) AS m(metric, value)
+		 ON CONFLICT (device, metric) DO UPDATE SET time = EXCLUDED.time, boot = EXCLUDED.boot, value = EXCLUDED.value
 		 WHERE metric_latest.time <= EXCLUDED.time`,
-		at, string(device), string(board), boot, names, values)
+		at, string(device), boot, names, values)
 	return err
 }
 
 func listLatest(ctx context.Context, q db.DBTX, device core.DeviceID) ([]api.LatestValue, error) {
 	rows, err := q.Query(ctx,
-		`SELECT board, metric, time, boot, value FROM metric_latest WHERE device = $1 ORDER BY board, metric`, string(device))
+		`SELECT metric, time, boot, value FROM metric_latest WHERE device = $1 ORDER BY metric`, string(device))
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (api.LatestValue, error) {
 		var v api.LatestValue
-		var board string
-		err := row.Scan(&board, &v.Metric, &v.Time, &v.Boot, &v.Value)
-		v.Board = api.Board(board)
+		err := row.Scan(&v.Metric, &v.Time, &v.Boot, &v.Value)
 		return v, err
 	})
 }
 
 // history returns the newest limit samples of a metric in [from, to], oldest
 // first, and whether more matched.
-func history(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Board, metric string, from, to time.Time, limit int) ([]Sample, bool, error) {
+func history(ctx context.Context, q db.DBTX, device core.DeviceID, metric string, from, to time.Time, limit int) ([]Sample, bool, error) {
 	rows, err := q.Query(ctx,
 		`SELECT time, boot, value FROM telemetry
-		 WHERE device = $1 AND board = $2 AND metric = $3 AND time >= $4 AND time <= $5
-		 ORDER BY time DESC LIMIT $6`,
-		string(device), string(board), metric, from, to, limit+1)
+		 WHERE device = $1 AND metric = $2 AND time >= $3 AND time <= $4
+		 ORDER BY time DESC LIMIT $5`,
+		string(device), metric, from, to, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -251,39 +231,26 @@ func history(ctx context.Context, q db.DBTX, device core.DeviceID, board api.Boa
 // ---- Devices ------------------------------------------------------------------------------
 
 type deviceRow struct {
-	name          string
-	firstSeen     time.Time
-	lastSeen      time.Time
-	gatewayStatus *string
-	gateway       boardRow
-	autopilot     boardRow
-}
-
-type boardRow struct {
+	name       string
+	firstSeen  time.Time
+	lastSeen   time.Time
+	status     *string
 	boot       *int64
 	bootSeenAt *time.Time
 	state      []byte
 	receivedAt *time.Time
 }
 
-const deviceSelect = `
-	SELECT d.name, d.first_seen_at, d.last_seen_at, d.gateway_status,
-	       g.boot, g.boot_seen_at, g.state, g.state_received_at,
-	       a.boot, a.boot_seen_at, a.state, a.state_received_at
-	FROM devices d
-	LEFT JOIN board_state g ON g.device = d.name AND g.board = 'gateway'
-	LEFT JOIN board_state a ON a.device = d.name AND a.board = 'autopilot'`
+const deviceSelect = `SELECT name, first_seen_at, last_seen_at, status, boot, boot_seen_at, state, state_received_at FROM devices`
 
 func scanDevice(row pgx.Row) (deviceRow, error) {
 	var d deviceRow
-	err := row.Scan(&d.name, &d.firstSeen, &d.lastSeen, &d.gatewayStatus,
-		&d.gateway.boot, &d.gateway.bootSeenAt, &d.gateway.state, &d.gateway.receivedAt,
-		&d.autopilot.boot, &d.autopilot.bootSeenAt, &d.autopilot.state, &d.autopilot.receivedAt)
+	err := row.Scan(&d.name, &d.firstSeen, &d.lastSeen, &d.status, &d.boot, &d.bootSeenAt, &d.state, &d.receivedAt)
 	return d, err
 }
 
 func listDevices(ctx context.Context, q db.DBTX) ([]deviceRow, error) {
-	rows, err := q.Query(ctx, deviceSelect+` ORDER BY d.name`)
+	rows, err := q.Query(ctx, deviceSelect+` ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +258,7 @@ func listDevices(ctx context.Context, q db.DBTX) ([]deviceRow, error) {
 }
 
 func getDevice(ctx context.Context, q db.DBTX, device core.DeviceID) (deviceRow, error) {
-	d, err := scanDevice(q.QueryRow(ctx, deviceSelect+` WHERE d.name = $1`, string(device)))
+	d, err := scanDevice(q.QueryRow(ctx, deviceSelect+` WHERE name = $1`, string(device)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return d, errNoDevice
 	}
@@ -302,15 +269,15 @@ func getDevice(ctx context.Context, q db.DBTX, device core.DeviceID) (deviceRow,
 
 var errNoCommand = errors.New("no such command")
 
-const commandColumns = `id, device, board, cmd, params, state, error, message, result, attempts, requested_by, created_at, updated_at, finished_at`
+const commandColumns = `id, device, cmd, params, state, error, message, result, attempts, requested_by, created_at, updated_at, finished_at`
 
 func scanCommand(row pgx.Row) (api.Command, error) {
 	var c api.Command
-	var board, state string
+	var state string
 	var params, result []byte
-	err := row.Scan(&c.ID, &c.Device, &board, &c.Cmd, &params, &state, &c.Error, &c.Message, &result,
+	err := row.Scan(&c.ID, &c.Device, &c.Cmd, &params, &state, &c.Error, &c.Message, &result,
 		&c.Attempts, &c.RequestedBy, &c.CreatedAt, &c.UpdatedAt, &c.FinishedAt)
-	c.Board, c.State = api.Board(board), api.CommandState(state)
+	c.State = api.CommandState(state)
 	c.Params, c.Result = json.RawMessage(params), json.RawMessage(result)
 	return c, err
 }
@@ -337,9 +304,9 @@ type dbLedger struct{ pool *db.Pool }
 
 func (l dbLedger) insert(ctx context.Context, c api.Command) error {
 	_, err := l.pool.Exec(ctx,
-		`INSERT INTO commands (id, device, board, cmd, params, state, attempts, requested_by, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)`,
-		c.ID, c.Device, string(c.Board), c.Cmd, []byte(c.Params), string(c.State), c.Attempts, c.RequestedBy, c.CreatedAt)
+		`INSERT INTO commands (id, device, cmd, params, state, attempts, requested_by, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)`,
+		c.ID, c.Device, c.Cmd, []byte(c.Params), string(c.State), c.Attempts, c.RequestedBy, c.CreatedAt)
 	return err
 }
 
@@ -372,14 +339,9 @@ func (l dbLedger) update(ctx context.Context, id string, fn func(api.Command) (a
 	return out, changed, err
 }
 
-func (l dbLedger) openIDs(ctx context.Context, device core.DeviceID, board api.Board) ([]string, error) {
-	var rows pgx.Rows
-	var err error
-	if device == "" {
-		rows, err = l.pool.Query(ctx, `SELECT id FROM commands WHERE state IN ('sent', 'accepted')`)
-	} else {
-		rows, err = l.pool.Query(ctx, `SELECT id FROM commands WHERE device = $1 AND board = $2 AND state IN ('sent', 'accepted')`, string(device), string(board))
-	}
+func (l dbLedger) openIDs(ctx context.Context, device core.DeviceID) ([]string, error) {
+	rows, err := l.pool.Query(ctx,
+		`SELECT id FROM commands WHERE ($1 = '' OR device = $1) AND state IN ('sent', 'accepted')`, string(device))
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +350,7 @@ func (l dbLedger) openIDs(ctx context.Context, device core.DeviceID, board api.B
 
 // ---- Corrections --------------------------------------------------------------------------
 
-// ntripFingerprint is the fingerprint of the caster settings the gateway of
+// ntripFingerprint is the fingerprint of the caster settings
 // device last acknowledged; "" for none.
 func ntripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID) (string, error) {
 	var fp string
@@ -410,4 +372,148 @@ func saveNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID, 
 func deleteNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID) error {
 	_, err := q.Exec(ctx, `DELETE FROM ntrip_sent WHERE device = $1`, string(device))
 	return err
+}
+
+// ---- Certificates by one-time code (enroll.go) ------------------------------------------
+
+var errNoCode = errors.New("no such code")
+
+// codeRow is a code that is not ended, with the certificate of its approval.
+type codeRow struct {
+	ends time.Time
+	// cert is nil before the approval, and so are the fields below it.
+	cert            *int64
+	name, serial    string
+	pem             string
+	notAfter        time.Time
+	collected, used bool
+}
+
+func deleteOldCodes(ctx context.Context, q db.DBTX, now time.Time) error {
+	_, err := q.Exec(ctx, `DELETE FROM mower_codes WHERE ends_at <= $1`, now)
+	return err
+}
+
+// saveCode stores a code for a public key in place of an older one. It reports
+// false when limit codes are open.
+func saveCode(ctx context.Context, q db.DBTX, publicKey, deviceHash []byte, userCode string, ends time.Time, limit int) (bool, error) {
+	tag, err := q.Exec(ctx,
+		`INSERT INTO mower_codes (public_key, device_hash, user_code, ends_at)
+		 SELECT $1, $2, $3, $4 WHERE (SELECT count(*) FROM mower_codes) < $5
+		 ON CONFLICT (public_key) DO UPDATE
+		 SET device_hash = EXCLUDED.device_hash, user_code = EXCLUDED.user_code, ends_at = EXCLUDED.ends_at, cert = NULL`,
+		publicKey, deviceHash, userCode, ends, limit)
+	return tag.RowsAffected() > 0, err
+}
+
+// A certificate that is revoked in the meantime ends its code.
+const selectCode = `SELECT k.ends_at, k.cert, COALESCE(c.name, ''), COALESCE(c.serial, ''), COALESCE(c.pem, ''),
+	        COALESCE(c.not_after, k.ends_at), c.collected_at IS NOT NULL, c.used_at IS NOT NULL
+	 FROM mower_codes k LEFT JOIN mower_certs c ON c.id = k.cert
+	 WHERE k.ends_at > $2 AND c.revoked_at IS NULL AND `
+
+func scanCode(row pgx.Row) (codeRow, error) {
+	var c codeRow
+	err := row.Scan(&c.ends, &c.cert, &c.name, &c.serial, &c.pem, &c.notAfter, &c.collected, &c.used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errNoCode
+	}
+	return c, err
+}
+
+func codeByDevice(ctx context.Context, q db.DBTX, deviceHash []byte, now time.Time) (codeRow, error) {
+	return scanCode(q.QueryRow(ctx, selectCode+`k.device_hash = $1`, deviceHash, now))
+}
+
+func codeByUser(ctx context.Context, q db.DBTX, userCode string, now time.Time) (codeRow, error) {
+	return scanCode(q.QueryRow(ctx, selectCode+`k.user_code = $1`, userCode, now))
+}
+
+// lockCode locks a code until the transaction ends and returns its key.
+func lockCode(ctx context.Context, tx db.DBTX, userCode string, now time.Time) (publicKey []byte, used bool, err error) {
+	err = tx.QueryRow(ctx,
+		`SELECT public_key, cert IS NOT NULL FROM mower_codes WHERE user_code = $1 AND ends_at > $2 FOR UPDATE`,
+		userCode, now).Scan(&publicKey, &used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errNoCode
+	}
+	return publicKey, used, err
+}
+
+// saveApproval stores the certificate of a locked code.
+func saveApproval(ctx context.Context, tx db.DBTX, userCode, name string, c deviceca.Signed, by string, now, collectUntil time.Time) error {
+	var id int64
+	err := tx.QueryRow(ctx,
+		`INSERT INTO mower_certs (serial, name, pem, not_before, not_after, approved_by, approved_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		c.Serial, name, c.PEM, c.NotBefore, c.NotAfter, by, now).Scan(&id)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE mower_codes SET cert = $2, ends_at = $3 WHERE user_code = $1`, userCode, id, collectUntil)
+	return err
+}
+
+// markCollected records what the mower got. It reports whether this was the first time.
+func markCollected(ctx context.Context, q db.DBTX, id int64, linkUntil, now time.Time) (first bool, err error) {
+	err = q.QueryRow(ctx,
+		`UPDATE mower_certs SET link_until = $2, collected_at = COALESCE(collected_at, $3)
+		 WHERE id = $1 RETURNING collected_at = $3`, id, linkUntil, now).Scan(&first)
+	return first, err
+}
+
+// certEnds returns the end of the newest valid login certificate of each name.
+func certEnds(ctx context.Context, q db.DBTX, now time.Time) (map[string]time.Time, error) {
+	rows, err := q.Query(ctx,
+		`SELECT DISTINCT ON (name) name, not_after FROM mower_certs
+		 WHERE revoked_at IS NULL AND not_after > $1 AND collected_at IS NOT NULL ORDER BY name, id DESC`, now)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]time.Time{}
+	var name string
+	var end time.Time
+	_, err = pgx.ForEachRow(rows, []any{&name, &end}, func() error {
+		out[name] = end
+		return nil
+	})
+	return out, err
+}
+
+// newestCollected is the certificate that the mower $1 uses, or will use next.
+const newestCollected = `(SELECT id FROM mower_certs WHERE name = $1 AND collected_at IS NOT NULL ORDER BY id DESC LIMIT 1)`
+
+// markOnline records the first login of a mower after it collected a certificate.
+func markOnline(ctx context.Context, q db.DBTX, device core.DeviceID, now time.Time) error {
+	_, err := q.Exec(ctx,
+		`UPDATE mower_certs SET online_at = $2 WHERE id = `+newestCollected+` AND online_at IS NULL`, string(device), now)
+	return err
+}
+
+// markUsed records that the mower uses its newest certificate, if the link
+// certificate it reports ends when the one from the same collection does. Then
+// it revokes the older ones of the name.
+func markUsed(ctx context.Context, tx db.DBTX, device core.DeviceID, linkUntil, now time.Time) (used bool, revoked int64, err error) {
+	var id int64
+	err = tx.QueryRow(ctx,
+		`UPDATE mower_certs SET used_at = $3 WHERE id = `+newestCollected+`
+		 AND used_at IS NULL AND online_at IS NOT NULL AND link_until = $2 RETURNING id`,
+		string(device), linkUntil, now).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, nil
+	} else if err != nil {
+		return false, 0, err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE mower_certs SET revoked_at = $3 WHERE name = $1 AND id < $2 AND revoked_at IS NULL AND not_after > $3`,
+		string(device), id, now)
+	return true, tag.RowsAffected(), err
+}
+
+func listRevoked(ctx context.Context, q db.DBTX) ([]deviceca.Revoked, error) {
+	rows, err := q.Query(ctx, `SELECT serial, revoked_at, not_after FROM mower_certs WHERE revoked_at IS NOT NULL ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[deviceca.Revoked])
 }

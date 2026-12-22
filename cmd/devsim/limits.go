@@ -47,22 +47,24 @@ func (a *autopilot) limitFor(kind string) float64 {
 }
 
 // cmdSpeedLimit sets one or more limits at once; anything not allowed changes nothing.
-func (a *autopilot) cmdSpeedLimit(env cmdEnv) {
+func (a *autopilot) cmdSpeedLimit(env cmdEnv) (func(), string) {
 	var given map[string]json.RawMessage
 	if json.Unmarshal(env.raw["limits"], &given) != nil || len(given) == 0 {
-		a.recv.fail(env, "bad_request", "limits must be an object with one or more of "+strings.Join(limitNames, ", "))
-		return
+		return nil, "limits must be an object with one or more of " + strings.Join(limitNames, ", ")
 	}
 	set := map[string]*float64{}
 	for n, raw := range given {
 		var v *float64
 		if !slices.Contains(limitNames, n) || json.Unmarshal(bytes.TrimSpace(raw), &v) != nil ||
 			(v != nil && (*v < 0 || math.IsNaN(*v) || math.IsInf(*v, 0))) {
-			a.recv.fail(env, "bad_request", "a limit is a number of 0 or above or null, named one of "+strings.Join(limitNames, ", "))
-			return
+			return nil, "a limit is a number of 0 or above or null, named one of " + strings.Join(limitNames, ", ")
 		}
 		set[n] = v
 	}
+	return func() { a.applyLimits(env, set) }, ""
+}
+
+func (a *autopilot) applyLimits(env cmdEnv, set map[string]*float64) {
 	if a.st.SpeedLimit == nil {
 		a.st.SpeedLimit = map[string]float64{}
 	}

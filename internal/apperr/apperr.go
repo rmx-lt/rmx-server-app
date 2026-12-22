@@ -65,7 +65,7 @@ func Forbidden(message string) *Error {
 func TooManyRequests(retryAfter int) *Error {
 	return &Error{
 		Code:       api.CodeTooManyRequests,
-		Message:    fmt.Sprintf("too many failed logins, try again in %d s", retryAfter),
+		Message:    fmt.Sprintf("too many attempts, try again in %d s", retryAfter),
 		RetryAfter: retryAfter,
 	}
 }

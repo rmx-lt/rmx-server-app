@@ -1,6 +1,7 @@
 /**
- * A simulated mower that speaks the direct link (wiki Mower-Protocol 0.4, §17)
- * and nothing else. Only dev/server.ts and the tests import it, so it is never
+ * A simulated mower that speaks the direct link as the firmware of today (wiki
+ * Mower-Protocol 0.4, §17). For the simulated server (simServer.ts) it takes the
+ * same commands on a second side, with the rules of that side (0.7, §5.1). Only dev/server.ts and the tests import it, so it is never
  * in the production build. Written from the contract, not from the app's code.
  * (cmd/devsim is the other simulator: the mower on MQTT.)
  */
@@ -25,12 +26,17 @@ export interface SimCert {
     pem: string | null;
 }
 
+/** The two connections of the mower. */
+export type Side = "link" | "server";
 type Mode = "idle" | "manual" | "fault";
 type Json = Record<string, unknown>;
 type Limits = Record<string, number>;
 
 const TICK_MS = 20;
 const TELEMETRY_MS = 200;
+/** Through the server, by mode (§7.2). */
+const SERVER_TELEMETRY_MS = { idle: 10_000, manual: 250, fault: 250 };
+const SETPOINT_MAX_AGE_S = 1;
 const PING_MS = 1000;
 const SETPOINT_TIMEOUT_MS = 500;
 const LINK_LOST_MS = 5000;
@@ -60,7 +66,7 @@ class Refused extends Error {
 
 export class SimMower {
     mode: Mode = "idle";
-    control: "server" | "link" | null = null;
+    control: Side | null = null;
     fault: { code: string; message: string } | null = null;
     limits: Limits = { ...DEFAULT_LIMITS };
     battery = 78;
@@ -81,6 +87,8 @@ export class SimMower {
     faultStays = false;
 
     private client: SimSocket | null = null;
+    private server: SimSocket | null = null;
+    private lastServerTelemetry = 0;
     private lastHeard = 0;
     private lastPing = 0;
     private lastTelemetry = 0;
@@ -116,7 +124,14 @@ export class SimMower {
         this.client = socket;
         this.linkCertUntil = this.cert.until;
         this.lastHeard = performance.now();
-        this.send("state", this.state());
+        this.sendTo("link", "state", this.state());
+    }
+
+    /** The server is there from now on. */
+    serverConnected(server: SimSocket): void {
+        this.server = server;
+        this.lastServerTelemetry = -Infinity;
+        this.sendTo("server", "state", this.state());
     }
 
     disconnected(socket: SimSocket): void {
@@ -130,8 +145,11 @@ export class SimMower {
     }
 
     received(socket: SimSocket, text: string): void {
-        if (this.client !== socket || this.down) return;
-        this.lastHeard = performance.now();
+        const side = this.server === socket ? "server" : "link";
+        if (side === "link") {
+            if (this.client !== socket || this.down) return;
+            this.lastHeard = performance.now();
+        }
         if (text.length > MAX_MESSAGE) {
             socket.terminate();
             this.disconnected(socket);
@@ -144,8 +162,8 @@ export class SimMower {
             return;
         }
         if (!isObject(frame)) return;
-        if (frame.type === "cmd") this.command(frame.data);
-        else if (frame.type === "drive") this.drive(frame.data);
+        if (frame.type === "cmd") this.command(frame.data, side);
+        else if (frame.type === "drive") this.drive(frame.data, side);
     }
 
     private linkLost(): void {
@@ -154,7 +172,13 @@ export class SimMower {
     }
 
     private send(type: string, data: Json): void {
-        if (this.client && !this.down) this.client.send(JSON.stringify({ type, data }));
+        this.sendTo("link", type, data);
+        this.sendTo("server", type, data);
+    }
+
+    private sendTo(side: Side, type: string, data: Json): void {
+        const socket = side === "server" ? this.server : this.down ? null : this.client;
+        socket?.send(JSON.stringify({ type, data }));
     }
 
     // ---- What the tests and the local development provoke --------------------
@@ -169,9 +193,9 @@ export class SimMower {
         this.down = false;
     }
 
-    /** The server takes the mower out of idle. */
-    serverStarts(): void {
-        this.control = "server";
+    /** The server, or a phone on the Wi-Fi, takes the mower out of idle. */
+    takenBy(side: Side): void {
+        this.control = side;
         this.enter("manual");
     }
 
@@ -184,39 +208,40 @@ export class SimMower {
 
     // ---- Commands (§5, §8) ---------------------------------------------------
 
-    private command(data: unknown): void {
+    private command(data: unknown, side: Side): void {
         const now = performance.now();
         const id = isObject(data) && typeof data.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(data.id) ? data.id : "";
         if (!isObject(data) || id === "") {
-            this.send("cmd/ack", { id: "", cmd: isObject(data) ? data.cmd : null, ok: false, state: "failed", error: "bad_request", message: "No usable id", time: null });
+            this.sendTo(side, "cmd/ack", { id: "", cmd: isObject(data) ? data.cmd : null, ok: false, state: "failed", error: "bad_request", message: "No usable id", time: null });
             return;
         }
         for (const [key, old] of this.acks) if (now - old.at > REMEMBER_MS) this.acks.delete(key);
-        const known = this.acks.get(id);
+        const key = `${side} ${id}`;
+        const known = this.acks.get(key);
         if (known) {
-            this.send("cmd/ack", known.ack);
+            this.sendTo(side, "cmd/ack", known.ack);
             return;
         }
         this.commands.push(data.cmd === "cert" ? { ...data, data: "…" } : data);
         let ack: Json;
         try {
-            const result = this.run(data);
+            const result = this.run(data, side);
             ack = { id, cmd: data.cmd, ok: true, state: "done", result, time: null };
         } catch (err) {
             if (!(err instanceof Refused)) throw err;
             ack = { id, cmd: data.cmd, ok: false, state: "failed", error: err.code, message: err.message, time: null };
         }
-        this.acks.set(id, { ack, at: now });
-        this.send("cmd/ack", ack);
+        this.acks.set(key, { ack, at: now });
+        this.sendTo(side, "cmd/ack", ack);
     }
 
-    private run(c: Json): Json {
+    private run(c: Json, side: Side): Json {
         if (c.expires_at !== undefined) throw new Refused("no_clock", "The clock is not set");
         const only = (...modes: Mode[]) => {
             if (!modes.includes(this.mode)) throw new Refused("wrong_mode", `Not allowed in ${this.mode}`);
         };
         const inControl = () => {
-            if (this.control === "server") throw new Refused("not_in_control", "The server controls the mower");
+            if (this.control !== null && this.control !== side) throw new Refused("not_in_control", `The ${this.control} controls the mower`);
         };
         switch (c.cmd) {
             case "stop":
@@ -226,7 +251,7 @@ export class SimMower {
             case "manual_start":
                 inControl();
                 only("idle");
-                this.control = "link";
+                this.control = side;
                 this.enter("manual");
                 return {};
             case "manual_stop":
@@ -247,6 +272,7 @@ export class SimMower {
             case "speed_limit":
                 return this.setLimits(c.limits);
             case "cert":
+                if (side === "server") throw new Refused("unknown_cmd", "Only over the direct link");
                 only("idle", "fault");
                 return this.certPart(c);
             default:
@@ -267,7 +293,7 @@ export class SimMower {
         return {};
     }
 
-    private setLimits(limits: unknown): Json {
+    setLimits(limits: unknown): Json {
         if (!isObject(limits) || Object.keys(limits).length === 0) throw new Refused("bad_request", "limits is missing");
         const next = { ...this.limits };
         for (const [name, value] of Object.entries(limits)) {
@@ -326,9 +352,10 @@ export class SimMower {
 
     // ---- Driving (§9) ----------------------------------------------------------
 
-    private drive(d: unknown): void {
+    private drive(d: unknown, side: Side): void {
         if (!isObject(d) || !isNumber(d.v) || !isNumber(d.w) || !isNumber(d.seq)) return;
-        if (this.mode !== "manual" || this.control !== "link") return;
+        if (this.mode !== "manual" || this.control !== side) return;
+        if (side === "server" && !(Date.now() / 1000 - Number(d.time) <= SETPOINT_MAX_AGE_S)) return;
         if (this.lastSeq !== null && d.seq <= this.lastSeq) return;
         this.lastSeq = d.seq;
         this.setpoints++;
@@ -370,6 +397,10 @@ export class SimMower {
         const rpm = this.bladeOn ? this.bladeTarget : 0;
         this.bladeRpm = towards(this.bladeRpm, rpm, (rpm > this.bladeRpm ? BLADE_UP : BLADE_DOWN) * dt);
 
+        if (now - this.lastServerTelemetry >= SERVER_TELEMETRY_MS[this.mode]) {
+            this.lastServerTelemetry = now;
+            this.sendTo("server", "telemetry", { time: Date.now() / 1000, boot: 1, metrics: this.metrics() });
+        }
         const client = this.client;
         if (!client) return;
         if (now - this.lastHeard > LINK_LOST_MS) {
@@ -383,7 +414,7 @@ export class SimMower {
         }
         if (now - this.lastTelemetry >= TELEMETRY_MS) {
             this.lastTelemetry = now;
-            this.send("telemetry", { time: null, boot: 1, metrics: this.metrics() });
+            this.sendTo("link", "telemetry", { time: null, boot: 1, metrics: this.metrics() });
         }
     }
 
@@ -430,10 +461,10 @@ export class SimMower {
     }
 }
 
-/** Serves only the simulated mower, as the real one does: `/link`, and 404 for the rest. */
-export function serveSimMower(mower: SimMower, port = 0) {
+/** Serves the simulated mower as the real one does: `/link`, and 404 for the rest. */
+export function serveSimMower(mower: SimMower) {
     return Bun.serve({
-        port,
+        port: 0,
         fetch(req, server) {
             if (new URL(req.url).pathname !== "/link") return new Response(null, { status: 404 });
             if (mower.down) return new Response(null, { status: 503 });

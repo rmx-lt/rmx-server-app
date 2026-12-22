@@ -16,22 +16,21 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 )
 
-// Corrections (wiki Mower-Protocol §13). The NTRIP client runs on the
-// gateway and keeps its settings across restarts, so the server sends them
-// once per gateway (ntrip_set) and again when they change. The settings come
-// from the server's environment (NTRIP_*, see config.NTRIP): the password is a
-// secret like the MQTT password, so it is never written to the database, the
-// log or the API. What the server stores per gateway is a keyed fingerprint of
-// what the gateway acknowledged, which cannot be turned back into the password.
+// Corrections (wiki Mower-Protocol §13). The NTRIP client runs on the mower
+// and keeps its settings across restarts, so the server sends them once per
+// mower (ntrip_set) and again when they change. The settings come from the
+// server's environment (NTRIP_*, see config.NTRIP): the password is a secret
+// like the MQTT password, so it is never written to the database, the log or
+// the API. What the server stores per mower is a keyed fingerprint of what the
+// mower acknowledged, which cannot be turned back into the password.
 //
-// The server decides when to send from the gateway's retained state, which
-// arrives whenever the gateway's link to the server comes up: no fingerprint
-// stored, a different one, or the gateway reporting ntrip "off" (it lost its
-// settings) means send. Settings that were removed from the server's
-// environment send ntrip_clear to a gateway that has them.
+// The server decides when to send as the mower's state arrives, which happens
+// whenever the mower's link to the server comes up: no fingerprint stored, or a
+// different one, means send. Settings that were removed from the server's
+// environment send ntrip_clear to a mower that has them.
 
 // ntripRetry is how long after sending (or failing to send) the server waits
-// before it tries again for the same gateway.
+// before it tries again for the same mower.
 const ntripRetry = 30 * time.Second
 
 type ntripSync struct {
@@ -42,7 +41,7 @@ type ntripSync struct {
 	lastTry map[core.DeviceID]time.Time
 }
 
-// SetNTRIP sets the caster settings the service sends to gateways. key keys
+// SetNTRIP sets the caster settings the service sends to the mowers. key keys
 // the fingerprint kept in the database (the MQTT password will do: it is a
 // secret the server already has).
 func (s *Service) SetNTRIP(cfg config.NTRIP, key string) {
@@ -70,14 +69,14 @@ func (n *ntripSync) fingerprint() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// syncNTRIP looks at a gateway's state and sends the caster settings when
-// they are due. state is the parsed gateway state.
+// syncNTRIP sends the caster settings to a mower whose state st just arrived,
+// when they are due.
 func (s *Service) syncNTRIP(ctx context.Context, device core.DeviceID, st State) {
 	n := s.ntrip
 	if n == nil || s.pub == nil {
 		return
 	}
-	// A gateway whose protocol the server does not support gets nothing but ota (§2).
+	// A mower whose protocol the server does not support gets nothing but ota (§2).
 	if st.Protocol != "" && !ProtocolSupported(st.Protocol) {
 		return
 	}
@@ -104,7 +103,7 @@ func (s *Service) syncNTRIP(ctx context.Context, device core.DeviceID, st State)
 		return
 	}
 	fp := n.fingerprint()
-	if sent == fp && st.NTRIP != "off" {
+	if sent == fp {
 		return
 	}
 	if !n.due(device, now) {
@@ -119,7 +118,7 @@ func (s *Service) syncNTRIP(ctx context.Context, device core.DeviceID, st State)
 		func(a Ack) {
 			if a.State != "done" {
 				if a.State == "failed" {
-					slog.Warn("a gateway did not take the NTRIP settings", "device", string(device), "error", a.Error)
+					slog.Warn("a mower did not take the NTRIP settings", "device", string(device), "error", a.Error)
 				}
 				return
 			}
@@ -142,7 +141,7 @@ func (n *ntripSync) due(device core.DeviceID, now time.Time) bool {
 
 func (s *Service) sendNTRIP(ctx context.Context, device core.DeviceID, cmd string, params, secret map[string]json.RawMessage, hook func(Ack)) {
 	if _, err := s.dispatch(ctx, outgoing{
-		device: device, board: api.BoardGateway, cmd: cmd, params: params, secret: secret,
+		device: device, cmd: cmd, params: params, secret: secret,
 		persist: true, hook: hook,
 	}); err != nil {
 		slog.Error("sending the NTRIP settings failed", "device", string(device), "cmd", cmd, "error", err)

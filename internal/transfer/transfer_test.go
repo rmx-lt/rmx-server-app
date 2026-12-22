@@ -288,38 +288,30 @@ func (p *fakePub) sent() []sent {
 func setup(t *testing.T, pub *fakePub) (*mqttHandler, map[Set][]byte) {
 	t.Helper()
 	files := map[Set][]byte{
-		GatewayFirmware:   bytes.Repeat([]byte("g"), 5000),
-		AutopilotFirmware: bytes.Repeat([]byte("a"), 9000),
-		AutopilotPath:     []byte(`{"path":"j-1"}`),
+		Firmware: bytes.Repeat([]byte("g"), 5000),
+		Path:     []byte(`{"path":"j-1"}`),
 	}
-	dirs := map[Set]*Dir{}
-	for set, body := range files {
-		if set == AutopilotPath {
-			continue
-		}
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "x.bin"), body, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		d, err := OpenDir(dir, MaxFirmwareBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = d.Close() })
-		dirs[set] = d
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x.bin"), files[Firmware], 0o644); err != nil {
+		t.Fatal(err)
 	}
-	return &mqttHandler{pub: pub, svc: &Service{dirs: dirs, path: fakePaths{"x": files[AutopilotPath]}.get}}, files
+	d, err := OpenDir(dir, MaxFirmwareBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return &mqttHandler{pub: pub, svc: &Service{firmware: d, path: fakePaths{"x": files[Path]}.get}}, files
 }
 
 func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
 	pub := &fakePub{}
 	h, files := setup(t, pub)
 	for _, set := range Sets {
-		file := map[bool]string{true: "x.json", false: "x.bin"}[set == AutopilotPath]
+		file := map[bool]string{true: "x.json", false: "x.bin"}[set == Path]
 		h.handle(context.Background(), set, "m1", []byte(`{"request_id":"q","file":"`+file+`","chunk":0}`))
 	}
 	out := pub.sent()
-	if len(out) != 3 {
+	if len(out) != len(Sets) {
 		t.Fatalf("%d answers", len(out))
 	}
 	for i, set := range Sets {
@@ -361,11 +353,11 @@ func TestHandlerErrors(t *testing.T) {
 		name, body, code, id string
 		set                  Set
 	}{
-		{"no such file", `{"request_id":"e1","file":"nope.bin","chunk":0}`, "not_found", "e1", GatewayFirmware},
-		{"path as name", `{"request_id":"e2","file":"../x.bin","chunk":0}`, "bad_request", "e2", GatewayFirmware},
-		{"chunk past the end", `{"request_id":"e3","file":"x.bin","chunk":2}`, "bad_request", "e3", GatewayFirmware},
-		{"not json", `hello`, "bad_request", "", AutopilotPath},
-		{"bad request id", `{"request_id":"a b","file":"x.bin","chunk":0}`, "bad_request", "", AutopilotPath},
+		{"no such file", `{"request_id":"e1","file":"nope.bin","chunk":0}`, "not_found", "e1", Firmware},
+		{"path as name", `{"request_id":"e2","file":"../x.bin","chunk":0}`, "bad_request", "e2", Firmware},
+		{"chunk past the end", `{"request_id":"e3","file":"x.bin","chunk":2}`, "bad_request", "e3", Firmware},
+		{"not json", `hello`, "bad_request", "", Path},
+		{"bad request id", `{"request_id":"a b","file":"x.bin","chunk":0}`, "bad_request", "", Path},
 	} {
 		e := ask(c.set, c.body)
 		if e.Error.Code != c.code || e.RequestID != c.id || e.Error.Message == "" {
@@ -374,16 +366,16 @@ func TestHandlerErrors(t *testing.T) {
 	}
 	// A path id that is not in the table, or a name that is not "<id>.json", is not_found.
 	for _, file := range []string{"nope.json", "x.bin", "x"} {
-		if e := ask(AutopilotPath, `{"request_id":"e4","file":"`+file+`","chunk":0}`); e.Error.Code != "not_found" {
+		if e := ask(Path, `{"request_id":"e4","file":"`+file+`","chunk":0}`); e.Error.Code != "not_found" {
 			t.Errorf("path file %s: %+v", file, e)
 		}
 	}
-	if e := ask(AutopilotPath, `{"request_id":"e5","file":"x.json","chunk":1}`); e.Error.Code != "bad_request" {
+	if e := ask(Path, `{"request_id":"e5","file":"x.json","chunk":1}`); e.Error.Code != "bad_request" {
 		t.Errorf("path chunk past the end: %+v", e)
 	}
-	// A firmware set with no directory has no files.
-	h.svc.dirs = map[Set]*Dir{}
-	if e := ask(AutopilotFirmware, `{"request_id":"e6","file":"x.bin","chunk":0}`); e.Error.Code != "not_found" {
+	// Without a firmware directory there are no images.
+	h.svc.firmware = nil
+	if e := ask(Firmware, `{"request_id":"e6","file":"x.bin","chunk":0}`); e.Error.Code != "not_found" {
 		t.Errorf("unconfigured set: %+v", e)
 	}
 }
@@ -401,8 +393,8 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 		wg.Add(1)
 		go func() { defer wg.Done(); h.handle(ctx, set, "m1", body) }()
 	}
-	run(AutopilotPath)
-	run(AutopilotFirmware) // another set, same device: not blocked
+	run(Path)
+	run(Firmware) // another set, same device: not blocked
 	for range 2 {
 		select {
 		case <-pub.seen:
@@ -411,7 +403,7 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 		}
 	}
 	// A second request on a busy set is dropped without an answer.
-	h.handle(ctx, AutopilotPath, "m1", body)
+	h.handle(ctx, Path, "m1", body)
 	select {
 	case <-pub.seen:
 		t.Fatal("a second request on the same set was answered")
@@ -419,7 +411,7 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 	}
 	// Another device is not blocked either.
 	run2 := make(chan struct{})
-	go func() { h.handle(ctx, AutopilotPath, "m2", body); close(run2) }()
+	go func() { h.handle(ctx, Path, "m2", body); close(run2) }()
 	select {
 	case <-pub.seen:
 	case <-time.After(5 * time.Second):
@@ -431,7 +423,7 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 	// Once answered, the set takes the next request.
 	pub.hold = nil
 	before := len(pub.sent())
-	h.handle(ctx, AutopilotPath, "m1", body)
+	h.handle(ctx, Path, "m1", body)
 	if len(pub.sent()) != before+1 {
 		t.Fatal("the set did not take a request after the first was answered")
 	}
@@ -439,25 +431,25 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 
 func TestGate(t *testing.T) {
 	var g gate
-	if !g.acquire("m1", AutopilotPath) || g.acquire("m1", AutopilotPath) {
+	if !g.acquire("m1", Path) || g.acquire("m1", Path) {
 		t.Fatal("one acquire per device and set")
 	}
-	if !g.acquire("m1", AutopilotFirmware) || !g.acquire("m2", AutopilotPath) {
+	if !g.acquire("m1", Firmware) || !g.acquire("m2", Path) {
 		t.Fatal("another set or device was blocked")
 	}
-	g.release("m1", AutopilotPath)
-	if !g.acquire("m1", AutopilotPath) {
+	g.release("m1", Path)
+	if !g.acquire("m1", Path) {
 		t.Fatal("acquire after release")
 	}
-	g.release("m9", GatewayFirmware) // a spare release must not panic
+	g.release("m9", Firmware) // a spare release must not panic
 }
 
 func TestOpenDirectories(t *testing.T) {
 	fw := t.TempDir()
-	if err := os.Mkdir(filepath.Join(fw, "gateway"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(fw, "autopilot"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fw, "gateway", "1.0.0.bin"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fw, "autopilot", "1.0.0.bin"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -466,22 +458,27 @@ func TestOpenDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer svc.Close()
-	if _, _, err := svc.ReadChunk(ctx, GatewayFirmware, "1.0.0.bin", 0); err != nil {
+	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != nil {
 		t.Fatal(err)
 	}
-	// The autopilot subdirectory is missing: that set is empty, not an error.
-	if _, _, err := svc.ReadChunk(ctx, AutopilotFirmware, "1.0.0.bin", 0); err != ErrNotFound {
-		t.Fatalf("autopilot set: %v", err)
-	}
 	// The same name in another set does not leak across.
-	if _, _, err := svc.ReadChunk(ctx, AutopilotPath, "1.0.0.bin", 0); err != ErrNotFound {
+	if _, _, err := svc.ReadChunk(ctx, Path, "1.0.0.bin", 0); err != ErrNotFound {
 		t.Fatalf("path set: %v", err)
 	}
-	if _, _, err := svc.ReadChunk(ctx, GatewayFirmware, "1.json", 0); err != ErrNotFound {
+	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.json", 0); err != ErrNotFound {
 		t.Fatalf("a path in a firmware set: %v", err)
 	}
 	if _, err := Open(Config{FirmwareDir: filepath.Join(fw, "nope")}, nil); err == nil {
 		t.Fatal("a missing FIRMWARE_DIR opened")
+	}
+	// Without the subdirectory no firmware is served, which is not an error.
+	empty, err := Open(Config{FirmwareDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close()
+	if _, _, err := empty.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != ErrNotFound {
+		t.Fatalf("no subdirectory: %v", err)
 	}
 }
 
@@ -490,7 +487,7 @@ func TestPathChunks(t *testing.T) {
 	svc := &Service{path: fakePaths{"j-1": doc}.get}
 	var got []byte
 	for i := uint32(0); i < 3; i++ {
-		meta, chunk, err := svc.ReadChunk(context.Background(), AutopilotPath, "j-1.json", i)
+		meta, chunk, err := svc.ReadChunk(context.Background(), Path, "j-1.json", i)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -502,7 +499,7 @@ func TestPathChunks(t *testing.T) {
 	if !bytes.Equal(got, doc) {
 		t.Fatal("chunks do not add up to the file")
 	}
-	if _, _, err := svc.ReadChunk(context.Background(), AutopilotPath, "j-1.json", 3); err != ErrBadIndex {
+	if _, _, err := svc.ReadChunk(context.Background(), Path, "j-1.json", 3); err != ErrBadIndex {
 		t.Fatalf("past the end: %v", err)
 	}
 }

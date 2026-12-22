@@ -2,7 +2,7 @@
 
 The backend and web app of **Blade of Grass**, an open-source robotic lawn mower
 (Go backend, React frontend). Today it serves login and sessions, a WebSocket
-for the browser, firmware images and path files to the mower's boards over MQTT
+for the browser, firmware images and path files to the mower over MQTT
 (see [Firmware over MQTT](#firmware-over-mqtt)), what the mower reports (state,
 metric catalogues, telemetry, events; see [Mower ingest](#mower-ingest)), the
 commands, live driving and monitor streams it sends the mower (see
@@ -22,6 +22,7 @@ and ported to Go in November 2026, when the backend language was decided
 - [Mower ingest](#mower-ingest)
 - [Mower commands](#mower-commands)
 - [Login and sessions](#login-and-sessions)
+- [Certificates by one-time code](#certificates-by-one-time-code)
 - [Planning API](#planning-api)
 - [Web app](#web-app)
 - [Driving over the Wi-Fi](#driving-over-the-wi-fi)
@@ -42,7 +43,7 @@ device ──MQTT over TLS :8883──────────▶ Mosquitto
 ```
 
 This is the production layout: **browsers never speak MQTT**. Only devices
-(mowers, the LTE gateway) and the server do, directly with Mosquitto on 8883;
+(the mowers) and the server do, directly with Mosquitto on 8883;
 Caddy only renews the certificate Mosquitto uses. Browsers talk to the server
 over HTTPS and its WebSocket, with their session.
 
@@ -60,8 +61,7 @@ over HTTPS and its WebSocket, with their session.
   `mower/status/server`, is the only publisher of commands and live-driving
   setpoints (see [Mower commands](#mower-commands)), serves firmware images and
   path files as binary chunks (see [Firmware over MQTT](#firmware-over-mqtt)),
-  and stores what the gateway and the autopilot publish under
-  `mower/<name>/gateway/…` and `mower/<name>/autopilot/…` (see [Mower ingest](#mower-ingest)).
+  and stores what each mower publishes under `mower/<name>/…` (see [Mower ingest](#mower-ingest)).
 - **Login**: the app's own login page and server-side sessions in a cookie
   protect the API and the WebSocket (see
   [Login and sessions](#login-and-sessions)).
@@ -79,19 +79,22 @@ stays, so nothing runs twice.
 | `sessions` | plain table | `id_hash` (SHA-256 of the cookie token), `user_id` (→ users, cascade), `created_at`, `last_seen_at`, `expires_at`, `user_agent` |
 | `maps` | plain table | `id`, `user_id` (→ users, cascade), `name` (1–100 characters), `revision` (starts at 1, +1 per save), `doc` (JSONB: the map's zones, with their areas, and geo anchor, see [Planning API](#planning-api)), `created_at`, `updated_at` |
 | `user_settings` | plain table | `user_id` (→ users, cascade), `key`, `value` (JSONB), `updated_at`; primary key `user_id` + `key` |
-| `devices` | plain table | `name` (primary key; the device name from the topics), `first_seen_at`, `last_seen_at`, `gateway_status` (`online` / `offline` / null), `gateway_status_at` |
-| `board_state` | plain table | `device` (→ devices, cascade), `board` (`gateway` / `autopilot`), `boot` and `boot_seen_at` (last boot counter seen in any message of the board), `state` (JSONB: the last state message as published) and `state_received_at`; primary key `device` + `board` |
-| `catalogue_parts` | plain table | every catalogue message as received: `device`, `board`, `part` (`index` or a part name), `revision`, `doc` (JSONB), `received_at`; primary key `device` + `board` + `part` |
-| `catalogues` | plain table | the catalogue in use per `device` + `board`: `revision`, `doc` (JSONB), `updated_at` |
-| `device_events` | plain table | autopilot events: `device`, `board`, `boot`, `seq`, `time`, `event`, `data` (JSONB: the other fields), `received_at`; primary key `device` + `board` + `boot` + `seq` |
-| `metric_latest` | plain table | the newest value per `device` + `board` + `metric`: `time`, `boot`, `value` (null: not known) |
-| `commands` | plain table | the commands the server sent: `id` (primary key), `device`, `board`, `cmd`, `params` (JSONB, **never a secret**), `state` (`sent`, `accepted`, `done`, `failed`, `unknown`), `error`, `message`, `result` (JSONB), `attempts` (1 to 4), `requested_by`, `created_at`, `updated_at`, `finished_at`. The monitor keep-alives are not stored |
-| `ntrip_sent` | plain table | per `device`: a keyed fingerprint of the caster settings its gateway acknowledged (not the password, and it cannot be turned back into it), `sent_at` |
+| `devices` | plain table | `name` (primary key; the device name from the topics), `first_seen_at`, `last_seen_at`, `status` (`online` / `offline` / null), `status_at`, `boot` and `boot_seen_at` (last boot counter seen in any message), `state` (JSONB: the last state message as published) and `state_received_at` |
+| `catalogue_parts` | plain table | every catalogue message as received: `device`, `part` (`index` or a part name), `revision`, `doc` (JSONB), `received_at`; primary key `device` + `part` |
+| `catalogues` | plain table | the catalogue in use per `device`: `revision`, `doc` (JSONB), `updated_at` |
+| `device_events` | plain table | events: `device`, `boot`, `seq`, `time`, `event`, `data` (JSONB: the other fields), `received_at`; primary key `device` + `boot` + `seq` |
+| `metric_latest` | plain table | the newest value per `device` + `metric`: `time`, `boot`, `value` (null: not known) |
+| `commands` | plain table | the commands the server sent: `id` (primary key), `device`, `cmd`, `params` (JSONB, **never a secret**), `state` (`sent`, `accepted`, `done`, `failed`, `unknown`), `error`, `message`, `result` (JSONB), `attempts` (1 to 4), `requested_by`, `created_at`, `updated_at`, `finished_at`. The monitor keep-alives are not stored |
+| `ntrip_sent` | plain table | per `device`: a keyed fingerprint of the caster settings that the mower acknowledged (not the password, and it cannot be turned back into it), `sent_at` |
+| `mower_certs` | plain table | every login certificate that the app signed: `id`, `serial` (hex), `name`, `pem` (public: the certificate and the signing certificate), `not_before`, `not_after`, `approved_by`, `approved_at`, `collected_at`, `link_until` (end of the link certificate given with it), `online_at`, `used_at`, `revoked_at`. See [Certificates by one-time code](#certificates-by-one-time-code) |
+| `mower_codes` | plain table | the open one-time codes: `public_key` of the mower (primary key), `device_hash` (SHA-256 of the device code), `user_code`, `ends_at`, `cert` (→ `mower_certs`, null before the approval) |
 | `paths` | plain table | the path files the mower downloads: `id` (primary key; the path id of [Mower-Protocol](Mower-Protocol) §11), `doc` (bytea, the file's bytes exactly as the mower gets them, at most 1 MiB), `size` and `sha256` (both generated from `doc`, so they cannot disagree with it), `created_at` |
-| `telemetry` | hypertable | `time`, `device`, `board`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
+| `telemetry` | hypertable | `time`, `device`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
 
 The first migrations still create the old `records` and `record_events`
 tables; a later one drops them, so every database runs the same sequence.
+`20261222000000_one_device.sql` drops everything the server stored about the
+mowers and creates the tables again without a column for the board.
 
 ### Wire protocol
 
@@ -143,7 +146,7 @@ commands, chunk transfer. The server implements the state, catalogue, telemetry
 and event topics of it (see [Mower ingest](#mower-ingest)), the commands, live
 driving and monitor (see [Mower commands](#mower-commands)) and chunk transfer
 (see [Firmware over MQTT](#firmware-over-mqtt)); path planning, border recording
-and the autopilot's side of them follow
+and the mower's side of them follow
 ([blade-of-grass#6](https://github.com/rmx-lt/blade-of-grass/issues/6)).
 
 MQTT topics (`<prefix>` is `mower`; the full table is wiki
@@ -152,15 +155,16 @@ MQTT topics (`<prefix>` is `mower`; the full table is wiki
 | Topic | Direction | Payload |
 |---|---|---|
 | `<prefix>/status/server` | server → all, **retained** | `online` / `offline` (last will) |
-| `<prefix>/<name>/<board>/cmd` | server → device | a command (JSON), QoS 1; `<board>` is `gateway` or `autopilot` |
-| `<prefix>/<name>/<board>/cmd/ack` | device → server | the ack of a command |
-| `<prefix>/<name>/autopilot/drive` | server → device | a live-driving setpoint, QoS 0 |
-| `<prefix>/<name>/<board>/monitor` | device → server | monitor samples, QoS 0 |
-| `<prefix>/<name>/gateway/fw/…`, `autopilot/fw/…`, `autopilot/path/…` | both | chunk transfer: `req` (device → server), `chunk` and `res` (server → device) |
-| `<prefix>/<name>/gateway/#`, `<prefix>/<name>/autopilot/#` | device → server | subscribed as a whole; the topics handled are in [Mower ingest](#mower-ingest) |
+| `<prefix>/<name>/cmd` | server → device | a command (JSON), QoS 1 |
+| `<prefix>/<name>/cmd/ack` | device → server | the ack of a command |
+| `<prefix>/<name>/drive` | server → device | a live-driving setpoint, QoS 0 |
+| `<prefix>/<name>/monitor` | device → server | monitor samples, QoS 0 |
+| `<prefix>/<name>/fw/…`, `<prefix>/<name>/path/…` | both | chunk transfer: `req` (device → server), `chunk` and `res` (server → device) |
+| `<prefix>/<name>/status`, `state`, `telemetry`, `event`, `metrics/…` | device → server | what the mower reports, see [Mower ingest](#mower-ingest) |
 
 The byte layout of a chunk, and the request, are in
-[Firmware over MQTT](#firmware-over-mqtt). Nothing on these topics is retained.
+[Firmware over MQTT](#firmware-over-mqtt). Only the status, the state and the
+catalogue (`metrics/…`) are retained.
 
 The device name travels in the topic (`status` is reserved and cannot be a
 device name), not in MQTT 5 properties, so the scheme works on MQTT 3.1.1 and on
@@ -169,23 +173,22 @@ The server answers only on the topics of the name it got the request on.
 
 ## Firmware over MQTT
 
-A board downloads a firmware image or a path file as binary chunks on the same
+The mower downloads a firmware image or a path file as binary chunks on the same
 MQTT connection it already uses: **chunk transfer**, wiki
 [Mower-Protocol](Mower-Protocol) §12 (the contract; this section says how the
-server does it). The files stay signed or checked by the board; the transport
+server does it). The files stay signed or checked by the mower; the transport
 adds the SHA-256 of the whole file to every chunk, so a download can start or
 continue at any chunk. Code: `internal/transfer/`.
 
-Three topic sets, each with its own source, so a request on one set can only
+Two topic sets, each with its own source, so a request on one set can only
 reach that set's files:
 
-| Topics (below `<prefix>/<name>/`) | Who asks | Files | Source |
-|---|---|---|---|
-| `gateway/fw/req`, `chunk`, `res` | gateway | `<version>.bin` | directory `$FIRMWARE_DIR/gateway/` |
-| `autopilot/fw/req`, `chunk`, `res` | autopilot | `<version>.bin` | directory `$FIRMWARE_DIR/autopilot/` |
-| `autopilot/path/req`, `chunk`, `res` | autopilot | `<path>.json` | table `paths`, row `id = <path>` |
+| Topics (below `<prefix>/<name>/`) | Files | Source |
+|---|---|---|
+| `fw/req`, `chunk`, `res` | `<version>.bin` | directory `$FIRMWARE_DIR/autopilot/` |
+| `path/req`, `chunk`, `res` | `<path>.json` | table `paths`, row `id = <path>` |
 
-A firmware set whose directory is not there serves no files: every request gets
+If the firmware directory is not there, the set serves no files: every request gets
 `not_found`. Names are looked up inside the directory only (`os.Root`), so a name
 cannot escape it. A firmware image is at most 32 MiB. The SHA-256 is cached in
 memory and recomputed when the file's size or modification time changes. A path
@@ -197,16 +200,16 @@ internal function (no HTTP route): the tests and, until jobs exist, nothing else
 call it. It keeps the bytes as given, so the `size` and `sha256` of a
 `path_start` command are the row's.
 
-**One request open per topic set.** A board has one request open per set, and the
+**One request open per topic set.** The mower has one request open per set, and the
 server answers requests on different sets side by side: a path file and a firmware
 image download at the same time. A second request on the same set that arrives
-before the answer to the first is published is ignored (the board asks again
+before the answer to the first is published is ignored (the mower asks again
 after its 10 s). QoS is 1. Chunks and errors are not retained. A topic that does
 not parse is ignored.
 
 ### Request
 
-The board publishes a JSON object on `<set>/req`:
+The mower publishes a JSON object on `<set>/req`:
 
 ```json
 { "request_id": "c0", "file": "1.2.3.bin", "chunk": 0 }
@@ -243,7 +246,7 @@ struct of this layout matches the bytes.
 | 64 | chunk length | The chunk |
 
 A chunk is **4096 bytes**, fixed; only the last one of a file is shorter. An
-empty file is one chunk of length 0 (with the SHA-256 of empty input). A board
+empty file is one chunk of length 0 (with the SHA-256 of empty input). The mower
 drops a chunk whose magic, version, flags, header length or reserved field
 differ, whose MQTT payload is not `64 + chunk length`, or whose request-id hash
 is not that of its open request. A chunk number at or past the chunk count is an
@@ -285,11 +288,12 @@ An error is JSON on `<set>/res` (never on `chunk`):
 ### Files and settings
 
 `FIRMWARE_DIR` is the directory of firmware images (read-only) with the
-subdirectories `gateway/` and `autopilot/`; a missing subdirectory leaves that
-set empty (logged at start). Unset, the firmware sets are not served. Paths have
+subdirectory `autopilot/`; if that is missing, the set is empty (logged at
+start). Unset, no firmware is served. Images of the gateway board are not served:
+it is flashed over USB (§6). Paths have
 no setting: they are in the database. There is no chunk-size setting.
 
-**esp-mqtt buffer.** The gateway is an ESP32. esp-mqtt's receive buffer
+**esp-mqtt buffer.** The mower's board is an ESP32. esp-mqtt's receive buffer
 (`esp_mqtt_client_config_t.buffer.size`) defaults to
 `MQTT_BUFFER_SIZE_BYTE`, which is **1024** unless `CONFIG_MQTT_BUFFER_SIZE`
 is set (`mqtt_config.h` in espressif/esp-mqtt). A publish larger than that
@@ -299,7 +303,7 @@ chunk plus the 64-byte header and the MQTT framing (topic, packet id) is
 about 4.2 KB, so the default 1024-byte buffer works only if the firmware
 reassembles those callbacks. Set `buffer.size` to at least 5120 (8192 leaves
 room) so one event is the whole frame. `buffer.out_size` can stay at the
-default: the board's request is a small JSON publish.
+default: the mower's request is a small JSON publish.
 
 ### Mount on the VPS
 
@@ -318,8 +322,8 @@ Paths need no mount: they are in the database
 ([rmx-server-infra#109](https://github.com/rmx-lt/rmx-server-infra/issues/109)
 removes the old path directory from the stack).
 
-The images move into `gateway/` and `autopilot/` below the host directory: the
-single flat directory the server served before this layout is not read any more.
+The images are in `autopilot/` below the host directory. A `gateway/` directory
+next to it is not read any more.
 The host directory is in `rmx-server-infra` (Caddy no longer serves it; its name
 follows the stack's rename in
 [rmx-server-infra#85](https://github.com/rmx-lt/rmx-server-infra/issues/85)). The
@@ -331,35 +335,36 @@ already has readwrite `mower/#`, and each device already has
 ## Mower ingest
 
 What the mower tells the server, and what the server shows of it. The contract
-is wiki [Mower-Protocol](Mower-Protocol) §3, §4, §6, §7 and §16; this section
+is wiki [Mower-Protocol](Mower-Protocol) §3, §4, §7 and §16; this section
 says what the server does with it. Code: `internal/mower/` (`mqtt.go` payloads,
 `catalogue.go`, `store.go`, `service.go`, `http.go`, `ws.go`), wire types in
-`internal/api/mower.go`. The command acks and monitor samples that arrive on the
-same subscription are handled by [Mower commands](#mower-commands).
+`internal/api/mower.go`. The command acks and monitor samples, which arrive in the
+same queue, are handled by [Mower commands](#mower-commands).
 
 **The server holds no formulas or hardware constants.** It stores and shows
 what the mower sends. The one thing it knows about a mower is the list of keys
 of §16.4 (`Keys` in `catalogue.go`); everything else (which values exist,
-their units, ranges and warning levels) comes from the board's catalogue.
+their units, ranges and warning levels) comes from the mower's catalogue.
 
 ### What is subscribed and handled
 
-The server subscribes to `<prefix>/+/gateway/#` and `<prefix>/+/autopilot/#`
-with a clean session, so retained state and catalogues arrive again after every
-connect. Messages of one subscription are handled one at a time, in order
-(`mqtt.HandleTree`); at most 4096 wait, a later one is dropped and logged. The
-topics the domain handles:
+The server subscribes to `<prefix>/+/<topic>` for each topic below, with a clean
+session, so retained state and catalogues arrive again after every connect.
+Messages of these topics go through one queue and are handled one at a time, in
+order (`mqtt.HandleOrdered`); at most 4096 wait, a later one is dropped and
+logged. The topics the domain handles:
 
 | Topic | What the server does |
 |---|---|
-| `gateway/status` | `online` / `offline` into `devices.gateway_status` |
-| `gateway/state`, `autopilot/state` | keeps the message as published in `board_state` |
-| `gateway/telemetry`, `autopilot/telemetry` | stores every value (below) |
-| `autopilot/event` | stores the event unless it was seen (below) |
-| `gateway/metrics/<part>`, `autopilot/metrics/<part>` | catalogue (below) |
+| `status` | `online` / `offline` into `devices.status` |
+| `state` | keeps the message as published in `devices.state` |
+| `telemetry` | stores every value (below) |
+| `event` | stores the event unless it was seen (below) |
+| `metrics/<part>` | catalogue (below) |
+| `cmd/ack`, `monitor` | see [Mower commands](#mower-commands) |
 
-Everything else under these trees (commands, acks, monitor, chunk transfer) is
-ignored until its feature exists. A device is **learned from its topics**: the
+The server does not subscribe to other topics, so the topics that a mower had for
+each of its boards before protocol 0.5 do nothing. A device is **learned from its topics**: the
 first valid message creates it, and every message sets `last_seen_at`. A
 message over 4096 bytes, one that is not the JSON object the contract
 describes, or an unknown status text is dropped and logged; an empty payload
@@ -367,27 +372,25 @@ describes, or an unknown status text is dropped and logged; an empty payload
 
 ### State and the boot counter
 
-The state is stored as sent (shown unchanged in the API). Each board's `boot`
+The state is stored as sent (shown unchanged in the API). The mower's `boot`
 (§4.1) is read from its state, telemetry and events. A `boot` higher than the
-stored one means the board restarted: the server records it (`boot_seen_at`)
+stored one means the mower restarted: the server records it (`boot_seen_at`)
 and pushes a `device_changed` with change `boot`. A lower one is ignored for
 this purpose, because the counter only grows and a lower value is a message
 held up from before the restart. Every stored value carries its `boot`.
-The `speed_limit` field of the autopilot's state (§7.1: `max`, `transit`,
+The `speed_limit` field of the state (§7.1: `max`, `transit`,
 `edge`, `fill`, `manual`, in m/s) is stored and shown like the rest of it; the
-server reads nothing from it.
+server reads nothing from it. The same holds for `control` (who controls the
+mower) and `cert_until`.
 
-`autopilot_stale` is true while the gateway's status is not `online` or the
-gateway's state says `autopilot_link` is not `up` (§7.1), and also while the
-server has neither yet. The autopilot's state is still returned, marked out of
-date. `protocol_supported` says whether the server supports the protocol a
-board reports (§2): the same major version, and while the major version is 0,
-the same minor too (the server implements 0.1). The server sends no commands
-yet, so nothing is withheld from an unsupported board.
+While `status` is not `online`, the state is out of date (§7.1). The server still
+returns it. `protocol_supported` says whether the server supports the protocol
+that the mower reports (§2): version 0.5 or a later minor version of 0. Another
+version gets no command except `ota`.
 
 ### Catalogues
 
-Each board publishes an `index` (revision and part names) and one message per
+The mower publishes an `index` (revision and part names) and one message per
 part (§16.1). Every message is stored as received (`catalogue_parts`); after
 each one the server tries to assemble the catalogue. It **uses a catalogue only
 when complete**: the index, and every part it lists, all with the index's
@@ -402,12 +405,12 @@ on a family entry (`usage.mqtt.up.*`) is ignored: its members are not known.
 
 ### Keys
 
-The keys of §16.4 are resolved over the catalogues in use of both boards,
+The keys of §16.4 are resolved over the catalogue in use,
 whenever a device is read. Each key gets one state:
 
 | State | When |
 |---|---|
-| `linked` | exactly one metric names the key (`board` and `metric` say which), with the key's type; for `gnss.fix` the metric's `values` are the key's, in order |
+| `linked` | exactly one metric names the key (`metric` says which), with the key's type; for `gnss.fix` the metric's `values` are the key's, in order |
 | `missing` | no metric names it, or no catalogue is in use yet |
 | `duplicate` | more than one metric names it; it counts as not linked and `candidates` lists them |
 | `wrong_type` | one metric names it, but with another type than the key |
@@ -417,7 +420,7 @@ The app reports the keys that are not `linked`; what depends on them is not show
 ### Telemetry
 
 A telemetry message is stored under its `time` (§4.1), or under the time of
-arrival when the board has no clock (`time: null`) or its time is more than a
+arrival when the mower has no clock (`time: null`) or its time is more than a
 day from the server's. Every value becomes one row in `telemetry` by metric
 name, whether or not the catalogue lists it: a number as sent, a bool as 1 or
 0, an enum as its index. A `null` value (not known) is not stored in the time
@@ -445,15 +448,13 @@ All routes need a session; every user sees every device.
 
 | Route | Answer |
 |---|---|
-| `GET /api/devices` | `DeviceList`: name, first and last seen, `gateway_status`, `autopilot_mode`, `autopilot_stale` |
-| `GET /api/devices/{name}` | `DeviceDetail`: both boards' `BoardState` (state as sent, `boot`, `protocol_supported`), `catalogues` (one per board: the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
-| `GET /api/devices/{name}/history?board=&metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
+| `GET /api/devices` | `DeviceList`: name, first and last seen, `status`, `mode` |
+| `GET /api/devices/{name}` | `DeviceDetail`: `status`, `state` (as sent), `boot`, `protocol_supported`, `catalogue` (the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
+| `GET /api/devices/{name}/history?metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
 | `GET /api/devices/{name}/events?limit=` | `DeviceEventList`, newest first (default 100, at most 1000) |
 | `GET /api/devices/{name}/direct-cert?after=` | `DirectCert`: the certificate of the direct link with its private key. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 
-`board` is `gateway` or `autopilot`, because both can have a metric of the same
-name (`system.cpu`). A metric name in a family (`usage.mqtt.up.autopilot/telemetry`)
-goes in `metric` as it is; the history looks the kind up in the family's entry.
+A metric name in a family (`usage.mqtt.up.telemetry`) goes in `metric` as it is; the history looks the kind up in the family's entry.
 
 WebSocket requests (envelope as in [Wire protocol](#wire-protocol)):
 
@@ -461,20 +462,20 @@ WebSocket requests (envelope as in [Wire protocol](#wire-protocol)):
 |---|---|---|
 | `devices` | | `devices`: a `DeviceList` |
 | `device` | `name` | `device`: a `DeviceDetail` |
-| `metric_history` | `device`, `board`, `metric`, optional `from`, `to`, `limit`, `rate` | `metric_history`: a `MetricHistory` |
+| `metric_history` | `device`, `metric`, optional `from`, `to`, `limit`, `rate` | `metric_history`: a `MetricHistory` |
 
 Pushed to every open socket (no request):
 
 | `type` | Fields | When |
 |---|---|---|
-| `device_changed` | `device`, `board` (null for the gateway status), `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), or `event`; the client loads the device again |
-| `telemetry` | `device`, `board`, `time`, `boot`, `values` (`metric`, `value`) | every telemetry message stored, so a live view needs no polling |
+| `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), or `event`; the client loads the device again |
+| `telemetry` | `device`, `time`, `boot`, `values` (`metric`, `value`) | every telemetry message stored, so a live view needs no polling |
 
 ## Mower commands
 
 What the server sends the mower: commands, live-driving setpoints, monitor
 streams and the correction caster's settings. The contract is wiki
-[Mower-Protocol](Mower-Protocol) §5, §6.4, §8, §9, §13 and §15; this section
+[Mower-Protocol](Mower-Protocol) §5, §6, §8, §9, §13 and §15; this section
 says what the server does with it. Code: `internal/mower/` (`command.go`, `drive.go`,
 `monitor.go`, `ntrip.go`, the SQL in `store.go`), wire types in
 `internal/api/command.go`. The server is the only publisher of commands. Path
@@ -485,38 +486,40 @@ else with them.
 ### The command sender
 
 A command gets an id (`c-` and 12 hex characters), is written to the `commands`
-table in state `sent`, and is published on `<prefix>/<name>/<board>/cmd` with
+table in state `sent`, and is published on `<prefix>/<name>/cmd` with
 QoS 1. The API answers at once; the outcome follows.
 
-- **Acks.** The board's ack on `<board>/cmd/ack` moves the command: `accepted`
+- **Acks.** The mower's ack on `cmd/ack` moves the command: `accepted`
   (a long-running command is running; the resends stop), then `done` or `failed`
   (the final ack; `error`, `message` and `result` are kept). A final ack is final;
-  an ack for another device or board, or for an id the server does not know, is
+  an ack for another device, or for an id the server does not know, is
   ignored.
 - **Resend.** No ack within 5 s: the same bytes go out again, with the same id,
   up to 3 times (4 sends in all, `attempts` says how many). Five seconds after the
   last resend the command is `unknown` with the error `no_ack`: the outcome is read
-  from the board's state. An ack that arrives later still settles it.
-- **New boot.** When a board's `boot` value changes, every open command of that
-  board is `failed` with the error `board_restarted` (§5). The final ack of an
-  update arrives after the restart, with the command id kept across it (§6.5), so
-  a command failed this way still takes its own final ack.
+  from the mower's state. An ack that arrives later still settles it.
+- **New boot.** When the mower's `boot` value changes, every open command of the
+  mower is `failed` with the error `mower_restarted` (§5), except `ota`. The final
+  ack of an update arrives after the restart, with the command id kept across it
+  (§6), so an update stays `accepted` and is not sent again. If the final ack does
+  not arrive within 10 minutes after the last restart, the update is
+  `mower_restarted` too. A later final ack still settles it.
+- **Older firmware.** A mower answers `unknown_cmd` to a command that its
+  firmware does not have (§2). The command is `failed`, and its `message` says
+  that the firmware does not know the command and that a newer one can bring it.
+  The app shows "The firmware of the mower is too old for this."
 - **Server restart.** Commands that were open when the server stopped are
   `unknown` with the error `server_restarted` when it starts.
 - **Refused before sending.** The device must exist (404). The mower must not be
-  offline (the gateway's retained status `offline`: 409). A board that reports a
-  protocol this server does not support gets nothing but `ota` (409). The
-  gateway's `restart` and `ota` are refused (409) only when the autopilot is known
-  and not idle: with the board link up (the gateway state's `autopilot_link` is
-  `up`, or not reported) its state must say `mode: idle`, and the reason names the
-  mode. They are allowed when the gateway reports the link as not up (`down` or
-  `incompatible`) or when no autopilot state was ever received, because then the
-  autopilot cannot be working under the gateway's control. The autopilot's own
-  restart and update are the board's to refuse (`wrong_mode`).
-- **Parameters** are checked against §6.4 and §8 and refused (400) when missing,
+  offline (its retained status `offline`: 409). A mower that reports a protocol
+  this server does not support gets nothing but `ota` (409). The mower itself
+  refuses a command that its mode does not allow (`wrong_mode`), or that comes
+  while the direct link controls it (`not_in_control`, §17.4).
+- **Parameters** are checked against §8 and refused (400) when missing,
   of the wrong type or not defined for the command; a command message is at most
   4096 bytes. `monitor_start` and `monitor_stop` are sent by the monitor, `ntrip_set`
-  and `ntrip_clear` by the server itself: asking for them is a 400.
+  and `ntrip_clear` by the server itself: asking for them is a 400. `cert` is a
+  400 as well: it is a command of the direct link only.
 
 Every change of a command is pushed to the open sockets (`command`).
 
@@ -526,29 +529,33 @@ All routes need a session (and an allowed `Origin` for the POST).
 
 | Route | Answer |
 |---|---|
-| `POST /api/devices/{name}/commands` | body `CommandRequest`: `board` (`gateway` or `autopilot`), `cmd`, `params` (an object or null), `expires_in` (seconds, 1 to 3600, or null; the board refuses the command with `expired` after that). 202 with the `Command` in state `sent`; 400, 404, 409 as above |
+| `POST /api/devices/{name}/commands` | body `CommandRequest`: `cmd`, `params` (an object or null), `expires_in` (seconds, 1 to 3600, or null; the mower refuses the command with `expired` after that). 202 with the `Command` in state `sent`; 400, 404, 409 as above |
 | `GET /api/devices/{name}/commands?limit=` | `CommandList`, newest first (default 100, at most 1000) |
 | `GET /api/devices/{name}/commands/{id}` | one `Command` |
 | `GET /api/devices/{name}/monitor` | `MonitorStreams`: the streams the server keeps alive for the device |
 | `GET /api/ntrip` | `NtripSettings`: whether a caster is set, host, port, mount point and user, and `password_set`; never the password |
 
-Commands a user may send: gateway `ping`, `restart`, `ota` (`version`, optional
-`file`, `size`), `autopilot_reset`; autopilot `stop`, `manual_start`,
-`manual_stop`, `blade` (`on`), `follow` (`points` 1 to 100 of `[lat, lon]`,
-optional `reverse`, optional `type`: `transit` (the default), `edge` or `fill`),
+Commands a user may send: `stop`, `manual_start`, `manual_stop`, `blade` (`on`,
+and `rpm` from 0 to 3000, which `on: true` needs), `follow` (`points` 1 to 100 of
+`[lat, lon]`, optional `reverse`, optional `type`: `transit` (the default), `edge` or `fill`),
 `speed_limit` (`limits`: one or more of `max`, `transit`, `edge`, `fill`,
 `manual`, each a number of 0 or above in m/s, 0 meaning no limit, or `null` for
 the firmware's default; any other name or value is a `400`, and the server sets
 no upper bound), `record_start` (`session`, optional
 `spacing`), `record_stop`, `path_start` (`path`, `size`, `sha256`, optional
-`from_point`), `pause`, `resume`, `clear_fault`, `ota`, `restart`.
+`from_point`), `pause`, `resume`, `clear_fault`, `ota` (`version`, optional
+`file`, `size`), `restart`, `geometry`, the commands that read the condition of
+the mower (§8.1: `status`, `tasks`, `memory`, `network`), and `log_level`
+(`level`: `error`, `warning`, `info` or `debug`, optional `seconds` from 1 to
+3600, §19.2). The answer of a command is in `result` of the `Command`, as the
+mower sent it.
 
 WebSocket requests (`op`):
 
 | `op` | Fields | Answer (`data.kind`) |
 |---|---|---|
 | `drive` | `device`, `v`, `w` | none, unless it fails (an error response) |
-| `monitor_watch` | `device`, `board`, `metrics`, `rate` | `monitor_watching`: a `MonitorWatching` (`session`, `state`, `budget`, `used`) |
+| `monitor_watch` | `device`, `metrics`, `rate` | `monitor_watching`: a `MonitorWatching` (`session`, `state`, `budget`, `used`) |
 | `monitor_unwatch` | `device`, `session` | `done` |
 
 Pushed to every open socket:
@@ -556,8 +563,8 @@ Pushed to every open socket:
 | `type` | Fields | When |
 |---|---|---|
 | `command` | `command` | a command was created or changed |
-| `monitor` | `stream`, `error`, `message` | a monitor stream changed state (`starting`, `running`, `failed`, `stopped`) or the board's budget changed |
-| `monitor_samples` | `device`, `board`, `session`, `index`, `time`, `rate`, `metrics`, `samples` | the samples of a stream somebody watches |
+| `monitor` | `stream`, `error`, `message` | a monitor stream changed state (`starting`, `running`, `failed`, `stopped`) or the mower's budget changed |
+| `monitor_samples` | `device`, `session`, `index`, `time`, `rate`, `metrics`, `samples` | the samples of a stream somebody watches |
 
 A request that gets no response at all (`drive`) is the only exception to "one
 response per request": at 10 Hz an answer to each setpoint is noise.
@@ -566,32 +573,33 @@ response per request": at 10 Hz an answer to each setpoint is noise.
 
 The browser sends `drive` with its setpoint `v` (m/s) and `w` (rad/s), as often
 as it likes (every 100 to 200 ms while driving). The server publishes the latest
-setpoint on `autopilot/drive` every 100 ms with QoS 0 as
-`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint, `time` is the
+setpoint on `drive` every 100 ms with QoS 0 as
+`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint and goes on after a
+pause in the driving (it is kept per mower), `time` is the
 server's clock. It falls silent 300 ms after the browser's last `drive`, and the
-autopilot stops the motors on its own after 0.5 s without a setpoint (§9). The
+mower stops the motors on its own after 0.5 s without a setpoint (§9). The
 server does not clamp `v` and `w`: it holds no constants about the hardware, and
-the autopilot clamps. A device that does not exist is an error response.
+the mower clamps. A device that does not exist is an error response.
 
 ### Monitor streams
 
-`monitor_watch` asks for a fast stream of metrics of one board (§15). The
-server checks the metrics and the rate against the board's catalogue in use (a
+`monitor_watch` asks for a fast stream of metrics of the mower (§15). The
+server checks the metrics and the rate against the catalogue in use (a
 metric that does not exist, or a rate it does not offer: 400), picks a session id
 (`m-…`), sends `monitor_start` with `hold` 15 and answers at once with the stream
-in state `starting`; the board's ack turns it `running` (or `failed`, with the
-board's error, for example `over_budget`) and arrives as a `monitor` push.
+in state `starting`; the mower's ack turns it `running` (or `failed`, with the
+mower's error, for example `over_budget`) and arrives as a `monitor` push.
 
 - **Only while watched.** The client sends `monitor_watch` again every 5 to 10 s
-  while the chart is open; the same board, metrics and rate share one stream. While
+  while the chart is open; the same metrics and rate share one stream. While
   the last watch request is less than 15 s old, the server sends `monitor_start`
   again every 5 s with the same session and a new command id, which extends the
   stream. After that it sends `monitor_stop` and forgets the stream. A stream
   also ends with `monitor_unwatch`, which stops it for every client of it.
-- **Samples** from `<board>/monitor` are relayed as `monitor_samples` while the
+- **Samples** from `monitor` are relayed as `monitor_samples` while the
   stream is watched, and dropped otherwise. They are not stored.
 - **Budget.** Every `monitor_start` ack reports `budget` and `used`, on success and
-  on failure; the server keeps the last values per board and shows them in
+  on failure; the server keeps the last values per mower and shows them in
   `MonitorWatching`, so the app can show what is left. The server does not compute
   the budget itself.
 - The monitor commands are not stored in `commands`: they come every few seconds.
@@ -599,23 +607,25 @@ board's error, for example `over_budget`) and arrives as a `monitor` push.
 
 ### Corrections (`ntrip_set`)
 
-The NTRIP client runs on the gateway and keeps its settings across restarts, so
-the server sends them once per gateway and again when they change (§13). The
+The NTRIP client runs on the mower and keeps its settings across restarts, so
+the server sends them once per mower and again when they change (§13). The
 settings are the server's environment: `NTRIP_HOST`, `NTRIP_PORT` (default 2101),
 `NTRIP_MOUNTPOINT`, `NTRIP_USER` and `NTRIP_PASSWORD`, all four or none. The
 password is a secret like `MQTT_PASSWORD`: it is read only from the environment,
-goes to the gateway in `ntrip_set` and nowhere else. It is not written to the
+goes to the mower in `ntrip_set` and nowhere else. It is not written to the
 database (the stored command has no `password`), not logged, not returned by the
 API and not pushed; `config.NTRIP` prints without it.
 
-The server decides when to send from the gateway's retained state, which arrives
-whenever the gateway's link to the server comes up. It sends `ntrip_set` when it
-has no fingerprint of acknowledged settings for the gateway, when the stored one
-differs from the current settings (any field, the password included), or when the
-gateway reports `ntrip: "off"` (it lost them). At most once per 30 s per gateway.
-The fingerprint (table `ntrip_sent`) is stored when the gateway acks `done`; it is
+The server decides when to send from the mower's retained state, which arrives
+whenever the mower's link to the server comes up. It sends `ntrip_set` when it
+has no fingerprint of acknowledged settings for the mower, or when the stored one
+differs from the current settings (any field, the password included). At most
+once per 30 s per mower. The state does not say whether the mower still has the
+settings, so the server does not see it when a mower loses them. In that case,
+delete the row of the mower in `ntrip_sent`.
+The fingerprint (table `ntrip_sent`) is stored when the mower acks `done`; it is
 an HMAC-SHA-256 keyed with `MQTT_PASSWORD`, so it does not reveal the password.
-Settings removed from the environment send `ntrip_clear` to a gateway that has
+Settings removed from the environment send `ntrip_clear` to a mower that has
 them. A change of the settings is a change of the environment, so it takes
 effect when the server starts again.
 
@@ -676,8 +686,9 @@ browser                                   rmx-server                       Times
 | Caching | `Cache-Control: no-store` behind the login | No copy of user data in a shared cache, or in the back button after logout. |
 
 **What's public:** `/health` (only up/down and the version, for the
-deploy script and monitoring), login and logout, and the web app's static files
-(the same code as in this repository, no data). The router (`internal/httpx`)
+deploy script and monitoring), login and logout, the two requests of a mower
+without certificates ([Certificates by one-time code](#certificates-by-one-time-code)),
+and the web app's static files (the same code as in this repository, no data). The router (`internal/httpx`)
 has only two ways to add a route, `Public()` and `Protected()`, and every
 `Protected()` route needs a session. A unit test (`internal/app/routes_test.go`)
 compares the public routes with an allow-list, so a new public route fails CI
@@ -713,6 +724,139 @@ docker compose exec -T app /app/rmx-server create-user admin < password-file
 
 Usernames: 1–32 characters `a-z 0-9 . _ -`, case-insensitive. Passwords:
 12–256 characters. There is no default user and no default password.
+
+## Certificates by one-time code
+
+A mower without valid certificates asks the server for a one-time code. A person
+who is logged in approves the code and chooses the name of the mower. The mower
+then collects its two certificates. The side of the mower is a contract:
+[Mower-Protocol](Mower-Protocol) §18. The files that the server and the broker
+share are a contract too: [Server-Infra](Server-Infra), "Device certificates:
+signing key and revocation list". This section has the rest.
+
+Code: `internal/deviceca/` (key, signature, revocation list) and
+`internal/mower/enroll.go` (codes, approval, revocation).
+
+### Set up the signing key
+
+The root key stays on the PC. The server has its own signing key, and the root
+signs it one time.
+
+1. Set `DEVICE_CA_DIR` and `DEVICE_ROOT_CERT`, then start the server. It makes
+   `issuing.key.pem`. It never replaces a key file that exists.
+2. Log in to the app. Then open `https://app.rmx.lt/api/device-ca/request` in the
+   same browser. It downloads `rmx-server-issuing.csr.pem`. The file has only the public key.
+3. Sign the request with the root key ([Device-CA](Device-CA)). The table below has the rules.
+4. Upload the certificate with
+   `PUT /api/device-ca/certificate`. The body is the PEM text. The request needs the
+   session cookie and the header `Origin: https://app.rmx.lt`.
+5. The answer has `subject` and `until`. From then on, a code can be approved.
+
+| Part | Request of the server | Certificate that the server accepts |
+|---|---|---|
+| Format | PKCS#10, PEM (`CERTIFICATE REQUEST`) | X.509, PEM, one certificate, at most 16 KiB |
+| Subject | `CN=RMX Server Issuing CA`, no other part | the same |
+| Key | ECDSA P-256 | the same key |
+| Signature | ECDSA with SHA-256 | from the root in `DEVICE_ROOT_CERT` |
+| Extensions | none | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` |
+| Dates | none | valid now |
+
+A new certificate for the same key can replace the old one at any time. It needs
+the same `subjectKeyIdentifier`, because the login certificates name it. OpenSSL makes
+the same one with `subjectKeyIdentifier=hash`.
+
+If a file in the folder is not usable, the server writes an error to its log and
+starts without signing. Everything else works. If the key is lost, the server makes
+a new key and needs a new certificate. The broker then refuses every login
+certificate from the old key.
+
+### The requests of the app
+
+All of them need a session. A code is always in the body and never in the
+address, because the proxy logs addresses.
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /api/mower-codes/lookup` | `MowerCodeLookup`: `code` | `MowerCodeStatus` |
+| `POST /api/mower-codes/approve` | `MowerCodeApproval`: `code`, `name` | `MowerCodeStatus` |
+
+`MowerCodeStatus` has:
+
+- `state`: `waiting`, `approved`, `collected` (the mower has its certificates) or
+  `in_use` (the mower logged in with them).
+- `until`: when the code ends.
+- `name` and `cert_until`: null while the state is `waiting`.
+- `names`: the names that the server can approve. If `cert_until` of a name is not
+  null, the name has a login certificate, and an approval replaces it.
+
+| Status | When |
+|---|---|
+| 400 | The text is not a code, or the name is not allowed |
+| 404 | The code is wrong or ended |
+| 409 | The code was already approved, or one of the two certificates is not possible. `message` says what is missing. In the second case the code stays valid |
+| 429 | Too many wrong codes. `Retry-After` has the seconds |
+
+**A name needs a link certificate first.** The server does not make the
+certificate of `<name>.direct.rmx.lt`. It reads it from `DIRECT_CERT_DIR`. For a
+new name, add the name to `direct_mowers` in `rmx-server-infra` and deploy it. The
+answer 409 says so.
+
+### What is stored
+
+- Codes are in `mower_codes`, one row for each key of a mower. A new request of
+  the same key replaces the row, so the older code ends. A restart of the server loses no code.
+- The device code is stored only as SHA-256. The private key of the link
+  certificate is not in the database. The server reads it from its file for each collect request.
+- `mower_certs` keeps each login certificate with its serial, its dates and the
+  person who approved it.
+- A login certificate is valid for 3650 days, but ends at least one day before the
+  signing certificate.
+- No code and no key is in a log. A test reads the whole log of a run for them.
+
+### Limits
+
+All limits are in memory. IPv6 addresses count per /64.
+
+| What | Limit |
+|---|---|
+| Ask for a code | 20 at once per address, then one each 10 s |
+| Collect | 60 at once per address, then 5 each second |
+| Open codes of all mowers | 10,000 |
+| Wrong codes | 10 free per person and 30 per address, then a wait of 1 s that doubles up to 15 min |
+
+> ⚠️ Approve only a code that you read on the page of the mower. Everybody on the
+> internet can ask for a code and send you the link. If you approve it, that person
+> gets the certificates of the mower.
+
+The first two are budgets that refill, because many mowers can share one address
+of the mobile network. There are 20^8 codes, so a guess has no real chance.
+
+### When the old certificate is revoked
+
+A new certificate for a name does not end the old one at once. The server first
+waits for a login with the new one. The broker does not say which certificate a
+login used, so the server takes these two messages as the sign, in this order:
+
+1. After the mower collected its certificates, a live `online` arrives. The
+   `online` that the broker stored from before does not count.
+2. A `state` arrives, and its `cert_until` is the end of the link certificate that
+   the mower collected together with the login certificate.
+
+The mower stores both certificates together, so the second message shows that it
+has the new ones. Then the server revokes all older certificates of the name.
+
+This sign has one limit. If a second board gets the name of a mower that still works,
+and the link certificate did not change in between, both boards report the same
+`cert_until`. The next login of the first board then revokes its own certificate,
+even before the second board logged in. `names` in the look-up shows a name that is in use.
+
+The server writes `crl.pem` after each revocation. It also looks at the list at the
+start and every 10 minutes, and writes a new one when fewer than 60 days are left.
+A new list keeps all entries of the last one until they expire, so a lost database
+does not bring a revoked certificate back.
+
+The server knows only the certificates that it signed. It cannot revoke a
+certificate from the CA on the PC.
 
 ## Planning API
 
@@ -1011,19 +1155,24 @@ whether the session still exists and shows the login form if not.
 The app at `https://app.rmx.lt` drives the mower over the mower's own Wi-Fi.
 The browser opens the direct link of
 [Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17. The server takes no
-part in it. The code is in `web/src/data/mower/`:
+part in it. The code is in `web/src/data/mower/`, and it follows
+[Mower-Protocol](Mower-Protocol#51-the-same-commands-on-every-connection) 0.7 §5.1,
+so that the screen works over any connection:
 
 | File | What |
 |---|---|
-| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving` and the last message for the user |
-| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events |
-| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link` |
+| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving`, who else drives, and the last message for the user |
+| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events. What differs between the connections stays inside it: the control and the screen read `this` or `other` for who is in control, and get ready texts |
+| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link`. Only it knows the certificate and "another device took the link" |
+| `simServerChannel.ts` | A simulated second channel for the tests and the local development. The production build does not have it |
 | `steering.ts` | Joystick position and maximum speed to a setpoint |
 | `certificate.ts` | Brings the mower a newer certificate, in parts |
 
-The channel through the server
-([rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94))
-becomes a second `MowerChannel`. The control and the screen stay as they are.
+`web/src/features/drive/data/connection.ts` selects the connection, with the
+steps that the screen shows while it does not connect. The channel through the
+server ([rmx-server-app#226](https://github.com/rmx-lt/rmx-server-app/issues/226))
+becomes a second `MowerChannel` there. It must give the mower the commands in the
+order of the calls.
 
 **Connection.**
 
@@ -1045,9 +1194,17 @@ becomes a second `MowerChannel`. The control and the screen stay as they are.
   setpoint while an older one waits in the socket.
 - A lost link, a hidden page, `stop`, a fault and another mode end the driving.
   The user presses Start again.
+- Through the server, the mower stays in `manual` after a lost connection. The
+  screen that drove can press Start again: the app sends `stop`, then
+  `manual_start`. Another screen on the same connection reads that somebody else
+  drives, and its user presses Stop first.
 - When the page becomes hidden, or the user leaves the screen, the app sends
-  `stop` if the link controls the mower. It does not stop a mower that the
-  server controls. `stop` from the user always goes out, whoever is in control.
+  `stop` if this screen drives the mower. It does not stop a mower that the other
+  side or another screen drives. `stop` from the user always goes out, whoever is in control.
+
+**Old values.** Through the server, telemetry comes only every 10 s in `idle`. When
+the mower goes to `idle` or `fault`, the app forgets the speeds and the blade. The
+screen shows "–" until the next values.
 
 **Speed.** No wheel gets a speed above the slider. Speed and turn shrink
 together, so the curve stays the same. The distance between the tire centers is
@@ -1129,7 +1286,7 @@ needs a session. It reads `<DIRECT_CERT_DIR>/<name>/fullchain.pem` and
   occur for a moment while the infra stack replaces the files.
 - Every answer has `Cache-Control: no-store`. The key is in no log and no error.
 
-**App.** It asks the server once for each connection, when the mower is in
+**App.** The Wi-Fi channel does this alone. It asks the server once for each connection, when the mower is in
 `idle` or `fault`, and sends the text in parts of 2,048 characters. If the mower
 leaves these modes before the last part, the app tries again when the mower stands.
 The next connection uses the new certificate. The app never stores the key.
@@ -1151,7 +1308,7 @@ new domains and the ported blade-terminal client fit without a later move.
 go.mod, go.sum          Go module (go 1.26), staticcheck pinned as a tool
 cmd/rmx-server/         main: serve, healthcheck, user commands (imports app only)
 cmd/gen-ts/             TypeScript generator; reads internal/api only
-cmd/devsim/             simulated mower (both boards) for local development (config for .env, paho)
+cmd/devsim/             simulated mower for local development (config for .env, paho)
 dev/                    local broker config; run.ps1 starts the whole local environment
 internal/
   app/                  composition root: construct, wire, start/stop, health, static files, CLI
@@ -1159,6 +1316,8 @@ internal/
   core/                 leaf types: DeviceID (+ validation), UserID, CurrentUser, context accessors
   api/                  browser contract: REST + WebSocket types, unions, error codes; one file per domain
   config/ apperr/ clientip/
+  deviceca/             signs the login certificates of mowers, writes the revocation list
+  ratelimit/            growing wait after failures, and budgets that refill
   db/                   pool, migrations, DBTX (pool or transaction), InTx
   events/               generic in-process bus; a slow subscriber is dropped
   httpx/                Router with Public() / Protected() only, JSON helpers
@@ -1168,7 +1327,8 @@ internal/
                           service.go, store.go (all SQL, takes db.DBTX), http.go, ws.go,
                           mqtt.go (device payloads + topic suffixes), as far as the domain needs them
                           (transfer/ serves chunks; mower/ also holds the command sender,
-                          the drive and monitor streams and the caster settings)
+                          the drive and monitor streams, the caster settings and
+                          the one-time codes: enroll.go, enroll_http.go)
   integration/          harness (fresh database, own topic prefix, logged-in client)
                           + one _test.go per domain
   arch/                 arch_test.go: the import rules below; contracts_test.go: the Module map
@@ -1180,7 +1340,7 @@ with its layer, from `go list`; a package that is not listed fails the test):
 
 - **Leaves** (`core`, `api`, `buildinfo`, `migrations`) import nothing internal.
 - **Platform** (`config`, `db`, `events`, `httpx`, `mqtt`, `ws`, `apperr`,
-  `clientip`) imports leaves and other platform packages, never a domain.
+  `clientip`, `deviceca`, `ratelimit`) imports leaves and other platform packages, never a domain.
   (`apperr` imports `api` for the error codes.)
 - **Domains** import platform and leaves, never another domain. A
   cross-domain need is a small interface declared by the consumer (the way
@@ -1228,8 +1388,8 @@ A new link is a line in `links` with the reason, and a line here.
 |---|---|---|---|---|---|
 | `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
 | `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
-| `mower` | `devices`, `board_state`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent` | `mower.go`, `command.go` | the trees `gateway/#` and `autopilot/#` (state, status, telemetry, event, metrics/&lt;part&gt;, cmd/ack, monitor) | `<board>/cmd`, `autopilot/drive` | `/api/devices*`, `/api/ntrip`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
-| `transfer` | `paths` | none | `<set>/req` for `gateway/fw`, `autopilot/fw`, `autopilot/path` | `<set>/chunk`, `<set>/res` | none |
+| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes` | `mower.go`, `command.go`, `enroll.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor` | `cmd`, `drive` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
+| `transfer` | `paths` | none | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | none |
 
 Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
 (error codes, the WebSocket envelope, `ping`, health); `<prefix>/status/server`
@@ -1238,10 +1398,9 @@ Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
 Links between modules (all made in `app`, none by a domain itself):
 
 - **Domain → domain: none.** No domain calls, imports or sends events to
-  another. Two declared links:
+  another. One declared link:
   - `planning` – `auth`: `maps` and `user_settings` have a foreign key to
     `users` (cascade on delete).
-  - `transfer` – `mower`: `transfer`'s topics sit inside `mower`'s trees (below).
 - **`auth` → platform:** `ws.New` gets `auth.SessionValid`, `httpx.NewRouter`
   gets `auth.RequireSession`, and `auth.CheckOrigin` wraps the whole handler.
 - **`mower` → `ws`:** registers its WS ops and pushes device updates through the
@@ -1249,15 +1408,13 @@ Links between modules (all made in `app`, none by a domain itself):
 - **`mower`, `transfer` → `mqtt`:** register their suffixes (`mower.Register`,
   `transfer.RegisterMQTT`); `mower` publishes through `Connect(*mqtt.Client)`.
 - **`config` → domains:** `mower.SetNTRIP` gets `config.NTRIP` and the MQTT
-  password; `transfer.Open` gets the firmware directory.
+  password; `transfer.Open` gets the firmware directory; `mower.SetDeviceCA` gets
+  the `deviceca.CA` that `app` opened.
 - **`events`:** used only inside `ws` (push to connections). Domains publish no
   events today.
 
 Hidden coupling found by the analysis, and what the checks do with it:
 
-- `transfer`'s topics sit inside `mower`'s trees (`gateway/fw/req` is under
-  `gateway/#`). It works because `mqtt.Client` tries an exact suffix before a
-  tree and `mower` ignores suffixes it does not know. Now a declared link.
 - `mower` built its outgoing suffixes inline; now `mower.CommandTopic` and
   `mower.DriveTopic` in its `mqtt.go`.
 - One `api` file per domain and table ownership were conventions only; both
@@ -1289,7 +1446,7 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
       mower/            the driving controls and the channels to the mower
     components/         generic widgets only (ui/ Button and Modal, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
     hooks/ utils/ config/ styles/ assets/
-    testing/            simMower.ts, the simulated mower of the direct link (dev server and tests only)
+    testing/            simMower.ts and simServer.ts, the simulated mower of the driving screen and a server in front of it (dev server and tests only)
 ```
 
 Folders are created when the first file needs them.
@@ -1350,50 +1507,54 @@ renames the login). The script:
   one terminal. On every saved `*.go`, `migrations/*.sql`, `go.mod`, `go.sum` or
   `.env` it rebuilds and restarts the server and the mower; a build error
   waits for the next save. Ctrl+C stops all three;
-- sets `FIRMWARE_DIR=dev/firmware` (with `gateway/` and `autopilot/` below it,
-  gitignored) when `.env` sets none: drop any `<version>.bin` into the board's
+- sets `FIRMWARE_DIR=dev/firmware` (with `autopilot/` below it,
+  gitignored) when `.env` sets none: drop any `<version>.bin` into that
   subdirectory.
 
 
-**Simulated mower** (`cmd/devsim`). Both boards of a mower on the local
-broker, written from wiki [Mower-Protocol](Mower-Protocol) (not from firmware
-or server code), so a server and an app built against it work with the real
-mower. It implements version 0.1 of the contract. The UART between the boards
-(§14) is not simulated: the two boards talk inside the program, and the gateway
-still counts and relays the autopilot's topics as it would.
+**Simulated mower** (`cmd/devsim`). One device on the local broker, written from
+wiki [Mower-Protocol](Mower-Protocol) (not from firmware or server code), so a
+server and an app built against it work with the real mower. It implements
+version 0.7 of the contract, except logs and crash reports (§19,
+[rmx-server-app#228](https://github.com/rmx-lt/rmx-server-app/issues/228)) and the
+metric `direct.rssi`. The
+bridge link between the boards (§14) is not simulated.
 
 - **Connection.** Logs in as `test-device`, client id `<name>` (default
-  `mower-sim`, `DEVSIM_NAME` or `-name`), keep-alive 15 s. `gateway/status` is
+  `mower-sim`, `DEVSIM_NAME` or `-name`), keep-alive 15 s. `status` is
   `online` after every connect, with the last will `offline`. State and
-  catalogues are published when the server link is up (§4.2): the broker
+  catalogue are published when the server link is up (§4.2): the broker
   connection works **and** the retained `mower/status/server` says `online`, so
   with no server running only the status appears. A server that stops or
   crashes counts as a lost link too.
-- **Gateway** (§6, §12, §15, §16): retained state (`autopilot_link`, `ntrip`,
-  firmware, partition), telemetry every 60 s (`-gateway-period` changes it, and
-  the catalogue says so) with signal, load, link counters and the data-usage
-  counters, counted per topic as whole MQTT packets; the commands `ping`,
-  `restart`, `ota`, `ntrip_set`, `ntrip_clear`, `autopilot_reset`,
-  `monitor_start` and `monitor_stop`, with the acks, error codes and the
-  2-minute memory of command ids of §5; monitor streams with the budget of 100
-  values per second. `ota` pulls `<version>.bin` over `gateway/fw/…` in
-  4096-byte chunks (one request open, a new one after 10 s, five retries),
-  checks size, SHA-256 and the version of an ESP-IDF image (any other file is
-  accepted: there is no signature check), restarts into it and sends the final
-  ack when the new image has reached the server. Reliable messages from the
-  autopilot are held while the connection is down (60 s, 64 KB).
-- **Autopilot** (§7 to §11): the state machine of §8 (every command in every
+- **Data usage and corrections** (§7.2, §13): the byte counters, counted per topic
+  as whole MQTT packets, and the signal, both sent every 60 s (`-usage-period`
+  changes it, and the catalogue says so). `ntrip_set` starts the counted traffic
+  of the corrections and `ntrip_clear` ends it. The caster settings are not kept,
+  only that there are some.
+- **Firmware update** (§6): `ota` pulls `<version>.bin` over `fw/…` in 4096-byte
+  chunks (one request open, a new one after 10 s, five retries), checks size,
+  SHA-256 and the version of an ESP-IDF image (any other file is accepted: there
+  is no signature check), restarts into it and sends the final ack when the new
+  image has reached the server.
+- **Acks** (§5): the error codes and the 2-minute memory of command ids. Reliable
+  messages are held while the connection is down (60 s, 64 KB).
+- **State machine** (§7 to §11): the table of §8 (every command in every
   mode, `wrong_mode` otherwise), retained state, telemetry at the periods of its
   catalogue (at least 10 s in `idle`) with every key of §16.4 linked, events
-  with `boot` and `seq`, live driving on `autopilot/drive` (the setpoint rules
+  with `boot` and `seq`, live driving on `drive` (the setpoint rules
   and the 0.5 s timeout of §9), border recording in batches (§10), `follow`
   (`reverse`, `type`; `transit` when it is absent, `bad_request` for an unknown
   type), and paths: `path_start` downloads `<path>.json` over
-  `autopilot/path/…`, checks size and SHA-256, drives to the start with the
+  `path/…`, checks size and SHA-256, drives to the start with the
   blade off and follows the segments, the blade on for `edge` and `fill` and off
   for `transit` (a segment with another type ends the path with `bad_path`); `path.point` counts the points reached, `path.points` is the length of the file, and
-  `from_point` continues. Pauses for command, link or fix (§7.1), faults, `ota`,
+  `from_point` continues. Pauses for command, link or fix (§7.1), faults,
   and monitor streams with the budget of 400 values per second.
+- **Condition** (§8, §8.1, §19.2): `geometry` answers with the example of the
+  contract. `status`, `tasks`, `memory` and `network` answer in every mode, also
+  during an update, with the same numbers as the telemetry. `log_level` keeps the
+  level and its end time, and `status` shows it, but the simulator sends no logs.
 - **Speed limits** (§7.1, §8): `speed_limit` is allowed in every mode and applies
   at once, to a running path (each segment is driven at the limit of its type)
   and to live driving (`v` is limited by `manual` and `max`, both ways). The
@@ -1402,20 +1563,20 @@ still counts and relays the autopilot's topics as it would.
   (the one top speed of the simulator, also the ceiling for larger limits). The
   firmware defaults, which `null` returns to: `max` 0.6, `transit` 0.6, `edge`
   0.3, `fill` 0.5, `manual` 0.6 m/s. The limits are reported in the state, kept
-  with the boot counters (so they survive a restart), and the ack's `result` is
+  with the boot counter (so they survive a restart), and the ack's `result` is
   the object as it now is.
 - **Motion model.** A differential drive following the live setpoints or the
   path: up to 0.6 m/s with acceleration limits, a heading that is only reported
   while moving (one antenna), a position around a fixed origin (54.687157,
   25.279652) in degrees with 8 decimals, a battery that drains with the load
   (150 Wh), and voltage, current and power that follow the load. The blade
-  spins up and down.
-- **Boot counters** and the running firmware are kept in
+  spins up to the `rpm` of the command `blade`, or to 2900 rpm on a path, and down.
+- **The boot counter** and the running firmware are kept in
   `.dev/devsim-<name>.json`, so restarting devsim is a reboot of the mower:
   `boot` grows and counters start again; the speed limits stay. `-state -` keeps them in memory;
   delete the file to start from boot 1.
-- **Not simulated:** the board link frames, the NTRIP connection itself (its
-  states and byte counts are), the fix following the corrections (it follows
+- **Not simulated:** the direct link itself (the switch `direct-link` has its effect
+  on the server's side), the NTRIP connection itself (its byte counts are), the fix following the corrections (it follows
   the `fix` switch, default `rtk_fixed`), signatures of firmware images.
 
 **Switches** provoke the edge cases. Set them at start with `-set name=value`
@@ -1425,25 +1586,24 @@ still counts and relays the autopilot's topics as it would.
 
 | Switch | Does |
 |---|---|
-| `drop-acks N` | the next N acks of either board are not sent (lost acks); the server's repeat gets the remembered ack |
-| `link down` / `link up` | the gateway is cut off from the server: `gateway/status` `offline`, nothing sent or received, reliable messages held; after 10 s the autopilot treats the link as lost |
-| `board-link down` / `up` | the UART between the boards is cut: `autopilot_link` goes `down` after 3 s, commands to the autopilot are lost, and the autopilot loses the server link |
+| `drop-acks N` | the next N acks are not sent (lost acks); the server's repeat gets the remembered ack |
+| `link down` / `link up` | the mower is cut off from the server: `status` `offline`, nothing sent or received, reliable messages held; after 10 s the mower treats the link as lost |
+| `direct-link on` / `off` | a phone takes control over the direct link (only in `idle`): mode `manual`, `control` `link`, and the server gets `not_in_control` for every command except `clear_fault` and those that work in any mode (`stop`, `speed_limit`, `status`, …). `off`: the phone leaves, and the mower goes to `idle` if the phone controlled it |
 | `fix none`, `single`, `dgps`, `rtk_float`, `rtk_fixed` | fix loss: a path pauses after 3 s, recording takes no points below `rtk_float` |
-| `fault motor_stall`, `blade_stall`, `internal`, or `fault none` | the autopilot detects a fault; `clear_fault` fails while the cause is there |
+| `fault motor_stall`, `blade_stall`, `internal`, or `fault none` | the mower detects a fault; `clear_fault` fails while the cause is there |
 | `battery <pct>` | sets the battery level; it never blocks the mower |
 | `signal <dBm>` | the modem's signal; an `ota` below -105 is refused with `low_signal` |
 | `ota-rollback on` | the next update does not confirm: the old image runs again, final ack `rolled_back` |
-| `ntrip ok` or `error` | the NTRIP client's state |
+| `old-firmware on` / `off` | the mower answers `unknown_cmd` to `geometry`, `status`, `tasks`, `memory`, `network` and `log_level`, like firmware from before these commands |
 
-`go run ./cmd/devsim send [-board gateway|autopilot] <cmd> [key=value ...]`
+`go run ./cmd/devsim send <cmd> [key=value ...]`
 publishes a command as the `app` login, standing in for the server, and prints
 the acks up to the final one (a value is JSON when it parses as JSON):
 
 ```powershell
-go run ./cmd/devsim send ping
-go run ./cmd/devsim send -board autopilot manual_start
-go run ./cmd/devsim send -board autopilot follow 'points=[[54.68722,25.27965]]' type=edge
-go run ./cmd/devsim send -board autopilot speed_limit 'limits={"edge":0.2,"max":null}'
+go run ./cmd/devsim send manual_start
+go run ./cmd/devsim send follow 'points=[[54.68722,25.27965]]' type=edge
+go run ./cmd/devsim send speed_limit 'limits={"edge":0.2,"max":null}'
 go run ./cmd/devsim ctl fix rtk_float
 go run ./cmd/devsim -name mower-02                     # a second mower
 ```
@@ -1451,9 +1611,9 @@ go run ./cmd/devsim -name mower-02                     # a second mower
 The server stores what the mower reports ([Mower ingest](#mower-ingest)),
 sends commands and live-driving setpoints and serves chunk transfer
 ([Mower commands](#mower-commands)): `POST /api/devices/<name>/commands` with
-`{"board":"gateway","cmd":"ping"}` reaches the simulated mower and its ack comes
-back in the command's state. A gateway `ota` needs `<version>.bin` in
-`dev/firmware/gateway/` (the autopilot's in `dev/firmware/autopilot/`), a path
+`{"cmd":"manual_start"}` reaches the simulated mower and its ack comes
+back in the command's state. An `ota` needs `<version>.bin` in
+`dev/firmware/autopilot/`, a path
 a row in the `paths` table (`transfer.StorePath`). `devsim send` and the tests
 ([Tests and checks](#tests-and-checks)) play the server's part without it.
 
@@ -1462,8 +1622,8 @@ certificate), so testing with it means a production deploy.
 
 To try MQTT like a device, use any MQTT client on `127.0.0.1:11883` as
 `test-device` with the `TEST_DEVICE_PASSWORD` from `.env`
-(`test-device-dev`), publishing to `mower/<name>/gateway/fw/req` (needs
-`FIRMWARE_DIR`), watching the server's commands on `mower/<name>/gateway/cmd`, or watching `mower/status/server`.
+(`test-device-dev`), publishing to `mower/<name>/fw/req` (needs
+`FIRMWARE_DIR`), watching the server's commands on `mower/<name>/cmd`, or watching `mower/status/server`.
 
 Local ports (chosen so they don't clash with a Postgres or Mosquitto
 installed on the PC):
@@ -1491,7 +1651,11 @@ mower (`web/src/testing/simMower.ts`): all of
 not the simulated mower on MQTT (`cmd/devsim`), and the two share nothing. A development build of the app opens
 `/link` on the dev server in place of the mower's name. The choice is made at build time
 (`NODE_ENV`), and a test makes sure that the production build has neither the
-simulator nor that address. `GET /sim` shows what it does, and a `POST`
+simulator nor that address.
+
+Open `http://localhost:3000/?connection=server` to drive the same simulated mower
+through a simulated server (`web/src/testing/simServer.ts`), with the rules and the
+delay of that connection. It is not the real server. `GET /sim` shows what it does, and a `POST`
 provokes what can go wrong:
 
 ```powershell
@@ -1501,6 +1665,8 @@ curl -X POST "http://localhost:3000/sim?wifi=down"      # the connection breaks
 curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
 curl -X POST "http://localhost:3000/sim?fault=motor_stall"
 curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
+curl -X POST "http://localhost:3000/sim?link=start"     # a phone on the Wi-Fi takes control
+curl -X POST "http://localhost:3000/sim?internet=down"  # the browser loses the simulated server (also silent, up)
 curl -X POST "http://localhost:3000/sim?battery=12"
 curl -X POST "http://localhost:3000/sim?certDays=5"     # its certificate ends in 5 days
 ```
@@ -1533,15 +1699,18 @@ Then open <http://localhost:8080/>.
 | Regenerate TS types | `go run ./cmd/gen-ts` |
 | Web lint (incl. layer boundaries) / types / tests / build | `cd web; bun run check` (lint, typecheck, `bun test`, build) |
 
-`bun test` drives the simulated mower of the direct link through the control
-interface, over a real WebSocket (`web/src/data/mower/__tests__/`): a lost link,
-a hidden page, a second device, rejected commands, the blade and the speed limits.
+`bun test` drives the simulated mower through the control interface, over a real
+WebSocket (`web/src/data/mower/__tests__/`): a lost link, a hidden page, a second
+device, rejected commands, the blade and the speed limits. `control.test.ts` runs
+the same steps over the direct link and through a simulated server.
+`wifiChannel.test.ts` tests the certificate.
 
 ### Browser test
 
 `bun run e2e` (in `web/`) uses the driving screen in the installed Chrome at three
 sizes: a phone upright, a phone on its side (both with touch, also two fingers)
-and a laptop with a mouse and a keyboard. Bun drives the browser itself
+and a laptop with a mouse and a keyboard. The phone upright and the laptop do the
+same steps again through the simulated server. Bun drives the browser itself
 (`Bun.WebView`), so the test needs no package. It starts the web dev server with
 its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
 It needs no Docker. It needs `openssl` (on Windows, the one of Git), which makes
@@ -1558,21 +1727,22 @@ run `bun run e2e`:
 | `E2E_USER`, `E2E_PASSWORD` | A login of the app |
 | `E2E_WIFI_UP`, `E2E_WIFI_DOWN` | Optional commands (PowerShell, or `sh` outside Windows) that join the Wi-Fi of the mower and go back to the internet. The test loads the page after `DOWN` and connects after `UP`. Without them, the computer must reach both at the same time, and the test of the lost Wi-Fi is skipped |
 
-`bun run e2e -t "laptop"` runs one size. The tests of one size share the page, so
+`bun run e2e -t "laptop"` runs one size, over both connections. With
+`-t "laptop through the server"`, only the second one runs. The tests of one size share the page, so
 one test alone (`-t "laptop the blade"`) does not work.
 
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).
 
 The integration tests (`internal/integration/`: `harness_test.go`, then
-`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`) start the real
+`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`) start the real
 server on a random port; each test creates a fresh migrated database, and uses
 its own MQTT topic prefix, so they run in parallel (`t.Parallel()`; all but the
 caster-settings test, which swaps the default logger to read the log). They cover the WebSocket
-ping, chunk transfer (a path file from the `paths` table and firmware images side by side, a path id that is not in the table, every chunk
-checked against the file's SHA-256, the three sets kept apart), the commands
+ping, chunk transfer (a path file from the `paths` table and a firmware image side by side, a path id that is not in the table, every chunk
+checked against the file's SHA-256, the two sets kept apart), the commands
 (an ack, the resend of a lost ack after 5 s with the same id, open commands
-failed by a new boot, a gateway restart and ota refused while the autopilot is in a path, allowed with the board link down or the autopilot idle),
+failed by a new boot, the parameters of `blade`),
 live driving, a monitor stream that runs only while watched, the caster settings
 sent once and on change (the password only on the wire), health, that the records routes and
 tables are gone, the retained server status and graceful shutdown, and the
@@ -1583,26 +1753,29 @@ sessions, logout and "log out everywhere", password change, session
 fixation, foreign `Origin`s (REST, login, WebSocket) and the rate limit; and
 the planning API: a map's create/read/update/delete, area counts per
 category, the checks on zones (at least one, name length, unique ids), the revision conflict, invalid input, that users can't see each
-other's maps, and settings; and the mower domain: a simulated gateway publishes
+other's maps, and settings; and the mower domain: a simulated mower publishes
 state, catalogues, telemetry and events, and the API and WebSocket show the
 device, its keys, latest values, the history of a gauge and of a counter across
 a restart, an incomplete catalogue that is not used, duplicate events that are
-dropped, and an autopilot state that is out of date.
+dropped, and the topics of the time before protocol 0.5, which do nothing.
 
-The simulated mower has its own tests in `cmd/devsim`. The unit tests run both
-boards on a fake clock and play the server over the same topics: the state
+The simulated mower has its own tests in `cmd/devsim`. The unit tests run the
+mower on a fake clock and play the server over the same topics: the state
 machine of [Mower-Protocol](Mower-Protocol) §8 (every command in every mode),
-the command id memory and lost acks, live driving and its 0.5 s timeout,
+the command id memory and lost acks, who is in control, the blade speed, live driving and its 0.5 s timeout,
 recording, paths with chunk download and retry, pauses and faults, monitor
-streams and their budget, and the catalogues checked against §16.4 and §16.5.
+streams and their budget, and the catalogue checked against §16.4 and §16.5.
 `e2e_integration_test.go` (in the integration run) starts devsim against the
 compose Mosquitto on a private topic prefix and plays the server: retained
 `mower/status/server`, commands and repeated ids, driving, recording, a path
-and a gateway update served over chunk transfer, and the switches. The integration run also builds devsim and runs it against the
+and a firmware update served over chunk transfer, and the switches. The integration run also builds devsim and runs it against the
 real server: a path stored in the table is downloaded in chunks and followed,
 and a path with all three segment types is followed with the blade on only for
 `edge` and `fill`, while a `speed_limit` sent during the path changes the speed
-at once and shows in the state (`devsim_path_test.go`).
+at once and shows in the state (`devsim_path_test.go`). `devsim_commands_test.go`
+sends every command that a user may send from the API to the simulator, and
+checks the answers and the errors: a wrong mode, the direct link in control,
+paths and updates that fail, older firmware, and what the API refuses.
 
 **Queries** are plain SQL strings checked at run time by the integration tests,
 so after changing one, run them.
@@ -1648,6 +1821,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 - Runs as uid **65532** (distroless `nonroot`), no shell. Needs no volumes
   unless `FIRMWARE_DIR` (see [Firmware over MQTT](#firmware-over-mqtt)) or
   `DIRECT_CERT_DIR` is set. Mount both read-only. This uid must be able to read the files.
+  `DEVICE_CA_DIR` must be a folder that this uid owns, with mode `0700`.
 - `HEALTHCHECK` built in (`/app/rmx-server healthcheck` → `GET /health`).
 - Stops cleanly on SIGTERM (closes WebSockets, publishes MQTT `offline`).
 - Memory: about 15 MB at idle; a login briefly needs ~20 MB more (Argon2, one at
@@ -1672,9 +1846,11 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `MQTT_TOPIC_PREFIX` | no | `mower` | |
 | `DB_MAX_CONNECTIONS` | no | `5` | |
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
-| `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectories `gateway/` and `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
+| `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectory `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
-| `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the gateways to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
+| `DEVICE_CA_DIR` | no | `/device-ca` | the signing key of the mower certificates, the signing certificate and the revocation list. The app makes the files. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
+| `DEVICE_ROOT_CERT` | with `DEVICE_CA_DIR` | `/device-root/root.pem` | the public root certificate that must sign the key of the app |
+| `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the mowers to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`
 or newer 2.x). The first migration runs `CREATE EXTENSION IF NOT EXISTS
@@ -1690,14 +1866,16 @@ needs no `basic_auth` in front of it:
 |---|---|---|
 | `/` and every path not listed below | public | the client (static files, `index.html` fallback); it shows the login form |
 | `/api/auth/login`, `/api/auth/logout` | public | login, logout |
+| `/api/mower-codes`, `/api/mower-codes/collect` | public | a mower without certificates asks for a code and collects |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
+| `/api/devices…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
 | other `/api/…` | public | 404 |
 | `/ws` | session | WebSocket (Caddy proxies upgrades by default) |
 
 **Proxy requirements:** pass on `Host`, `Origin` and `Cookie` unchanged (Caddy
-does by default) and set `X-Forwarded-For` (Caddy does; the login rate limit
-uses it). **First user:** see [Users](#users).
+does by default) and set `X-Forwarded-For` (Caddy does; the rate limits
+use it). **First user:** see [Users](#users).
 
 **MQTT devices** connect to the broker's public TLS listener (VPS:
 `mqtts://mqtt.rmx.lt:8883`, `use_username_as_clientid`), so a device's client

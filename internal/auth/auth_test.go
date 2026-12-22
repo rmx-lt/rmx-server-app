@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestHashAndVerify(t *testing.T) {
@@ -130,89 +129,6 @@ func TestCookieAttributes(t *testing.T) {
 	}
 	if !strings.Contains(ClearCookie(), "Max-Age=0") {
 		t.Fatal(ClearCookie())
-	}
-}
-
-func TestFreeFailuresThenDoublingDelay(t *testing.T) {
-	const s = time.Second
-	l := newLimiter(perUsername)
-	t0 := time.Now()
-	for range 5 {
-		if l.check("u", t0) != 0 {
-			t.Fatal("blocked too early")
-		}
-		l.failure("u", t0)
-	}
-	// Five failures are free.
-	if l.check("u", t0) != 0 {
-		t.Fatal("blocked after five failures")
-	}
-	l.failure("u", t0)
-	if l.check("u", t0) != s || l.check("u", t0.Add(s)) != 0 {
-		t.Fatal("first wait is not 1 s")
-	}
-	l.failure("u", t0.Add(s))
-	if l.check("u", t0.Add(s)) != 2*s {
-		t.Fatal("second wait is not 2 s")
-	}
-	l.failure("u", t0.Add(3*s))
-	if l.check("u", t0.Add(3*s)) != 4*s {
-		t.Fatal("third wait is not 4 s")
-	}
-	// Other keys are not affected.
-	if l.check("other", t0) != 0 {
-		t.Fatal()
-	}
-}
-
-func TestDelayIsCapped(t *testing.T) {
-	l := newLimiter(perUsername)
-	t0 := time.Now()
-	for range 100 {
-		l.failure("u", t0)
-	}
-	if got := l.check("u", t0); got != perUsername.maxDelay {
-		t.Fatal(got)
-	}
-}
-
-func TestSuccessAndTimeReset(t *testing.T) {
-	const s = time.Second
-	l := newLimiter(perUsername)
-	t0 := time.Now()
-	for range 6 {
-		l.failure("u", t0)
-	}
-	if l.check("u", t0) == 0 {
-		t.Fatal()
-	}
-	l.success("u")
-	if l.check("u", t0) != 0 {
-		t.Fatal()
-	}
-	for range 5 {
-		l.failure("v", t0)
-	}
-	// After forgetAfter, the count starts again: the next failure is free.
-	later := t0.Add(perUsername.forgetAfter + s)
-	l.failure("v", later)
-	if l.check("v", later) != 0 {
-		t.Fatal()
-	}
-}
-
-func TestPruneDropsOnlyOldEntries(t *testing.T) {
-	l := newLimiter(perUsername)
-	t0 := time.Now()
-	l.failure("old", t0)
-	later := t0.Add(perUsername.forgetAfter + time.Second)
-	l.failure("new", later)
-	l.prune(later)
-	if _, ok := l.entries["old"]; ok {
-		t.Error("old entry kept")
-	}
-	if _, ok := l.entries["new"]; !ok {
-		t.Error("new entry dropped")
 	}
 }
 

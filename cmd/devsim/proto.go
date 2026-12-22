@@ -11,10 +11,11 @@ import (
 // Shared pieces of the simulated mower, written from wiki Mower-Protocol (the
 // contract): ids, time, the command envelope, acks and the 2-minute id memory.
 
-const protocolVersion = "0.1"
+// The simulator lacks the logs and crash reports of 0.7 (§19).
+const protocolVersion = "0.7"
 
 // sink takes one message to publish. topic is relative to <prefix>/<name>/
-// (for example "gateway/state"); it must not block.
+// (for example "state"); it must not block.
 type sink func(topic string, qos byte, retain bool, payload []byte)
 
 var idRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -67,7 +68,7 @@ func (e cmdEnv) has(key string) bool {
 	return ok && string(r) != "null"
 }
 
-// ack is a message on <board>/cmd/ack (§5).
+// ack is a message on cmd/ack (§5).
 type ack struct {
 	ID      string   `json:"id"`
 	Cmd     string   `json:"cmd"`
@@ -85,13 +86,13 @@ type memEntry struct {
 	at    time.Time
 }
 
-// receiver is what both boards share for commands: parsing, the checks of §5,
+// receiver takes commands: parsing, the checks of §5,
 // the memory of command ids and the acks.
 type receiver struct {
 	ttl      time.Duration
 	now      func() time.Time
 	clockSet func() bool
-	publish  func(payload []byte) // the board's cmd/ack topic
+	publish  func(payload []byte) // the cmd/ack topic
 	dropAcks *atomic.Int64        // switch: acks that are not sent
 	mem      map[string]*memEntry
 	onDrop   func(a ack)
@@ -113,9 +114,9 @@ func (r *receiver) prune() {
 	}
 }
 
-// accept parses a command and runs the checks every command gets. ok is true
-// when the board should execute env; otherwise the ack (a refusal, or the
-// remembered one for a repeated id) has been sent.
+// accept parses a command. ok is true when the mower should go on with env;
+// otherwise the ack (a refusal, or the remembered one for a repeated id) has
+// been sent.
 func (r *receiver) accept(payload []byte) (env cmdEnv, ok bool) {
 	r.prune()
 	var raw map[string]json.RawMessage
@@ -138,21 +139,24 @@ func (r *receiver) accept(payload []byte) (env cmdEnv, ok bool) {
 		r.publishAck(e.last, ack{ID: env.id, Cmd: env.cmd})
 		return env, false
 	}
-	if env.has("expires_at") {
-		exp, isNum := env.num("expires_at")
-		switch {
-		case !isNum:
-			r.send(env, "failed", false, nil, "bad_request", "expires_at must be a Unix time in seconds")
-			return env, false
-		case !r.clockSet():
-			r.send(env, "failed", false, nil, "no_clock", "expires_at is set and the clock is not")
-			return env, false
-		case exp < float64(r.now().Unix()):
-			r.send(env, "failed", false, nil, "expired", "the command expired before it arrived")
-			return env, false
-		}
-	}
 	return env, true
+}
+
+// expiry checks expires_at (§5); code is empty when the command may run.
+func (r *receiver) expiry(env cmdEnv) (code, msg string) {
+	if !env.has("expires_at") {
+		return "", ""
+	}
+	exp, isNum := env.num("expires_at")
+	switch {
+	case !isNum:
+		return "bad_request", "expires_at must be a Unix time in seconds"
+	case !r.clockSet():
+		return "no_clock", "expires_at is set and the clock is not"
+	case exp < float64(r.now().Unix()):
+		return "expired", "the command expired before it arrived"
+	}
+	return "", ""
 }
 
 // send builds an ack, remembers it as the last one for the id and publishes it.

@@ -6,15 +6,15 @@ import (
 )
 
 // What the browser sends to a mower and what it sees back: commands (wiki
-// Mower-Protocol §5, §6.4, §8), live driving (§9), monitor streams (§15) and
+// Mower-Protocol §5, §8), live driving (§9), monitor streams (§15) and
 // the correction caster (§13). Only the server publishes to the mower; these
 // are the requests the server accepts for that.
 
 // CommandState says where a command is. "sent": published, no ack yet (the
 // server sends it again after 5 s, up to 3 times). "accepted": a
-// long-running command is running. "done" and "failed" are the board's final
+// long-running command is running. "done" and "failed" are the mower's final
 // ack. "unknown": no ack came after the last resend, or the server restarted
-// while the command was open; the outcome is read from the board's state.
+// while the command was open; the outcome is read from the mower's state.
 type CommandState string
 
 const (
@@ -27,15 +27,13 @@ const (
 
 // CommandRequest is the body of POST /api/devices/{name}/commands.
 type CommandRequest struct {
-	// "gateway" or "autopilot".
-	Board Board `json:"board"`
-	// The command name of wiki Mower-Protocol §6.4 or §8, except the monitor
-	// commands (WebSocket monitor_watch) and ntrip_set / ntrip_clear (the
-	// server sends those itself).
+	// The command name of wiki Mower-Protocol §8, except the monitor
+	// commands (WebSocket monitor_watch), ntrip_set / ntrip_clear (the
+	// server sends those itself) and cert (only over the mower's Wi-Fi).
 	Cmd string `json:"cmd"`
 	// The command's parameters as one JSON object; null for none.
 	Params *json.RawMessage `json:"params"`
-	// The board refuses the command with "expired" this many seconds after the
+	// The mower refuses the command with "expired" this many seconds after the
 	// server made it (and with "no_clock" when its clock is not set). Null for
 	// no limit; at most 3600.
 	ExpiresIn *int `json:"expires_in"`
@@ -46,15 +44,16 @@ type Command struct {
 	// The command id (wiki Mower-Protocol §4).
 	ID     string `json:"id"`
 	Device string `json:"device"`
-	Board  Board  `json:"board"`
 	Cmd    string `json:"cmd"`
 	// The parameters as sent. A secret is left out (ntrip_set's password).
 	Params json.RawMessage `json:"params"`
 	State  CommandState    `json:"state"`
-	// The error code of a failed command: the board's (wiki Mower-Protocol §5)
-	// or "board_restarted" (the board's boot value changed while the command was open).
+	// The error code of a failed command: the mower's (wiki Mower-Protocol §5,
+	// for example "not_in_control", or "unknown_cmd" when its firmware is too old
+	// for the command) or "mower_restarted" (its boot value changed while the
+	// command was open).
 	Error *string `json:"error"`
-	// The board's text for people, or the server's.
+	// The mower's text for people, or the server's.
 	Message *string `json:"message"`
 	// The result of the last ack that carried one; null for none.
 	Result json.RawMessage `json:"result"`
@@ -79,9 +78,8 @@ type MsgCommand struct {
 
 // ---- Live driving -------------------------------------------------------------------
 
-// RequestDrive sets the live-driving setpoint of a device's autopilot (wiki
-// Mower-Protocol §9). The server publishes it on autopilot/drive about 10
-// times per second for as long as the client keeps sending: send it again
+// RequestDrive sets the live-driving setpoint of a device (wiki Mower-Protocol
+// §9). The server publishes it on the topic drive about 10 times per second for as long as the client keeps sending: send it again
 // every 100 to 200 ms while driving. A setpoint is not answered unless it
 // failed. Stop sending to stop: the autopilot stops the motors by itself
 // after 0.5 s without one.
@@ -96,8 +94,8 @@ type RequestDrive struct {
 // ---- Monitor ------------------------------------------------------------------------
 
 // MonitorState says where a monitor stream is: "starting" (monitor_start sent),
-// "running" (the board accepted it), "failed" (the board refused it, or it was
-// never acknowledged) or "stopped" (it ended: unwatched, the board restarted,
+// "running" (the mower accepted it), "failed" (the mower refused it, or it was
+// never acknowledged) or "stopped" (it ended: unwatched, the mower restarted,
 // or the watcher went away).
 type MonitorState string
 
@@ -108,16 +106,15 @@ const (
 	MonitorStopped  MonitorState = "stopped"
 )
 
-// RequestMonitorWatch asks for a fast stream of chosen metrics of one board
-// (wiki Mower-Protocol §15) and keeps it alive: the server sends monitor_start
+// RequestMonitorWatch asks for a fast stream of chosen metrics of one
+// mower (wiki Mower-Protocol §15) and keeps it alive: the server sends monitor_start
 // again every few seconds while the last watch request is less than 15 s old,
 // and stops the stream after that. Send it again every 5 to 10 s while the
 // chart is open; the same metrics at the same rate share one stream. The
 // samples arrive as MsgMonitorSamples, the state as MsgMonitor.
 type RequestMonitorWatch struct {
 	Device string `json:"device"`
-	Board  Board  `json:"board"`
-	// Metric names from the board's catalogue, one or more.
+	// Metric names from the mower's catalogue, one or more.
 	Metrics []string `json:"metrics"`
 	// Samples per second; one of the rates of every metric asked for.
 	Rate float64 `json:"rate"`
@@ -133,12 +130,11 @@ type RequestMonitorUnwatch struct {
 // MonitorWatching is the answer to a watch: the stream the request is part of.
 type MonitorWatching struct {
 	Device  string       `json:"device"`
-	Board   Board        `json:"board"`
 	Session string       `json:"session"`
 	State   MonitorState `json:"state"`
 	Metrics []string     `json:"metrics"`
 	Rate    float64      `json:"rate"`
-	// The board's budget for the sum of metrics x rate over all its streams,
+	// The mower's budget for the sum of metrics x rate over all its streams,
 	// and how much of it is used, from its last monitor_start ack; null before the first.
 	Budget *float64 `json:"budget"`
 	Used   *float64 `json:"used"`
@@ -153,10 +149,10 @@ type MonitorStreams struct {
 	Streams []MonitorWatching `json:"streams"`
 }
 
-// MsgMonitor is pushed when a stream changes state (or the board's budget changes).
+// MsgMonitor is pushed when a stream changes state (or the mower's budget changes).
 type MsgMonitor struct {
 	Stream MonitorWatching `json:"stream"`
-	// The error code and text of a failed stream (the board's: over_budget,
+	// The error code and text of a failed stream (the mower's: over_budget,
 	// bad_request, ...), or "no_ack"; null otherwise.
 	Error   *string `json:"error"`
 	Message *string `json:"message"`
@@ -165,7 +161,6 @@ type MsgMonitor struct {
 // MsgMonitorSamples is pushed for every samples message of a stream someone watches.
 type MsgMonitorSamples struct {
 	Device  string `json:"device"`
-	Board   Board  `json:"board"`
 	Session string `json:"session"`
 	// Number of the first sample, from 0 within the session; a jump is a lost message.
 	Index int64 `json:"index"`
@@ -179,7 +174,7 @@ type MsgMonitorSamples struct {
 
 // ---- Corrections --------------------------------------------------------------------
 
-// NtripSettings is the caster the server tells the gateways to use (wiki
+// NtripSettings is the caster the server tells the mowers to use (wiki
 // Mower-Protocol §13), without the password, which is never returned.
 type NtripSettings struct {
 	Configured bool   `json:"configured"`

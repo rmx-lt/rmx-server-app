@@ -1,7 +1,7 @@
 //go:build integration
 
 // Commands, live driving, monitor streams and the caster settings: a simulated
-// gateway answers what the server publishes, as wiki Mower-Protocol §5, §9, §13
+// mower answers what the server publishes, as wiki Mower-Protocol §5, §9, §13
 // and §15 define it.
 //
 // Covers: mower
@@ -55,7 +55,7 @@ func (d *mqttDevice) nextOnFor(topic string, within time.Duration) ([]byte, bool
 	}
 }
 
-// cmdMsg is a command as the board receives it.
+// cmdMsg is a command as the mower receives it.
 type cmdMsg struct {
 	ID         string          `json:"id"`
 	Cmd        string          `json:"cmd"`
@@ -72,10 +72,10 @@ type cmdMsg struct {
 	Raw        json.RawMessage `json:"-"`
 }
 
-// nextCmd is the next command on a board's cmd topic.
-func (s *sim) nextCmd(board string, within time.Duration) (cmdMsg, bool) {
+// nextCmd is the next command on the cmd topic.
+func (s *sim) nextCmd(within time.Duration) (cmdMsg, bool) {
 	s.t.Helper()
-	b, ok := s.dev.nextOnFor(s.dev.topic(board+"/cmd"), within)
+	b, ok := s.dev.nextOnFor(s.dev.topic("cmd"), within)
 	if !ok {
 		return cmdMsg{}, false
 	}
@@ -87,11 +87,11 @@ func (s *sim) nextCmd(board string, within time.Duration) (cmdMsg, bool) {
 	return c, true
 }
 
-func (s *sim) mustCmd(board, cmd string) cmdMsg {
+func (s *sim) mustCmd(cmd string) cmdMsg {
 	s.t.Helper()
-	c, ok := s.nextCmd(board, wait)
+	c, ok := s.nextCmd(wait)
 	if !ok {
-		s.t.Fatalf("no %s command on %s in time", cmd, board)
+		s.t.Fatalf("no %s command in time", cmd)
 	}
 	if c.Cmd != cmd {
 		s.t.Fatalf("got a %s command, want %s", c.Cmd, cmd)
@@ -99,22 +99,20 @@ func (s *sim) mustCmd(board, cmd string) cmdMsg {
 	return c
 }
 
-func (s *sim) ack(board, id, cmd, state, extra string) {
+func (s *sim) ack(id, cmd, state, extra string) {
 	body := fmt.Sprintf(`{"id":%q,"cmd":%q,"ok":%t,"state":%q%s,"time":1794650001.1}`, id, cmd, state != "failed", state, extra)
-	s.pub(board+"/cmd/ack", body)
+	s.pub("cmd/ack", body)
 }
 
-// online brings the simulated mower up: the gateway is online and sees its
-// autopilot, which is in mode.
+// online brings the simulated mower up, in mode.
 func (s *sim) online(mode string) {
-	s.pub("gateway/status", "online")
-	s.pub("gateway/state", `{"protocol":"0.1","boot":10,"firmware":"0.4.0","previous":null,"partition":"ota_0","autopilot_link":"up","ntrip":"off","operator":null,"time":1794650000}`)
-	s.pub("autopilot/state", fmt.Sprintf(`{"protocol":"0.1","boot":5,"firmware":"0.1.0","previous":null,"partition":"ota_0","mode":%q,"paused":null,"path":null,"recording":null,"fault":null,"time":1794650000.0}`, mode))
-	s.app.waitDevice(s.name(), "the mower's state", func(d api.DeviceDetail) bool { return hasState(d.Gateway.State) && hasState(d.Autopilot.State) })
+	s.pub("status", "online")
+	s.pub("state", fmt.Sprintf(`{"protocol":"0.5","boot":5,"firmware":"0.1.0","previous":null,"partition":"ota_0","mode":%q,"control":null,"paused":null,"path":null,"recording":null,"fault":null,"cert_until":null,"time":1794650000.0}`, mode))
+	s.app.waitDevice(s.name(), "the mower's state", func(d api.DeviceDetail) bool { return hasState(d.State) })
 }
 
 func (s *sim) listenForCommands() {
-	s.dev.subscribe(s.dev.topic("gateway/cmd"), s.dev.topic("autopilot/cmd"), s.dev.topic("autopilot/drive"))
+	s.dev.subscribe(s.dev.topic("cmd"), s.dev.topic("drive"))
 }
 
 // sendCommand posts a command and returns the status and the command (when 202).
@@ -152,7 +150,7 @@ func TestCommandIsAcknowledged(t *testing.T) {
 	m.listenForCommands()
 	m.online("idle")
 
-	if s := app.status(client("", origin), "POST", "/api/devices/"+name+"/commands", map[string]any{"board": "gateway", "cmd": "ping"}); s != 401 {
+	if s := app.status(client("", origin), "POST", "/api/devices/"+name+"/commands", map[string]any{"cmd": "stop"}); s != 401 {
 		t.Fatalf("a command without a session: %d", s)
 	}
 	for _, c := range []struct {
@@ -160,11 +158,12 @@ func TestCommandIsAcknowledged(t *testing.T) {
 		req  map[string]any
 		want int
 	}{
-		{"no such device", map[string]any{"board": "gateway", "cmd": "ping"}, 404},
-		{"unknown command", map[string]any{"board": "gateway", "cmd": "dance"}, 400},
-		{"a parameter that is missing", map[string]any{"board": "autopilot", "cmd": "blade", "params": map[string]any{}}, 400},
-		{"monitor commands have their own route", map[string]any{"board": "gateway", "cmd": "monitor_start", "params": map[string]any{}}, 400},
-		{"ntrip_set is the server's own", map[string]any{"board": "gateway", "cmd": "ntrip_set", "params": map[string]any{}}, 400},
+		{"no such device", map[string]any{"cmd": "stop"}, 404},
+		{"unknown command", map[string]any{"cmd": "dance"}, 400},
+		{"a parameter that is missing", map[string]any{"cmd": "blade", "params": map[string]any{"on": true}}, 400},
+		{"a gateway command", map[string]any{"cmd": "ping"}, 400},
+		{"monitor commands have their own route", map[string]any{"cmd": "monitor_start", "params": map[string]any{}}, 400},
+		{"ntrip_set is the server's own", map[string]any{"cmd": "ntrip_set", "params": map[string]any{}}, 400},
 	} {
 		target := name
 		if c.why == "no such device" {
@@ -174,22 +173,22 @@ func TestCommandIsAcknowledged(t *testing.T) {
 			t.Errorf("%s: %d %s", c.why, s, body)
 		}
 	}
-	if m.dev.nextOnNothing(m.dev.topic("gateway/cmd"), 300*time.Millisecond) {
+	if m.dev.nextOnNothing(m.dev.topic("cmd"), 300*time.Millisecond) {
 		t.Fatal("a refused command was published")
 	}
 
-	status, sent, body := app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ping"})
+	status, sent, body := app.sendCommand(name, map[string]any{"cmd": "stop"})
 	eq(t, status, 202)
 	eq(t, sent.State, api.CommandSent)
-	eq(t, sent.Cmd, "ping")
+	eq(t, sent.Cmd, "stop")
 	eq(t, sent.Attempts, 1)
 	if sent.RequestedBy == nil || *sent.RequestedBy != user {
 		t.Fatalf("requested by: %s", body)
 	}
 
-	got := m.mustCmd("gateway", "ping")
+	got := m.mustCmd("stop")
 	eq(t, got.ID, sent.ID)
-	m.ack("gateway", got.ID, "ping", "done", `,"result":{"pong":"`+name+`"}`)
+	m.ack(got.ID, "stop", "done", `,"result":{"pong":"`+name+`"}`)
 
 	done := app.waitCommand(name, sent.ID, "the ack", func(c api.Command) bool { return c.State == api.CommandDone })
 	eq(t, string(done.Result), `{"pong":"`+name+`"}`)
@@ -208,16 +207,16 @@ func TestCommandIsAcknowledged(t *testing.T) {
 	eq(t, states[0], api.CommandSent)
 	eq(t, states[1], api.CommandDone)
 
-	// A long-running command: accepted, then a failure with the board's error.
-	_, follow, _ := app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "follow",
+	// A long-running command: accepted, then a failure with the mower's error.
+	_, follow, _ := app.sendCommand(name, map[string]any{"cmd": "follow",
 		"params": map[string]any{"points": [][]float64{{54.68712345, 25.27965432}}, "type": "edge"}, "expires_in": 60})
-	fc := m.mustCmd("autopilot", "follow")
+	fc := m.mustCmd("follow")
 	if fc.ExpiresAt == nil || *fc.ExpiresAt < time.Now().Unix() {
 		t.Fatalf("expires_at: %s", fc.Raw)
 	}
-	m.ack("autopilot", fc.ID, "follow", "accepted", "")
+	m.ack(fc.ID, "follow", "accepted", "")
 	app.waitCommand(name, follow.ID, "accepted", func(c api.Command) bool { return c.State == api.CommandAccepted })
-	m.ack("autopilot", fc.ID, "follow", "failed", `,"error":"no_fix","message":"No fixed RTK solution"`)
+	m.ack(fc.ID, "follow", "failed", `,"error":"no_fix","message":"No fixed RTK solution"`)
 	failed := app.waitCommand(name, follow.ID, "failed", func(c api.Command) bool { return c.State == api.CommandFailed })
 	if failed.Error == nil || *failed.Error != "no_fix" {
 		t.Fatalf("%+v", failed)
@@ -246,13 +245,13 @@ func TestLostAckIsRecoveredByTheResend(t *testing.T) {
 	m.listenForCommands()
 	m.online("idle")
 
-	_, sent, _ := app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ping"})
-	first := m.mustCmd("gateway", "ping")
+	_, sent, _ := app.sendCommand(name, map[string]any{"cmd": "stop"})
+	first := m.mustCmd("stop")
 	started := time.Now()
-	t.Logf("first delivery of %s; the board does not answer", first.ID)
+	t.Logf("first delivery of %s; the mower does not answer", first.ID)
 
 	// No ack: the same command comes again after 5 s.
-	again, ok := m.nextCmd("gateway", 8*time.Second)
+	again, ok := m.nextCmd(8 * time.Second)
 	if !ok {
 		t.Fatal("no resend")
 	}
@@ -264,16 +263,16 @@ func TestLostAckIsRecoveredByTheResend(t *testing.T) {
 	}
 	t.Logf("resend of %s with the same id after %s", again.ID, elapsed.Round(100*time.Millisecond))
 
-	m.ack("gateway", again.ID, "ping", "done", `,"result":{"pong":"x"}`)
+	m.ack(again.ID, "stop", "done", `,"result":{"pong":"x"}`)
 	done := app.waitCommand(name, sent.ID, "the ack of the resend", func(c api.Command) bool { return c.State == api.CommandDone })
 	eq(t, done.Attempts, 2)
 	t.Logf("recovered: state %s after %d sends", done.State, done.Attempts)
-	if m.dev.nextOnNothing(m.dev.topic("gateway/cmd"), 6*time.Second) {
+	if m.dev.nextOnNothing(m.dev.topic("cmd"), 6*time.Second) {
 		t.Fatal("the command was sent again after the ack")
 	}
 }
 
-// A new boot value fails every open command of that board (§5).
+// A new boot value fails every open command of that mower (§5).
 func TestNewBootFailsOpenCommands(t *testing.T) {
 	t.Parallel()
 	app := startApp(t, newDatabase(t))
@@ -282,78 +281,21 @@ func TestNewBootFailsOpenCommands(t *testing.T) {
 	m.listenForCommands()
 	m.online("idle")
 
-	_, follow, _ := app.sendCommand(name, map[string]any{"board": "autopilot", "cmd": "follow", "params": map[string]any{"points": [][]float64{{54.1, 25.1}}}})
-	fc := m.mustCmd("autopilot", "follow")
-	m.ack("autopilot", fc.ID, "follow", "accepted", "")
+	_, follow, _ := app.sendCommand(name, map[string]any{"cmd": "follow", "params": map[string]any{"points": [][]float64{{54.1, 25.1}}}})
+	fc := m.mustCmd("follow")
+	m.ack(fc.ID, "follow", "accepted", "")
 	app.waitCommand(name, follow.ID, "accepted", func(c api.Command) bool { return c.State == api.CommandAccepted })
-	_, ping, _ := app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ping"})
-	m.mustCmd("gateway", "ping")
 
-	// The autopilot starts again: its boot counter grows.
-	m.pub("autopilot/telemetry", `{"time":1794650100,"boot":6,"metrics":{"battery.v":25.1}}`)
+	// The mower starts again: its boot counter grows.
+	m.pub("telemetry", `{"time":1794650100,"boot":6,"metrics":{"battery.v":25.1}}`)
 	failed := app.waitCommand(name, follow.ID, "failed by the new boot", func(c api.Command) bool { return c.State == api.CommandFailed })
-	if failed.Error == nil || *failed.Error != "board_restarted" {
+	if failed.Error == nil || *failed.Error != "mower_restarted" {
 		t.Fatalf("%+v", failed)
-	}
-	if c := app.command(name, ping.ID); c.State != api.CommandSent {
-		t.Fatalf("the gateway's command: %+v", c)
 	}
 	t.Logf("command %s: state %s, error %s", follow.ID, failed.State, *failed.Error)
 }
 
-// The gateway is restarted or updated only while the autopilot is idle (§6.4).
-func TestGatewayRestartRefusedUnlessTheAutopilotIsIdle(t *testing.T) {
-	t.Parallel()
-	app := startApp(t, newDatabase(t))
-	m := app.sim()
-	name := m.name()
-	m.listenForCommands()
-	m.online("path")
-
-	for _, req := range []map[string]any{
-		{"board": "gateway", "cmd": "restart"},
-		{"board": "gateway", "cmd": "ota", "params": map[string]any{"version": "0.5.0"}},
-	} {
-		status, _, body := app.sendCommand(name, req)
-		eq(t, status, 409)
-		e := decode[api.ApiError](t, body)
-		eq(t, e.Code, api.CodeConflict)
-		t.Logf("%s while the autopilot runs a path: %d %s", req["cmd"], status, e.Message)
-		if !strings.Contains(e.Message, "path") {
-			t.Fatalf("the reason does not name the mode: %s", e.Message)
-		}
-	}
-	if m.dev.nextOnNothing(m.dev.topic("gateway/cmd"), 300*time.Millisecond) {
-		t.Fatal("a refused restart was published")
-	}
-	// Other commands still go.
-	status, _, _ := app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ping"})
-	eq(t, status, 202)
-	m.mustCmd("gateway", "ping")
-
-	// The path ends; the autopilot is idle: the restart goes out.
-	m.pub("autopilot/state", `{"protocol":"0.1","boot":5,"mode":"idle","path":null,"time":1794650200.0}`)
-	app.waitDevice(name, "idle", func(d api.DeviceDetail) bool { return strings.Contains(string(d.Autopilot.State), `"idle"`) })
-	status, sent, _ := app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "restart"})
-	eq(t, status, 202)
-	eq(t, m.mustCmd("gateway", "restart").ID, sent.ID)
-	t.Logf("restart with an idle autopilot: %d, sent as %s", status, sent.ID)
-
-	// The autopilot is busy again, but the gateway reports the board link down:
-	// the stale path state does not count, and ota goes out.
-	m.pub("autopilot/state", `{"protocol":"0.1","boot":5,"mode":"path","path":"j-2","time":1794650300.0}`)
-	app.waitDevice(name, "path again", func(d api.DeviceDetail) bool { return strings.Contains(string(d.Autopilot.State), `"j-2"`) })
-	status, _, _ = app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ota", "params": map[string]any{"version": "0.5.0"}})
-	eq(t, status, 409)
-	m.pub("gateway/state", `{"protocol":"0.1","boot":10,"autopilot_link":"down","time":1794650310}`)
-	app.waitDevice(name, "link down", func(d api.DeviceDetail) bool { return strings.Contains(string(d.Gateway.State), `"down"`) })
-	status, sent, _ = app.sendCommand(name, map[string]any{"board": "gateway", "cmd": "ota", "params": map[string]any{"version": "0.5.0"}})
-	eq(t, status, 202)
-	eq(t, m.mustCmd("gateway", "ota").ID, sent.ID)
-	t.Logf("ota with the board link down and a stale path state: %d", status)
-}
-
-// Live driving: the browser's setpoint goes to autopilot/drive about 10 times
+// Live driving: the browser's setpoint goes to drive about 10 times
 // per second, with a counter that grows, for as long as the browser sends (§9).
 func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 	t.Parallel()
@@ -363,7 +305,7 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 	m.listenForCommands()
 	m.online("manual")
 	socket := app.ws()
-	drive := m.dev.topic("autopilot/drive")
+	drive := m.dev.topic("drive")
 
 	type setpoint struct {
 		Seq  int64   `json:"seq"`
@@ -399,7 +341,7 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 	}
 	t.Logf("%d setpoints in 1.2 s, seq %d to %d, last %+v", len(got), got[0].Seq, got[len(got)-1].Seq, got[len(got)-1])
 
-	// The browser stopped: the stream has stopped too (the autopilot stops the motors on its own).
+	// The browser stopped: the stream has stopped too (the mower stops the motors on its own).
 	if m.dev.nextOnNothing(drive, 600*time.Millisecond) {
 		t.Fatal("setpoints keep coming after the browser stopped sending")
 	}
@@ -417,41 +359,40 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	m := app.sim()
 	name := m.name()
 	m.listenForCommands()
-	m.dev.subscribe(m.dev.topic("autopilot/cmd"))
 	m.online("idle")
 	socket := app.ws()
 
-	// The autopilot's catalogue offers battery.v at 100 samples per second.
-	m.pub("autopilot/metrics/index", indexJSON(1, "battery"))
-	m.pub("autopilot/metrics/battery", strings.Replace(partJSON(1, "Battery", metricJSON("battery.v", "", "number", "gauge", "V")), `"rates": []`, `"rates": [10, 100]`, 1))
-	app.waitDevice(name, "the catalogue", func(d api.DeviceDetail) bool { return catalogueOf(d, api.BoardAutopilot).Revision != nil })
+	// The catalogue offers battery.v at 100 samples per second.
+	m.pub("metrics/index", indexJSON(1, "battery"))
+	m.pub("metrics/battery", strings.Replace(partJSON(1, "Battery", metricJSON("battery.v", "", "number", "gauge", "V")), `"rates": []`, `"rates": [10, 100]`, 1))
+	app.waitDevice(name, "the catalogue", func(d api.DeviceDetail) bool { return d.Catalogue.Revision != nil })
 
 	// Asks the catalogue does not offer are refused before anything is sent.
-	socket.send("w0", api.RequestMonitorWatch{Device: name, Board: api.BoardAutopilot, Metrics: []string{"battery.v"}, Rate: 7})
+	socket.send("w0", api.RequestMonitorWatch{Device: name, Metrics: []string{"battery.v"}, Rate: 7})
 	if !isError(socket.await("w0")) {
 		t.Fatal("a rate the metric does not offer was accepted")
 	}
-	socket.send("w1", api.RequestMonitorWatch{Device: name, Board: api.BoardAutopilot, Metrics: []string{"nope"}, Rate: 10})
+	socket.send("w1", api.RequestMonitorWatch{Device: name, Metrics: []string{"nope"}, Rate: 10})
 	if !isError(socket.await("w1")) {
 		t.Fatal("an unknown metric was accepted")
 	}
-	if m.dev.nextOnNothing(m.dev.topic("autopilot/cmd"), 200*time.Millisecond) {
-		t.Fatal("a refused watch was sent to the board")
+	if m.dev.nextOnNothing(m.dev.topic("cmd"), 200*time.Millisecond) {
+		t.Fatal("a refused watch was sent to the mower")
 	}
 
-	socket.send("w2", api.RequestMonitorWatch{Device: name, Board: api.BoardAutopilot, Metrics: []string{"battery.v"}, Rate: 100})
+	socket.send("w2", api.RequestMonitorWatch{Device: name, Metrics: []string{"battery.v"}, Rate: 100})
 	ok, isOk := socket.await("w2").V.(api.RpcOk)
 	if !isOk {
 		t.Fatal("watch refused")
 	}
 	watching := ok.Data.V.(api.MonitorWatching)
 	eq(t, watching.State, api.MonitorStarting)
-	start := m.mustCmd("autopilot", "monitor_start")
+	start := m.mustCmd("monitor_start")
 	eq(t, start.Session, watching.Session)
 	eq(t, start.Rate, 100.0)
 	eq(t, start.Hold, 15)
 	eq(t, strings.Join(start.Metrics, ","), "battery.v")
-	m.ack("autopilot", start.ID, "monitor_start", "done", `,"result":{"budget":400,"used":100}`)
+	m.ack(start.ID, "monitor_start", "done", `,"result":{"budget":400,"used":100}`)
 
 	// The browser is told: running, with the budget from the ack.
 	var running api.MsgMonitor
@@ -465,7 +406,7 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	}
 
 	// Samples reach the WebSocket.
-	m.pub("autopilot/monitor", fmt.Sprintf(`{"session":%q,"index":0,"time":1794650012.000,"rate":100,"metrics":["battery.v"],"samples":[[25.31],[25.30],[25.30]]}`, watching.Session))
+	m.pub("monitor", fmt.Sprintf(`{"session":%q,"index":0,"time":1794650012.000,"rate":100,"metrics":["battery.v"],"samples":[[25.31],[25.30],[25.30]]}`, watching.Session))
 	var samples api.MsgMonitorSamples
 	for samples.Session == "" {
 		if ms, ok := socket.next().V.(api.MsgMonitorSamples); ok {
@@ -477,10 +418,10 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	eq(t, samples.Device, name)
 
 	// While the client watches, the server extends the stream: the same session, a new id.
-	socket.send("w3", api.RequestMonitorWatch{Device: name, Board: api.BoardAutopilot, Metrics: []string{"battery.v"}, Rate: 100})
+	socket.send("w3", api.RequestMonitorWatch{Device: name, Metrics: []string{"battery.v"}, Rate: 100})
 	again := socket.await("w3").V.(api.RpcOk).Data.V.(api.MonitorWatching)
 	eq(t, again.Session, watching.Session) // the same metrics and rate share one stream
-	keep, ok2 := m.nextCmd("autopilot", 8*time.Second)
+	keep, ok2 := m.nextCmd(8 * time.Second)
 	if !ok2 {
 		t.Fatal("no keep-alive")
 	}
@@ -489,7 +430,7 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	if keep.ID == start.ID {
 		t.Fatal("the keep-alive has the id of the first start")
 	}
-	m.ack("autopilot", keep.ID, "monitor_start", "done", `,"result":{"budget":400,"used":100}`)
+	m.ack(keep.ID, "monitor_start", "done", `,"result":{"budget":400,"used":100}`)
 	t.Logf("keep-alive %s for session %s, after the start %s", keep.ID, keep.Session, start.ID)
 
 	// The client stops watching: the stream is stopped.
@@ -500,14 +441,14 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 			break
 		}
 	}
-	stop := m.mustCmd("autopilot", "monitor_stop")
+	stop := m.mustCmd("monitor_stop")
 	eq(t, stop.Session, watching.Session)
-	m.ack("autopilot", stop.ID, "monitor_stop", "done", "")
-	if _, extended := m.nextCmd("autopilot", 6*time.Second); extended {
+	m.ack(stop.ID, "monitor_stop", "done", "")
+	if _, extended := m.nextCmd(6 * time.Second); extended {
 		t.Fatal("the stream is still extended after the client stopped watching")
 	}
 	// Samples of a stream nobody watches are dropped.
-	m.pub("autopilot/monitor", fmt.Sprintf(`{"session":%q,"index":3,"time":1794650013.000,"rate":100,"metrics":["battery.v"],"samples":[[25.3]]}`, watching.Session))
+	m.pub("monitor", fmt.Sprintf(`{"session":%q,"index":3,"time":1794650013.000,"rate":100,"metrics":["battery.v"],"samples":[[25.3]]}`, watching.Session))
 	socket.send("ping", api.RequestPing{})
 	for {
 		msg := socket.next()
@@ -523,8 +464,8 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	eq(t, len(decode[api.MonitorStreams](t, body).Streams), 0)
 }
 
-// The caster settings are sent to a gateway once, and again when they change;
-// the password reaches the gateway and nothing else (§13). Not parallel: it
+// The caster settings are sent to a mower once, and again when they change;
+// the password reaches the mower and nothing else (§13). Not parallel: it
 // swaps the default logger to read the server log.
 func TestNTRIPSettingsAreSentOnceAndOnChange(t *testing.T) {
 	const secret = "caster-secret-for-the-test"
@@ -552,21 +493,21 @@ func TestNTRIPSettingsAreSentOnceAndOnChange(t *testing.T) {
 		t.Fatalf("%+v", settings)
 	}
 
-	// The gateway's state arrives (its link came up): the settings go out.
+	// The state arrives (its link came up): the settings go out.
 	m.online("idle")
-	set := m.mustCmd("gateway", "ntrip_set")
+	set := m.mustCmd("ntrip_set")
 	eq(t, set.Host, "caster.example")
 	eq(t, set.Port, 2101)
 	eq(t, set.Mountpoint, "MOUNT")
 	eq(t, set.Password, secret)
-	m.ack("gateway", set.ID, "ntrip_set", "done", "")
+	m.ack(set.ID, "ntrip_set", "done", "")
 	cmd := app.waitCommand(name, set.ID, "the ack", func(c api.Command) bool { return c.State == api.CommandDone })
 	t.Logf("ntrip_set %s acknowledged; params stored: %s", cmd.ID, cmd.Params)
 
-	// The gateway publishes its state again (a field changed): nothing new is sent.
-	m.pub("gateway/state", `{"protocol":"0.1","boot":10,"autopilot_link":"up","ntrip":"streaming","time":1794650300}`)
-	m.pub("gateway/state", `{"protocol":"0.1","boot":10,"autopilot_link":"up","ntrip":"streaming","operator":"24601","time":1794650301}`)
-	if _, again := m.nextCmd("gateway", 1500*time.Millisecond); again {
+	// The mower publishes its state again (a field changed): nothing new is sent.
+	m.pub("state", `{"protocol":"0.5","boot":5,"mode":"manual","control":"server","time":1794650300}`)
+	m.pub("state", `{"protocol":"0.5","boot":5,"mode":"idle","control":null,"time":1794650301}`)
+	if _, again := m.nextCmd(1500 * time.Millisecond); again {
 		t.Fatal("the settings were sent again although they did not change")
 	}
 
@@ -592,15 +533,15 @@ func TestNTRIPSettingsAreSentOnceAndOnChange(t *testing.T) {
 		}
 	}
 
-	// A changed password is sent again, to the same gateway, on its next state.
+	// A changed password is sent again, to the same mower, on its next state.
 	env["NTRIP_PASSWORD"] = secret + "-changed"
 	app2 := startAppOptions(t, pool, appOptions{env: env, sameDatabase: true})
 	m2 := app2.mqttConnect()
-	m2.id = m.dev.id // the same gateway, now talking to the second server
-	m2.subscribe(m2.topic("gateway/cmd"))
+	m2.id = m.dev.id // the same mower, now talking to the second server
+	m2.subscribe(m2.topic("cmd"))
 	s2 := &sim{t: t, app: app2, dev: m2}
-	s2.pub("gateway/state", `{"protocol":"0.1","boot":10,"autopilot_link":"up","ntrip":"streaming","time":1794650400}`)
-	changed := s2.mustCmd("gateway", "ntrip_set")
+	s2.pub("state", `{"protocol":"0.5","boot":5,"mode":"idle","time":1794650400}`)
+	changed := s2.mustCmd("ntrip_set")
 	eq(t, changed.Password, secret+"-changed")
 	t.Logf("changed password: a new ntrip_set %s after the settings changed", changed.ID)
 }

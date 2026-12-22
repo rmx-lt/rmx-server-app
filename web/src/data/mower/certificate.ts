@@ -1,4 +1,12 @@
-import { CommandError, type MowerCommand } from "./channel";
+import { CommandError } from "./channel";
+
+/** §17.6: one part of a new certificate. Only the direct link takes it. */
+export interface CertCommand {
+    cmd: "cert";
+    part: number;
+    parts: number;
+    data: string;
+}
 
 /** The server's certificate for a mower, when it ends later than `after`. */
 export type FetchNewerCert = (after: number) => Promise<{ cert_until: number; pem: string } | null>;
@@ -18,7 +26,7 @@ const WARN_BEFORE_S = 14 * 86400;
 export async function renewCertificate(
     until: number,
     fetchNewer: FetchNewerCert,
-    send: (part: MowerCommand) => Promise<unknown>,
+    send: (part: CertCommand) => Promise<unknown>,
     free: () => boolean,
 ): Promise<"renewed" | "none" | "failed" | "interrupted"> {
     try {

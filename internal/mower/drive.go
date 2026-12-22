@@ -16,10 +16,10 @@ import (
 
 // Live driving (wiki Mower-Protocol §9). The browser sends its setpoint over
 // the WebSocket as often as it likes; the server publishes the latest one on
-// autopilot/drive about 10 times per second (QoS 0, no acks) with a counter
+// the topic drive about 10 times per second (QoS 0, no acks) with a counter
 // and its own clock, for as long as the browser keeps sending. When the
 // browser stops (closed tab, lost connection), the server stops, and the
-// autopilot stops the motors after 0.5 s without a setpoint.
+// mower stops the motors after 0.5 s without a setpoint.
 
 const (
 	// driveInterval is the time between two published setpoints.
@@ -33,17 +33,17 @@ type driveState struct {
 	v, w    float64
 	last    time.Time
 	running bool
+	seq     int64 // of this mower: it grows by one per setpoint (§9)
 }
 
 type driving struct {
 	mu   sync.Mutex
 	devs map[core.DeviceID]*driveState
-	seq  int64
 }
 
 func (d *driving) init() { d.devs = map[core.DeviceID]*driveState{} }
 
-// Setpoint is the message on autopilot/drive (§9).
+// Setpoint is the message on drive (§9).
 type Setpoint struct {
 	Seq  int64   `json:"seq"`
 	Time float64 `json:"time"`
@@ -63,8 +63,8 @@ func (d *driving) step(device core.DeviceID, now time.Time) (Setpoint, bool) {
 		}
 		return Setpoint{}, false
 	}
-	d.seq++
-	return Setpoint{Seq: d.seq, Time: float64(now.UnixMilli()) / 1000, V: st.v, W: st.w}, true
+	st.seq++
+	return Setpoint{Seq: st.seq, Time: float64(now.UnixMilli()) / 1000, V: st.v, W: st.w}, true
 }
 
 // Drive takes the browser's setpoint. It starts the publishing loop of the

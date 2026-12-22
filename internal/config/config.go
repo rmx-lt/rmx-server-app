@@ -32,19 +32,26 @@ type Config struct {
 	// in local development, where the Bun dev server serves the client instead.
 	StaticDir string
 	// FirmwareDir is FIRMWARE_DIR: the firmware images served to the boards
-	// over MQTT, in the subdirectories "gateway" and "autopilot". Empty means
+	// over MQTT, in the subdirectory "autopilot". Empty means
 	// no firmware is served.
 	FirmwareDir string
 	// DirectCertDir is DIRECT_CERT_DIR: the certificates of the mowers' direct
 	// links, as <mower>/fullchain.pem and <mower>/privkey.pem. Empty means the
 	// app brings the mowers no new certificates.
 	DirectCertDir string
-	// NTRIP is the correction caster the gateways use (NTRIP_* variables).
+	// DeviceCADir is DEVICE_CA_DIR: the folder with the app's signing key, its
+	// signing certificate and its revocation list (wiki Server-Infra). Empty
+	// means the app signs no mower certificates.
+	DeviceCADir string
+	// DeviceRootCert is DEVICE_ROOT_CERT: the root certificate of the mowers'
+	// certificates. Set together with DeviceCADir.
+	DeviceRootCert string
+	// NTRIP is the correction caster the mowers use (NTRIP_* variables).
 	// The zero value means none is configured.
 	NTRIP NTRIP
 }
 
-// NTRIP holds the caster settings the server sends to every gateway with
+// NTRIP holds the caster settings the server sends to every mower with
 // ntrip_set (wiki Mower-Protocol §13). The password is a secret: it is read
 // only from the environment, never logged, never returned by the API.
 type NTRIP struct {
@@ -141,9 +148,14 @@ func FromLookup(lookup func(string) (string, bool)) (*Config, error) {
 			ClientID:    "rmx-server",
 			TopicPrefix: "mower",
 		},
-		StaticDir:     get("STATIC_DIR"),
-		FirmwareDir:   strings.TrimSpace(get("FIRMWARE_DIR")),
-		DirectCertDir: strings.TrimSpace(get("DIRECT_CERT_DIR")),
+		StaticDir:      get("STATIC_DIR"),
+		FirmwareDir:    strings.TrimSpace(get("FIRMWARE_DIR")),
+		DirectCertDir:  strings.TrimSpace(get("DIRECT_CERT_DIR")),
+		DeviceCADir:    strings.TrimSpace(get("DEVICE_CA_DIR")),
+		DeviceRootCert: strings.TrimSpace(get("DEVICE_ROOT_CERT")),
+	}
+	if c.DeviceCADir != "" && c.DeviceRootCert == "" {
+		errs = append(errs, errors.New("DEVICE_ROOT_CERT is not set (DEVICE_CA_DIR needs it)"))
 	}
 	if v := get("BIND_ADDR"); v != "" {
 		if _, err := netip.ParseAddrPort(strings.TrimSpace(v)); err != nil {

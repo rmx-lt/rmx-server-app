@@ -395,7 +395,7 @@ type message struct {
 	payload []byte
 }
 
-// mqttDevice is a device-like MQTT client (like the LTE gateway) logged in as test-device.
+// mqttDevice is a device-like MQTT client (like a mower) logged in as test-device.
 type mqttDevice struct {
 	t        *testing.T
 	cm       *autopaho.ConnectionManager

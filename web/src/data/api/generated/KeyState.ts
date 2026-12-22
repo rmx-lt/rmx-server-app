@@ -2,8 +2,8 @@
 
 /**
  * KeyState says whether the server can use one of the keys of wiki
- * Mower-Protocol §16.4: "linked" (exactly one metric of a catalogue in use
- * names the key, with the right type), "missing" (no metric names it, or no
+ * Mower-Protocol §16.4: "linked" (exactly one metric of the catalogue in
+ * use names the key, with the right type), "missing" (no metric names it, or no
  * catalogue is in use yet), "duplicate" (more than one names it) or
  * "wrong_type" (the one metric has another type than the key).
  */

@@ -28,10 +28,11 @@ func TestDriveSetpoints(t *testing.T) {
 	if b.Seq != a.Seq+1 {
 		t.Fatalf("seq %d then %d: it grows by one per setpoint", a.Seq, b.Seq)
 	}
-	// Another device shares no state but the counter, which only has to grow.
+	// Another mower between them has its own counter.
 	d.devs["m2"] = &driveState{last: t0, running: true}
-	if c, _ := d.step("m2", t0); c.Seq != b.Seq+1 {
-		t.Fatalf("seq %d", c.Seq)
+	d.step("m2", t0)
+	if c, _ := d.step("m1", t0.Add(200*time.Millisecond)); c.Seq != b.Seq+1 {
+		t.Fatalf("seq %d after %d, with another mower between them", c.Seq, b.Seq)
 	}
 	// The browser went quiet: the server falls silent, and the loop ends.
 	if _, ok := d.step("m1", t0.Add(driveFresh+time.Millisecond)); ok {
@@ -91,15 +92,15 @@ func TestParseSamples(t *testing.T) {
 
 func TestMetricsOfferedByTheCatalogue(t *testing.T) {
 	rev := int64(1)
-	cat := api.BoardCatalogue{Revision: &rev, Parts: []api.CataloguePart{{Name: "battery", Metrics: []api.CatalogueMetric{
+	cat := api.Catalogue{Revision: &rev, Parts: []api.CataloguePart{{Name: "battery", Metrics: []api.CatalogueMetric{
 		{Name: "battery.v", Rates: []float64{10, 20, 50, 100}},
 		{Name: "battery.pct", Rates: []float64{}},
 		{Name: "usage.mqtt.up.*", Rates: []float64{1, 2}},
 	}}}}
-	if err := checkMetricsOffered(cat, api.BoardAutopilot, []string{"battery.v"}, 100); err != nil {
+	if err := checkMetricsOffered(cat, []string{"battery.v"}, 100); err != nil {
 		t.Error(err)
 	}
-	if err := checkMetricsOffered(cat, api.BoardAutopilot, []string{"usage.mqtt.up.autopilot/telemetry"}, 2); err != nil {
+	if err := checkMetricsOffered(cat, []string{"usage.mqtt.up.telemetry"}, 2); err != nil {
 		t.Errorf("a family member: %v", err)
 	}
 	for name, c := range map[string]struct {
@@ -111,19 +112,19 @@ func TestMetricsOfferedByTheCatalogue(t *testing.T) {
 		"no rates":         {[]string{"battery.pct"}, 10},
 		"one of two bad":   {[]string{"battery.v", "battery.pct"}, 10},
 	} {
-		if e := apperr.From(checkMetricsOffered(cat, api.BoardAutopilot, c.metrics, c.rate)); e == nil || e.Code != api.CodeBadRequest {
+		if e := apperr.From(checkMetricsOffered(cat, c.metrics, c.rate)); e == nil || e.Code != api.CodeBadRequest {
 			t.Errorf("%s: %v", name, e)
 		}
 	}
-	// No catalogue yet: the board decides.
-	if err := checkMetricsOffered(api.BoardCatalogue{}, api.BoardAutopilot, []string{"anything"}, 3); err != nil {
+	// No catalogue yet: the mower decides.
+	if err := checkMetricsOffered(api.Catalogue{}, []string{"anything"}, 3); err != nil {
 		t.Error(err)
 	}
 }
 
 // watched puts a stream into the service as Watch would, without the database.
 func watched(r *rig, metrics ...string) *stream {
-	key := streamKey{device: "m1", board: api.BoardAutopilot, rate: 100, metrics: strings.Join(metrics, "\n")}
+	key := streamKey{device: "m1", rate: 100, metrics: strings.Join(metrics, "\n")}
 	st := &stream{key: key, session: "m-1", metrics: metrics, state: api.MonitorStarting, lastWatch: r.clock, lastStart: r.clock}
 	r.mon.streams[key] = st
 	return st
@@ -152,7 +153,7 @@ func TestMonitorRunsOnlyWhileWatched(t *testing.T) {
 		t.Fatalf("a keep-alive after 4 s: %d", n)
 	}
 	r.advance(time.Second) // 5 s
-	first := r.pub.waitFor(t, "autopilot/cmd", 1)[0]
+	first := r.pub.waitFor(t, "cmd", 1)[0]
 	var ka struct {
 		ID, Cmd, Session string
 		Metrics          []string
@@ -165,14 +166,14 @@ func TestMonitorRunsOnlyWhileWatched(t *testing.T) {
 	if ka.Cmd != "monitor_start" || ka.Session != "m-1" || strings.Join(ka.Metrics, ",") != "battery.a,battery.v" || ka.Rate != 100 || ka.Hold != monitorHold || ka.ID == "" {
 		t.Fatalf("%s", first.payload)
 	}
-	r.ack(t, "m1", api.BoardAutopilot, `{"id":"`+ka.ID+`","cmd":"monitor_start","ok":true,"state":"done","result":{"budget":400,"used":100}}`)
+	r.ack(t, "m1", `{"id":"`+ka.ID+`","cmd":"monitor_start","ok":true,"state":"done","result":{"budget":400,"used":100}}`)
 	if st.state != api.MonitorRunning {
 		t.Fatalf("state %s after the ack", st.state)
 	}
 	// The client keeps watching (a new request every few seconds): the keep-alives go on.
 	st.lastWatch = r.clock
 	r.advance(5 * time.Second)
-	second := r.pub.waitFor(t, "autopilot/cmd", 2)[1]
+	second := r.pub.waitFor(t, "cmd", 2)[1]
 	if idOf(t, second.payload) == ka.ID {
 		t.Fatal("a keep-alive reuses the command id: it is a new command (§15)")
 	}
@@ -282,7 +283,7 @@ func TestSamplesAreRelayedOnlyForWatchedStreams(t *testing.T) {
 	st := watched(r, "battery.a", "battery.v")
 	body := []byte(`{"session":"m-1","index":1200,"time":1794650012.000,"rate":100,
 		"metrics":["battery.a","battery.v"],"samples":[[4.1,25.31],[4.12,25.30]]}`)
-	if err := r.ingestSamples("m1", api.BoardAutopilot, body); err != nil {
+	if err := r.ingestSamples("m1", body); err != nil {
 		t.Fatal(err)
 	}
 	var got []api.MsgMonitorSamples
@@ -291,22 +292,16 @@ func TestSamplesAreRelayedOnlyForWatchedStreams(t *testing.T) {
 			got = append(got, s)
 		}
 	}
-	if len(got) != 1 || got[0].Index != 1200 || got[0].Session != "m-1" || got[0].Device != "m1" || got[0].Board != api.BoardAutopilot ||
+	if len(got) != 1 || got[0].Index != 1200 || got[0].Session != "m-1" || got[0].Device != "m1" ||
 		len(got[0].Samples) != 2 || *got[0].Samples[1][1] != 25.30 || got[0].Time.Unix() != 1794650012 {
 		t.Fatalf("%+v", got)
 	}
-	// Another device's or board's session, or an unknown one: dropped.
-	for _, c := range []struct {
-		device string
-		board  api.Board
-	}{{"m2", api.BoardAutopilot}, {"m1", api.BoardGateway}} {
-		if err := r.ingestSamples("m1", api.BoardGateway, body); err != nil {
-			t.Fatal(err)
-		}
-		_ = c
+	// Another device's session: dropped.
+	if err := r.ingestSamples("m2", body); err != nil {
+		t.Fatal(err)
 	}
 	delete(r.mon.streams, st.key)
-	if err := r.ingestSamples("m1", api.BoardAutopilot, body); err != nil {
+	if err := r.ingestSamples("m1", body); err != nil {
 		t.Fatal(err)
 	}
 	count := 0
@@ -318,7 +313,7 @@ func TestSamplesAreRelayedOnlyForWatchedStreams(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("%d relayed, want 1", count)
 	}
-	if err := r.ingestSamples("m1", api.BoardAutopilot, []byte(`nope`)); err == nil {
+	if err := r.ingestSamples("m1", []byte(`nope`)); err == nil {
 		t.Fatal("garbage taken")
 	}
 }

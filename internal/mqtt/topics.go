@@ -23,11 +23,8 @@ func DeviceTopic(prefix string, device core.DeviceID, suffix string) string {
 	return prefix + "/" + string(device) + "/" + suffix
 }
 
-// DeviceFilter matches suffix for every device: <prefix>/+/<suffix>.
+// DeviceFilter matches suffix (which may end in "/#") for every device: <prefix>/+/<suffix>.
 func DeviceFilter(prefix, suffix string) string { return prefix + "/+/" + suffix }
-
-// TreeFilter matches everything below root for every device: <prefix>/+/<root>/#.
-func TreeFilter(prefix, root string) string { return prefix + "/+/" + root + "/#" }
 
 // ParseDeviceTopic splits <prefix>/<device>/<suffix>. It returns false for
 // another prefix, an empty suffix, or a device level that is not a device id.

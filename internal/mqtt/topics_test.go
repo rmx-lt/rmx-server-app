@@ -10,6 +10,7 @@ func TestTopicGrammar(t *testing.T) {
 		t.Fatal(id, suffix, ok)
 	}
 	if DeviceFilter("mower", "fw/req") != "mower/+/fw/req" ||
+		DeviceFilter("mower", "metrics/#") != "mower/+/metrics/#" ||
 		DeviceTopic("mower", "mower-01", "fw/chunk") != "mower/mower-01/fw/chunk" ||
 		StatusTopic("mower") != "mower/status/server" {
 		t.Fatal("topic shape")

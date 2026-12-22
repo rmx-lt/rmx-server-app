@@ -21,7 +21,7 @@ const (
 	CodeUnauthorized ErrorCode = "unauthorized"
 	// CodeForbidden: the request came from a page on another origin (REST: 403).
 	CodeForbidden ErrorCode = "forbidden"
-	// CodeTooManyRequests: too many failed logins; wait Retry-After seconds (REST: 429).
+	// CodeTooManyRequests: too many attempts; wait Retry-After seconds (REST: 429).
 	CodeTooManyRequests ErrorCode = "too_many_requests"
 	// CodeConflict: the thing changed since the client read it, e.g. a stale revision (REST: 409).
 	CodeConflict ErrorCode = "conflict"
