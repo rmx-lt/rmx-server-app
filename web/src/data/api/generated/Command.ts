@@ -18,8 +18,9 @@ export type Command = {
   state: CommandState,
   /**
    * The error code of a failed command: the mower's (wiki Mower-Protocol §5,
-   * for example "not_in_control") or "mower_restarted" (its boot value changed
-   * while the command was open).
+   * for example "not_in_control", or "unknown_cmd" when its firmware is too old
+   * for the command) or "mower_restarted" (its boot value changed while the
+   * command was open).
    */
   error: string | null,
   /**

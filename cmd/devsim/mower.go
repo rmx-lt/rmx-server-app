@@ -59,6 +59,7 @@ type switches struct {
 	fault       string // a fault cause the mower detects until it is cleared
 	signal      int    // dBm
 	otaRollback bool
+	oldFirmware bool // the commands of oldFirmwareLacks are unknown
 }
 
 // mower is the simulated device. Every entry point takes the lock.
@@ -122,6 +123,7 @@ func (m *mower) setMQTT(up bool) {
 //	battery <pct>       set the battery level
 //	signal <dBm>        the modem's signal; below -105 an ota is refused with low_signal
 //	ota-rollback on|off the next update does not confirm and is rolled back
+//	old-firmware on|off the newer commands (geometry, status, …) get unknown_cmd
 func (m *mower) set(name, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -194,6 +196,12 @@ func (m *mower) set(name, value string) error {
 			return err
 		}
 		m.sw.otaRollback = on
+	case "old-firmware":
+		on, err := onOff()
+		if err != nil {
+			return err
+		}
+		m.sw.oldFirmware = on
 	default:
 		return fmt.Errorf("unknown switch %q", name)
 	}
@@ -201,4 +209,4 @@ func (m *mower) set(name, value string) error {
 }
 
 // switchNames lists them for the help text.
-const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback"
+const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback old-firmware"

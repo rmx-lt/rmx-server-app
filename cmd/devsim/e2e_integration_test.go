@@ -334,7 +334,7 @@ func TestMowerOverMQTT(t *testing.T) {
 		return len(s.matching("state", nil)) > 0 && len(s.matching("metrics/index", nil)) > 0
 	})
 	st := s.matching("state", nil)[0]
-	if st["mode"] != "idle" || st["protocol"] != "0.5" || st["boot"].(float64) < 1 {
+	if st["mode"] != "idle" || st["protocol"] != protocolVersion || st["boot"].(float64) < 1 {
 		t.Fatalf("state %v", st)
 	}
 	s.waitFor("telemetry", 15*time.Second, func() bool {

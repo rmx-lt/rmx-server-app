@@ -11,7 +11,8 @@ import (
 // Shared pieces of the simulated mower, written from wiki Mower-Protocol (the
 // contract): ids, time, the command envelope, acks and the 2-minute id memory.
 
-const protocolVersion = "0.5"
+// The simulator lacks the logs and crash reports of 0.7 (§19).
+const protocolVersion = "0.7"
 
 // sink takes one message to publish. topic is relative to <prefix>/<name>/
 // (for example "state"); it must not block.
@@ -113,9 +114,9 @@ func (r *receiver) prune() {
 	}
 }
 
-// accept parses a command and runs the checks every command gets. ok is true
-// when the mower should execute env; otherwise the ack (a refusal, or the
-// remembered one for a repeated id) has been sent.
+// accept parses a command. ok is true when the mower should go on with env;
+// otherwise the ack (a refusal, or the remembered one for a repeated id) has
+// been sent.
 func (r *receiver) accept(payload []byte) (env cmdEnv, ok bool) {
 	r.prune()
 	var raw map[string]json.RawMessage
@@ -138,21 +139,24 @@ func (r *receiver) accept(payload []byte) (env cmdEnv, ok bool) {
 		r.publishAck(e.last, ack{ID: env.id, Cmd: env.cmd})
 		return env, false
 	}
-	if env.has("expires_at") {
-		exp, isNum := env.num("expires_at")
-		switch {
-		case !isNum:
-			r.send(env, "failed", false, nil, "bad_request", "expires_at must be a Unix time in seconds")
-			return env, false
-		case !r.clockSet():
-			r.send(env, "failed", false, nil, "no_clock", "expires_at is set and the clock is not")
-			return env, false
-		case exp < float64(r.now().Unix()):
-			r.send(env, "failed", false, nil, "expired", "the command expired before it arrived")
-			return env, false
-		}
-	}
 	return env, true
+}
+
+// expiry checks expires_at (§5); code is empty when the command may run.
+func (r *receiver) expiry(env cmdEnv) (code, msg string) {
+	if !env.has("expires_at") {
+		return "", ""
+	}
+	exp, isNum := env.num("expires_at")
+	switch {
+	case !isNum:
+		return "bad_request", "expires_at must be a Unix time in seconds"
+	case !r.clockSet():
+		return "no_clock", "expires_at is set and the clock is not"
+	case exp < float64(r.now().Unix()):
+		return "expired", "the command expired before it arrived"
+	}
+	return "", ""
 }
 
 // send builds an ack, remembers it as the last one for the id and publishes it.

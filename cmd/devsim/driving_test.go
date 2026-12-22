@@ -130,13 +130,17 @@ func TestNoClockRefusesExpiry(t *testing.T) {
 	var drop = newRig(t).m.sw
 	rc := newReceiver(2*time.Minute, func() time.Time { return epoch }, func() bool { return false }, &drop.dropAcks)
 	rc.publish = func(p []byte) { sent = append(sent, p) }
-	if _, ok := rc.accept([]byte(`{"id":"a","cmd":"stop","expires_at":1900000000}`)); ok || len(sent) != 1 {
-		t.Fatal("not refused")
+	env, _ := rc.accept([]byte(`{"id":"a","cmd":"stop","expires_at":1900000000}`))
+	code, msg := rc.expiry(env)
+	if code != "no_clock" {
+		t.Fatalf("not refused: %q", code)
 	}
-	if got := string(sent[0]); !strings.Contains(got, `"error":"no_clock"`) || !strings.Contains(got, `"time":null`) {
+	rc.fail(env, code, msg)
+	if got := string(sent[0]); !strings.Contains(got, `"time":null`) {
 		t.Fatalf("%s", got)
 	}
-	if _, ok := rc.accept([]byte(`{"id":"b","cmd":"stop"}`)); !ok {
+	env, _ = rc.accept([]byte(`{"id":"b","cmd":"stop"}`))
+	if code, _ := rc.expiry(env); code != "" {
 		t.Fatal("a command without expires_at needs no clock")
 	}
 }

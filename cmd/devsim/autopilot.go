@@ -73,9 +73,15 @@ var cmdModes = map[string][]string{
 	"restart":      {"idle", "fault"},
 }
 
+// oldFirmwareLacks are the commands that the switch old-firmware takes away (§2).
+var oldFirmwareLacks = []string{"geometry", "status", "tasks", "memory", "network", "log_level"}
+
+// duringUpdate are the commands that work while a firmware update runs (§6).
+var duringUpdate = []string{"stop", "monitor_start", "monitor_stop", "status", "tasks", "memory", "network"}
+
 var autopilotCmds = []string{"stop", "manual_start", "manual_stop", "blade", "speed_limit", "follow", "record_start", "record_stop",
 	"path_start", "pause", "resume", "clear_fault", "monitor_start", "monitor_stop", "ota", "restart",
-	"ntrip_set", "ntrip_clear"}
+	"ntrip_set", "ntrip_clear", "geometry", "status", "tasks", "memory", "network", "log_level"}
 
 type autopilot struct {
 	cfg  simConfig
@@ -120,6 +126,9 @@ type autopilot struct {
 	downSince  time.Time
 	restartAt  time.Time
 	bootReason string
+	onlineAt   time.Time // since when it is online or offline
+	logLevel   string    // §19.2
+	logUntil   time.Time // when the level is warning again; zero: it holds
 	confirm    *pendingOTA
 
 	// live driving (§9)
@@ -196,6 +205,7 @@ func (a *autopilot) startUp(now time.Time, reason string) {
 	a.mon.endAll()
 	a.recv.reset()
 	a.bootReason = reason
+	a.onlineAt, a.logLevel, a.logUntil = now, "warning", time.Time{}
 	a.event("boot", map[string]any{"firmware": a.version, "reason": reason})
 }
 
@@ -257,6 +267,7 @@ func (a *autopilot) onDrive(payload []byte, now time.Time) {
 
 // ---- commands ---------------------------------------------------------------------
 
+// onCommand checks a command in the order of §5.1, then runs it.
 func (a *autopilot) onCommand(payload []byte, now time.Time) {
 	env, ok := a.recv.accept(payload)
 	if !ok {
@@ -264,22 +275,64 @@ func (a *autopilot) onCommand(payload []byte, now time.Time) {
 	}
 	slog.Info("<- cmd", "id", env.id, "cmd", env.cmd, "mode", a.mode)
 	r := a.recv
-	if !slices.Contains(autopilotCmds, env.cmd) {
+	if !slices.Contains(autopilotCmds, env.cmd) || (a.sw.oldFirmware && slices.Contains(oldFirmwareLacks, env.cmd)) {
 		r.fail(env, "unknown_cmd", "unknown command "+env.cmd)
 		return
 	}
-	if a.ota != nil && env.cmd != "stop" && env.cmd != "monitor_start" && env.cmd != "monitor_stop" {
+	run, bad := a.prepare(env, now)
+	if bad != "" {
+		r.fail(env, "bad_request", bad)
+		return
+	}
+	if code, msg := r.expiry(env); code != "" {
+		r.fail(env, code, msg)
+		return
+	}
+	if a.ota != nil && !slices.Contains(duringUpdate, env.cmd) {
 		r.fail(env, "busy", "a firmware update is running")
 		return
 	}
-	if a.control == "link" && !slices.Contains(bothSides, env.cmd) {
+	modes, restricted := cmdModes[env.cmd]
+	// A command that works in any mode does not depend on who is in control.
+	if a.control == "link" && restricted && env.cmd != "clear_fault" {
 		r.fail(env, "not_in_control", "the direct link controls the mower")
 		return
 	}
-	if modes, restricted := cmdModes[env.cmd]; restricted && !slices.Contains(modes, a.mode) {
+	if restricted && !slices.Contains(modes, a.mode) {
 		r.fail(env, "wrong_mode", env.cmd+" is not allowed in mode "+a.mode)
 		return
 	}
+	run()
+}
+
+// prepare checks the parameters of a command and returns what runs it, or
+// what is wrong with them.
+func (a *autopilot) prepare(env cmdEnv, now time.Time) (run func(), bad string) {
+	switch env.cmd {
+	case "blade":
+		return a.cmdBlade(env)
+	case "speed_limit":
+		return a.cmdSpeedLimit(env)
+	case "follow":
+		return a.cmdFollow(env)
+	case "record_start":
+		return a.cmdRecordStart(env)
+	case "path_start":
+		return a.cmdPathStart(env, now)
+	case "ota":
+		return a.startOTA(env, now)
+	case "ntrip_set":
+		return a.cmdNTRIPSet(env)
+	case "log_level":
+		return a.cmdLogLevel(env, now)
+	}
+	return func() { a.runPlain(env, now) }, ""
+}
+
+// runPlain runs a command without parameters, or a monitor command, whose
+// failed ack has a result too.
+func (a *autopilot) runPlain(env cmdEnv, now time.Time) {
+	r := a.recv
 	switch env.cmd {
 	case "stop":
 		a.cmdStop(env, now)
@@ -289,20 +342,10 @@ func (a *autopilot) onCommand(payload []byte, now time.Time) {
 	case "manual_stop":
 		a.setMode("idle")
 		r.done(env, nil)
-	case "blade":
-		a.cmdBlade(env)
-	case "speed_limit":
-		a.cmdSpeedLimit(env)
-	case "follow":
-		a.cmdFollow(env, now)
-	case "record_start":
-		a.cmdRecordStart(env, now)
 	case "record_stop":
 		n := a.stopRecording(now, true)
 		a.setMode("manual")
 		r.done(env, map[string]any{"index": n})
-	case "path_start":
-		a.cmdPathStart(env, now)
 	case "pause":
 		if a.paused == nil {
 			a.pause("command", now)
@@ -336,39 +379,45 @@ func (a *autopilot) onCommand(payload []byte, now time.Time) {
 		session, _ := env.str("session")
 		a.mon.stop(session)
 		r.send(env, "done", true, a.mon.result(), "", "")
-	case "ota":
-		a.startOTA(env, now)
 	case "restart":
 		r.done(env, nil)
-		a.beginRestart(now, "command")
-	case "ntrip_set":
-		a.cmdNTRIPSet(env)
+		a.beginRestart(now, "restart")
 	case "ntrip_clear":
 		a.setNTRIP(false)
 		r.done(env, nil)
+	case "geometry":
+		r.done(env, geometry)
+	case "status":
+		r.done(env, a.condStatus(now))
+	case "tasks":
+		r.done(env, condTasks)
+	case "memory":
+		r.done(env, a.condMemory())
+	case "network":
+		r.done(env, a.condNetwork(now))
 	}
 }
 
-func (a *autopilot) cmdBlade(env cmdEnv) {
+func (a *autopilot) cmdBlade(env cmdEnv) (func(), string) {
 	on, ok := env.boolean("on")
 	if !ok {
-		a.recv.fail(env, "bad_request", "blade needs on (true or false)")
-		return
+		return nil, "blade needs on (true or false)"
 	}
-	if on {
-		rpm, ok := env.num("rpm")
-		if !ok || rpm < 0 || rpm > maxBladeRPM {
-			a.recv.fail(env, "bad_request", "blade on needs rpm, a number from 0 to 3000")
-			return
-		}
-		if !a.driving {
-			a.recv.fail(env, "failed", "no valid setpoints arrive")
-			return
-		}
-		a.bladeSet = rpm
+	rpm, ok := env.num("rpm")
+	if on && (!ok || rpm < 0 || rpm > maxBladeRPM) {
+		return nil, "blade on needs rpm, a number from 0 to 3000"
 	}
-	a.blade = on
-	a.recv.done(env, nil)
+	return func() {
+		if on {
+			if !a.driving {
+				a.recv.fail(env, "failed", "no valid setpoints arrive")
+				return
+			}
+			a.bladeSet = rpm
+		}
+		a.blade = on
+		a.recv.done(env, nil)
+	}, ""
 }
 
 // setMode changes the mode: the blade switches off and live driving starts
@@ -412,7 +461,7 @@ func (a *autopilot) cmdStop(env cmdEnv, now time.Time) {
 	a.recv.done(env, nil)
 }
 
-func (a *autopilot) cmdFollow(env cmdEnv, now time.Time) {
+func (a *autopilot) cmdFollow(env cmdEnv) (func(), string) {
 	pts, ok := parsePoints(env.raw["points"], 100)
 	reverse, _ := env.boolean("reverse")
 	typ := "transit"
@@ -421,25 +470,26 @@ func (a *autopilot) cmdFollow(env cmdEnv, now time.Time) {
 	}
 	switch {
 	case !ok:
-		a.recv.fail(env, "bad_request", "points must be 1-100 points [lat, lon]")
-		return
+		return nil, "points must be 1-100 points [lat, lon]"
 	case env.has("reverse") && !isBool(env.raw["reverse"]), !slices.Contains(segmentTypes, typ):
-		a.recv.fail(env, "bad_request", "reverse is a boolean, type one of "+strings.Join(segmentTypes, ", "))
-		return
-	case a.fixLevel() < 4:
-		a.recv.fail(env, "no_fix", "No fixed RTK solution")
-		return
+		return nil, "reverse is a boolean, type one of " + strings.Join(segmentTypes, ", ")
 	}
-	a.recv.accepted(env)
-	p := &pathRun{kind: "follow", env: env, returnMode: a.mode, reverse: reverse, phase: "drive", reached: -1}
-	for _, pt := range pts {
-		x, y := a.toLocal(pt[0], pt[1])
-		p.pts = append(p.pts, pt2{x, y})
-		p.bladeOn = append(p.bladeOn, typ != "transit")
-		p.types = append(p.types, typ)
-		p.segFirst = append(p.segFirst, false)
-	}
-	a.startPath(p)
+	return func() {
+		if a.fixLevel() < 4 {
+			a.recv.fail(env, "no_fix", "No fixed RTK solution")
+			return
+		}
+		a.recv.accepted(env)
+		p := &pathRun{kind: "follow", env: env, returnMode: a.mode, reverse: reverse, phase: "drive", reached: -1}
+		for _, pt := range pts {
+			x, y := a.toLocal(pt[0], pt[1])
+			p.pts = append(p.pts, pt2{x, y})
+			p.bladeOn = append(p.bladeOn, typ != "transit")
+			p.types = append(p.types, typ)
+			p.segFirst = append(p.segFirst, false)
+		}
+		a.startPath(p)
+	}, ""
 }
 
 func isBool(raw json.RawMessage) bool {
@@ -447,7 +497,7 @@ func isBool(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &b) == nil
 }
 
-func (a *autopilot) cmdPathStart(env cmdEnv, now time.Time) {
+func (a *autopilot) cmdPathStart(env cmdEnv, now time.Time) (func(), string) {
 	path, ok1 := env.str("path")
 	size, ok2 := env.num("size")
 	sum, ok3 := env.str("sha256")
@@ -458,19 +508,20 @@ func (a *autopilot) cmdPathStart(env cmdEnv, now time.Time) {
 	}
 	if !ok1 || !validID(path) || !ok2 || size < 0 || size != math.Trunc(size) || size > maxPathBytes ||
 		!ok3 || !sha256Re.MatchString(sum) || !okFrom || from < 0 || from != math.Trunc(from) {
-		a.recv.fail(env, "bad_request", "path_start needs path (an id), size (bytes), sha256 (64 hex characters) and optionally from_point")
-		return
+		return nil, "path_start needs path (an id), size (bytes), sha256 (64 hex characters) and optionally from_point"
 	}
-	if a.fixLevel() < 4 {
-		a.recv.fail(env, "no_fix", "No fixed RTK solution")
-		return
-	}
-	a.recv.accepted(env)
-	p := &pathRun{kind: "path", env: env, returnMode: "idle", phase: "download", reached: -1,
-		pathID: path, size: int64(size), sha: sum, from: int(from)}
-	a.startPath(p)
-	a.pathID = &path
-	a.pathDL.start(now, path+".json", nil, func(data []byte, _ [32]byte, err *dlError) { a.onPathFile(p, data, err) })
+	return func() {
+		if a.fixLevel() < 4 {
+			a.recv.fail(env, "no_fix", "No fixed RTK solution")
+			return
+		}
+		a.recv.accepted(env)
+		p := &pathRun{kind: "path", env: env, returnMode: "idle", phase: "download", reached: -1,
+			pathID: path, size: int64(size), sha: sum, from: int(from)}
+		a.startPath(p)
+		a.pathID = &path
+		a.pathDL.start(now, path+".json", nil, func(data []byte, _ [32]byte, err *dlError) { a.onPathFile(p, data, err) })
+	}, ""
 }
 
 // onPathFile checks and parses the downloaded file (§11, step 3).
@@ -569,7 +620,7 @@ func parsePoints(raw json.RawMessage, max int) ([]latlon, bool) {
 	return pts, true
 }
 
-func (a *autopilot) cmdRecordStart(env cmdEnv, now time.Time) {
+func (a *autopilot) cmdRecordStart(env cmdEnv) (func(), string) {
 	session, ok := env.str("session")
 	spacing := 0.1
 	okSp := true
@@ -577,28 +628,35 @@ func (a *autopilot) cmdRecordStart(env cmdEnv, now time.Time) {
 		spacing, okSp = env.num("spacing")
 	}
 	if !ok || !validID(session) || !okSp || spacing < 0.01 || spacing > 100 {
-		a.recv.fail(env, "bad_request", "record_start needs session (an id) and optionally spacing (metres, 0.01-100)")
-		return
+		return nil, "record_start needs session (an id) and optionally spacing (metres, 0.01-100)"
 	}
-	a.setMode("recording")
-	a.recording = &session
-	a.rec = &recSession{id: session, spacing: spacing, contig: false}
-	a.recv.done(env, nil)
+	return func() {
+		a.setMode("recording")
+		a.recording = &session
+		a.rec = &recSession{id: session, spacing: spacing, contig: false}
+		a.recv.done(env, nil)
+	}, ""
 }
 
-func (a *autopilot) startOTA(env cmdEnv, now time.Time) {
-	p, code, msg := parseOTA(env, a.version)
-	if code == "" && a.sw.signal < -105 {
-		code, msg = "low_signal", "the signal is too weak to start an update"
+func (a *autopilot) startOTA(env cmdEnv, now time.Time) (func(), string) {
+	p, bad := parseOTA(env)
+	if bad != "" {
+		return nil, bad
 	}
-	if code != "" {
-		a.recv.fail(env, code, msg)
-		return
-	}
-	a.recv.accepted(env)
-	run := &otaRun{env: env, p: p}
-	a.ota = run
-	a.fwDL.start(now, p.file, nil, func(data []byte, _ [32]byte, err *dlError) { a.otaDone(run, data, err) })
+	return func() {
+		switch {
+		case p.version == a.version:
+			a.recv.fail(env, "same_version", "this version is already running")
+			return
+		case a.sw.signal < -105:
+			a.recv.fail(env, "low_signal", "the signal is too weak to start an update")
+			return
+		}
+		a.recv.accepted(env)
+		run := &otaRun{env: env, p: p}
+		a.ota = run
+		a.fwDL.start(now, p.file, nil, func(data []byte, _ [32]byte, err *dlError) { a.otaDone(run, data, err) })
+	}, ""
 }
 
 func (a *autopilot) otaDone(run *otaRun, data []byte, err *dlError) {
@@ -629,7 +687,7 @@ func (a *autopilot) otaDone(run *otaRun, data []byte, err *dlError) {
 	a.sv.save()
 	a.confirm = pend
 	a.ota = nil
-	a.beginRestart(now, "ota")
+	a.beginRestart(now, "restart")
 }
 
 // confirmUpdate sends the final ack of an update once the new image has

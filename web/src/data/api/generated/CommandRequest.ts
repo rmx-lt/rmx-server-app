@@ -6,8 +6,8 @@
 export type CommandRequest = {
   /**
    * The command name of wiki Mower-Protocol §8, except the monitor
-   * commands (WebSocket monitor_watch) and ntrip_set / ntrip_clear (the
-   * server sends those itself).
+   * commands (WebSocket monitor_watch), ntrip_set / ntrip_clear (the
+   * server sends those itself) and cert (only over the mower's Wi-Fi).
    */
   cmd: string,
   /**

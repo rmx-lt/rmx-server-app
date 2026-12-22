@@ -57,7 +57,7 @@ func TestRestart(t *testing.T) {
 		t.Fatalf("boot after restart: %v", s["boot"])
 	}
 	evs := r.events()
-	if len(evs) == 0 || evs[0]["event"] != "boot" || evs[0]["boot"].(float64) != 2 || evs[0]["seq"].(float64) != 0 || evs[0]["reason"] != "command" {
+	if len(evs) == 0 || evs[0]["event"] != "boot" || evs[0]["boot"].(float64) != 2 || evs[0]["seq"].(float64) != 0 || evs[0]["reason"] != "restart" {
 		t.Fatalf("events after a restart: %v", evs)
 	}
 	// Its counters start again from 0 under the new boot (§16.3).
@@ -111,7 +111,7 @@ func TestDirectLinkInControl(t *testing.T) {
 	if s := r.apState(); s["mode"] != "manual" || s["control"] != "link" {
 		t.Fatalf("%v", s)
 	}
-	for _, c := range []string{"manual_start", "manual_stop", "blade", "follow", "record_start", "path_start", "ota", "restart", "ntrip_clear", "monitor_start"} {
+	for _, c := range []string{"manual_start", "manual_stop", "blade", "follow", "record_start", "path_start", "ota", "restart"} {
 		r.cmd("n-"+c, c, cmdParams(r, c)...)
 		r.wantAck("n-"+c, "failed", "not_in_control")
 	}
@@ -120,8 +120,11 @@ func TestDirectLinkInControl(t *testing.T) {
 	if r.m.ap.speed != 0 {
 		t.Fatal("a setpoint of the server moved the mower")
 	}
-	r.cmd("l", "speed_limit", `"limits":{"edge":0.3}`) // both sides
-	r.wantAck("l", "done", "")
+	// A command that works in any mode does not depend on who is in control (§5.1).
+	for _, c := range []string{"speed_limit", "monitor_start", "monitor_stop", "ntrip_set", "ntrip_clear", "geometry", "status", "tasks", "memory", "network", "log_level"} {
+		r.cmd("l-"+c, c, cmdParams(r, c)...)
+		r.wantAck("l-"+c, "done", "")
+	}
 	// The loss of the server link changes nothing.
 	r.serverStatus("offline")
 	r.advance(15 * time.Second)
@@ -391,6 +394,12 @@ func TestOTA(t *testing.T) {
 	r.wantAck("o3", "done", "")
 	r.cmd("o4", "restart")
 	r.wantAck("o4", "failed", "busy")
+	for _, c := range []string{"status", "tasks", "memory", "network"} {
+		r.cmd("o-"+c, c)
+		r.wantAck("o-"+c, "done", "")
+	}
+	r.cmd("o-l", "log_level", `"level":"info"`)
+	r.wantAck("o-l", "failed", "busy")
 	r.advance(time.Second)
 	if r.served["fw"] != 25 {
 		t.Fatalf("requests %d, want one per chunk", r.served["fw"])

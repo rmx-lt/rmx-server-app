@@ -351,21 +351,34 @@ func TestNewBootFailsTheOpenCommandsOfThatMower(t *testing.T) {
 }
 
 // An update ends with a restart, and the mower sends the final ack for the same
-// command id afterwards (§6): that ack still settles the command the server
-// failed for the new boot.
+// command id afterwards (§6): the new boot does not fail it. An update that never
+// reports is given up, and a late ack still settles it.
 func TestFinalAckOfAnUpdateAfterTheRestart(t *testing.T) {
 	r := newRig(t)
 	c := r.send(t, "ota", map[string]json.RawMessage{"version": json.RawMessage(`"1.0.1"`)})
 	r.ack(t, "m1", `{"id":"`+c.ID+`","cmd":"ota","ok":true,"state":"accepted"}`)
+	final := func(c api.Command) {
+		t.Helper()
+		r.ack(t, "m1", `{"id":"`+c.ID+`","cmd":"ota","ok":true,"state":"done","result":{"version":"1.0.1","previous":"1.0.0","partition":"ota_1"}}`)
+		got := r.ledger.get(c.ID)
+		if got.State != api.CommandDone || got.Error != nil || got.Message != nil || !strings.Contains(string(got.Result), "ota_1") {
+			t.Fatalf("%+v", got)
+		}
+	}
 	r.mowerRestarted(context.Background(), "m1")
-	if got := r.ledger.get(c.ID); got.State != api.CommandFailed || *got.Error != errMowerRestarted {
+	r.advance(updateWait)
+	if got := r.ledger.get(c.ID); got.State != api.CommandAccepted {
+		t.Fatalf("the restart of the update ended it: %+v", got)
+	}
+	final(c)
+
+	c = r.send(t, "ota", map[string]json.RawMessage{"version": json.RawMessage(`"1.0.1"`)})
+	r.mowerRestarted(context.Background(), "m1")
+	r.advance(updateWait + time.Second)
+	if got := r.ledger.get(c.ID); got.State != api.CommandFailed || *got.Error != errMowerRestarted || got.Attempts != 1 {
 		t.Fatalf("%+v", got)
 	}
-	r.ack(t, "m1", `{"id":"`+c.ID+`","cmd":"ota","ok":true,"state":"done","result":{"version":"1.0.1","previous":"1.0.0","partition":"ota_1"}}`)
-	got := r.ledger.get(c.ID)
-	if got.State != api.CommandDone || got.Error != nil || got.Message != nil || !strings.Contains(string(got.Result), "ota_1") {
-		t.Fatalf("%+v", got)
-	}
+	final(c)
 }
 
 // Commands open when the server stopped are closed with an unknown outcome when it starts.
@@ -478,6 +491,13 @@ func TestParseCommandParams(t *testing.T) {
 		{"record_start", raw(`{"session":"r-17","spacing":0.1}`)},
 		{"path_start", raw(`{"path":"j-2031","size":4096,"sha256":"` + strings.Repeat("ab", 32) + `","from_point":413}`)},
 		{"restart", nil},
+		{"geometry", nil},
+		{"status", nil},
+		{"tasks", nil},
+		{"memory", nil},
+		{"network", nil},
+		{"log_level", raw(`{"level":"debug"}`)},
+		{"log_level", raw(`{"level":"info","seconds":3600}`)},
 	}
 	for _, c := range good {
 		if _, err := ParseCommandParams(c.cmd, c.params); err != nil {
@@ -495,6 +515,14 @@ func TestParseCommandParams(t *testing.T) {
 		{"monitor_start", raw(`{}`), "monitor commands go through monitor_watch"},
 		{"ntrip_set", raw(`{}`), "ntrip_set is the server's own"},
 		{"ntrip_clear", nil, "ntrip_clear is the server's own"},
+		{"cert", raw(`{"part":1,"parts":1,"data":"x"}`), "cert is only for the direct link"},
+		{"status", raw(`{"x":1}`), "status has no parameters"},
+		{"log_level", nil, "level is required"},
+		{"log_level", raw(`{"level":"verbose"}`), "unknown level"},
+		{"log_level", raw(`{"level":"info","seconds":0}`), "seconds below 1"},
+		{"log_level", raw(`{"level":"info","seconds":3601}`), "seconds above 3600"},
+		{"log_level", raw(`{"level":"info","seconds":"60"}`), "seconds as a string"},
+		{"log_level", raw(`{"level":"info","seconds":1.5}`), "seconds with a fraction"},
 		{"stop", raw(`{"x":1}`), "a parameter that is not defined"},
 		{"stop", raw(`[1]`), "params that are not an object"},
 		{"ota", nil, "version is required"},

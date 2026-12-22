@@ -499,9 +499,15 @@ QoS 1. The API answers at once; the outcome follows.
   last resend the command is `unknown` with the error `no_ack`: the outcome is read
   from the mower's state. An ack that arrives later still settles it.
 - **New boot.** When the mower's `boot` value changes, every open command of the
-  mower is `failed` with the error `mower_restarted` (§5). The final ack of an
-  update arrives after the restart, with the command id kept across it (§6), so
-  a command failed this way still takes its own final ack.
+  mower is `failed` with the error `mower_restarted` (§5), except `ota`. The final
+  ack of an update arrives after the restart, with the command id kept across it
+  (§6), so an update stays `accepted` and is not sent again. If the final ack does
+  not arrive within 10 minutes after the last restart, the update is
+  `mower_restarted` too. A later final ack still settles it.
+- **Older firmware.** A mower answers `unknown_cmd` to a command that its
+  firmware does not have (§2). The command is `failed`, and its `message` says
+  that the firmware does not know the command and that a newer one can bring it.
+  The app shows "The firmware of the mower is too old for this."
 - **Server restart.** Commands that were open when the server stopped are
   `unknown` with the error `server_restarted` when it starts.
 - **Refused before sending.** The device must exist (404). The mower must not be
@@ -512,7 +518,8 @@ QoS 1. The API answers at once; the outcome follows.
 - **Parameters** are checked against §8 and refused (400) when missing,
   of the wrong type or not defined for the command; a command message is at most
   4096 bytes. `monitor_start` and `monitor_stop` are sent by the monitor, `ntrip_set`
-  and `ntrip_clear` by the server itself: asking for them is a 400.
+  and `ntrip_clear` by the server itself: asking for them is a 400. `cert` is a
+  400 as well: it is a command of the direct link only.
 
 Every change of a command is pushed to the open sockets (`command`).
 
@@ -537,7 +544,11 @@ the firmware's default; any other name or value is a `400`, and the server sets
 no upper bound), `record_start` (`session`, optional
 `spacing`), `record_stop`, `path_start` (`path`, `size`, `sha256`, optional
 `from_point`), `pause`, `resume`, `clear_fault`, `ota` (`version`, optional
-`file`, `size`), `restart`.
+`file`, `size`), `restart`, `geometry`, the commands that read the condition of
+the mower (§8.1: `status`, `tasks`, `memory`, `network`), and `log_level`
+(`level`: `error`, `warning`, `info` or `debug`, optional `seconds` from 1 to
+3600, §19.2). The answer of a command is in `result` of the `Command`, as the
+mower sent it.
 
 WebSocket requests (`op`):
 
@@ -563,7 +574,8 @@ response per request": at 10 Hz an answer to each setpoint is noise.
 The browser sends `drive` with its setpoint `v` (m/s) and `w` (rad/s), as often
 as it likes (every 100 to 200 ms while driving). The server publishes the latest
 setpoint on `drive` every 100 ms with QoS 0 as
-`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint, `time` is the
+`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint and goes on after a
+pause in the driving (it is kept per mower), `time` is the
 server's clock. It falls silent 300 ms after the browser's last `drive`, and the
 mower stops the motors on its own after 0.5 s without a setpoint (§9). The
 server does not clamp `v` and `w`: it holds no constants about the hardware, and
@@ -1503,8 +1515,9 @@ renames the login). The script:
 **Simulated mower** (`cmd/devsim`). One device on the local broker, written from
 wiki [Mower-Protocol](Mower-Protocol) (not from firmware or server code), so a
 server and an app built against it work with the real mower. It implements
-version 0.5 of the contract, except the command `geometry`
-([rmx-server-app#229](https://github.com/rmx-lt/rmx-server-app/issues/229)). The
+version 0.7 of the contract, except logs and crash reports (§19,
+[rmx-server-app#228](https://github.com/rmx-lt/rmx-server-app/issues/228)) and the
+metric `direct.rssi`. The
 bridge link between the boards (§14) is not simulated.
 
 - **Connection.** Logs in as `test-device`, client id `<name>` (default
@@ -1538,6 +1551,10 @@ bridge link between the boards (§14) is not simulated.
   for `transit` (a segment with another type ends the path with `bad_path`); `path.point` counts the points reached, `path.points` is the length of the file, and
   `from_point` continues. Pauses for command, link or fix (§7.1), faults,
   and monitor streams with the budget of 400 values per second.
+- **Condition** (§8, §8.1, §19.2): `geometry` answers with the example of the
+  contract. `status`, `tasks`, `memory` and `network` answer in every mode, also
+  during an update, with the same numbers as the telemetry. `log_level` keeps the
+  level and its end time, and `status` shows it, but the simulator sends no logs.
 - **Speed limits** (§7.1, §8): `speed_limit` is allowed in every mode and applies
   at once, to a running path (each segment is driven at the limit of its type)
   and to live driving (`v` is limited by `manual` and `max`, both ways). The
@@ -1571,12 +1588,13 @@ bridge link between the boards (§14) is not simulated.
 |---|---|
 | `drop-acks N` | the next N acks are not sent (lost acks); the server's repeat gets the remembered ack |
 | `link down` / `link up` | the mower is cut off from the server: `status` `offline`, nothing sent or received, reliable messages held; after 10 s the mower treats the link as lost |
-| `direct-link on` / `off` | a phone takes control over the direct link (only in `idle`): mode `manual`, `control` `link`, and the server gets `not_in_control` for every command except `stop`, `clear_fault` and `speed_limit`. `off`: the phone leaves, and the mower goes to `idle` if the phone controlled it |
+| `direct-link on` / `off` | a phone takes control over the direct link (only in `idle`): mode `manual`, `control` `link`, and the server gets `not_in_control` for every command except `clear_fault` and those that work in any mode (`stop`, `speed_limit`, `status`, …). `off`: the phone leaves, and the mower goes to `idle` if the phone controlled it |
 | `fix none`, `single`, `dgps`, `rtk_float`, `rtk_fixed` | fix loss: a path pauses after 3 s, recording takes no points below `rtk_float` |
 | `fault motor_stall`, `blade_stall`, `internal`, or `fault none` | the mower detects a fault; `clear_fault` fails while the cause is there |
 | `battery <pct>` | sets the battery level; it never blocks the mower |
 | `signal <dBm>` | the modem's signal; an `ota` below -105 is refused with `low_signal` |
 | `ota-rollback on` | the next update does not confirm: the old image runs again, final ack `rolled_back` |
+| `old-firmware on` / `off` | the mower answers `unknown_cmd` to `geometry`, `status`, `tasks`, `memory`, `network` and `log_level`, like firmware from before these commands |
 
 `go run ./cmd/devsim send <cmd> [key=value ...]`
 publishes a command as the `app` login, standing in for the server, and prints
@@ -1717,7 +1735,7 @@ one test alone (`-t "laptop the blade"`) does not work.
 allow-list (`internal/app`).
 
 The integration tests (`internal/integration/`: `harness_test.go`, then
-`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`) start the real
+`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`) start the real
 server on a random port; each test creates a fresh migrated database, and uses
 its own MQTT topic prefix, so they run in parallel (`t.Parallel()`; all but the
 caster-settings test, which swaps the default logger to read the log). They cover the WebSocket
@@ -1754,7 +1772,10 @@ and a firmware update served over chunk transfer, and the switches. The integrat
 real server: a path stored in the table is downloaded in chunks and followed,
 and a path with all three segment types is followed with the blade on only for
 `edge` and `fill`, while a `speed_limit` sent during the path changes the speed
-at once and shows in the state (`devsim_path_test.go`).
+at once and shows in the state (`devsim_path_test.go`). `devsim_commands_test.go`
+sends every command that a user may send from the API to the simulator, and
+checks the answers and the errors: a wrong mode, the direct link in control,
+paths and updates that fail, older firmware, and what the API refuses.
 
 **Queries** are plain SQL strings checked at run time by the integration tests,
 so after changing one, run them.
