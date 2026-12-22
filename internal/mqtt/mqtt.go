@@ -49,6 +49,20 @@ const (
 // Each message runs in its own goroutine; ctx ends when the client stops.
 type Handler func(ctx context.Context, device core.DeviceID, payload []byte)
 
+type retainedKey struct{}
+
+// WithRetained marks the context of an ordered message that the broker had
+// stored and sent because the server subscribed, so it can be old.
+func WithRetained(ctx context.Context, retained bool) context.Context {
+	return context.WithValue(ctx, retainedKey{}, retained)
+}
+
+// Retained reports the mark of WithRetained.
+func Retained(ctx context.Context) bool {
+	retained, _ := ctx.Value(retainedKey{}).(bool)
+	return retained
+}
+
 // OrderedHandler handles one message of a suffix registered with HandleOrdered.
 // suffix is the topic below <prefix>/<device>/ ("metrics/battery").
 // Messages reach it one at a time, in arrival order.
@@ -167,7 +181,7 @@ func (c *Client) Start() {
 			ClientID: cfg.ClientID,
 			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
 				func(pr paho.PublishReceived) (bool, error) {
-					c.receive(pr.Packet.Topic, pr.Packet.Payload)
+					c.receive(pr.Packet.Topic, pr.Packet.Payload, pr.Packet.Retain)
 					return true, nil
 				},
 			},
@@ -220,7 +234,7 @@ func (c *Client) ready(cm *autopaho.ConnectionManager) {
 
 // receive routes one incoming message: to its handler in its own goroutine, or
 // to the queue of the ordered worker.
-func (c *Client) receive(topic string, payload []byte) {
+func (c *Client) receive(topic string, payload []byte, retained bool) {
 	device, suffix, ok := ParseDeviceTopic(c.cfg.TopicPrefix, topic)
 	if !ok {
 		slog.Debug("ignoring message on unexpected topic", "topic", topic)
@@ -243,7 +257,7 @@ func (c *Client) receive(topic string, payload []byte) {
 	if ok {
 		payload = slices.Clone(payload)
 		select {
-		case c.ordered <- func(ctx context.Context) { oh(ctx, device, suffix, payload) }:
+		case c.ordered <- func(ctx context.Context) { oh(WithRetained(ctx, retained), device, suffix, payload) }:
 		default:
 			slog.Warn("mqtt queue is full; dropping a message", "topic", topic)
 		}

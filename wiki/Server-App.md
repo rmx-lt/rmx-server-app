@@ -22,6 +22,7 @@ and ported to Go in November 2026, when the backend language was decided
 - [Mower ingest](#mower-ingest)
 - [Mower commands](#mower-commands)
 - [Login and sessions](#login-and-sessions)
+- [Certificates by one-time code](#certificates-by-one-time-code)
 - [Planning API](#planning-api)
 - [Web app](#web-app)
 - [Driving over the Wi-Fi](#driving-over-the-wi-fi)
@@ -85,6 +86,8 @@ stays, so nothing runs twice.
 | `metric_latest` | plain table | the newest value per `device` + `metric`: `time`, `boot`, `value` (null: not known) |
 | `commands` | plain table | the commands the server sent: `id` (primary key), `device`, `cmd`, `params` (JSONB, **never a secret**), `state` (`sent`, `accepted`, `done`, `failed`, `unknown`), `error`, `message`, `result` (JSONB), `attempts` (1 to 4), `requested_by`, `created_at`, `updated_at`, `finished_at`. The monitor keep-alives are not stored |
 | `ntrip_sent` | plain table | per `device`: a keyed fingerprint of the caster settings that the mower acknowledged (not the password, and it cannot be turned back into it), `sent_at` |
+| `mower_certs` | plain table | every login certificate that the app signed: `id`, `serial` (hex), `name`, `pem` (public: the certificate and the signing certificate), `not_before`, `not_after`, `approved_by`, `approved_at`, `collected_at`, `link_until` (end of the link certificate given with it), `online_at`, `used_at`, `revoked_at`. See [Certificates by one-time code](#certificates-by-one-time-code) |
+| `mower_codes` | plain table | the open one-time codes: `public_key` of the mower (primary key), `device_hash` (SHA-256 of the device code), `user_code`, `ends_at`, `cert` (→ `mower_certs`, null before the approval) |
 | `paths` | plain table | the path files the mower downloads: `id` (primary key; the path id of [Mower-Protocol](Mower-Protocol) §11), `doc` (bytea, the file's bytes exactly as the mower gets them, at most 1 MiB), `size` and `sha256` (both generated from `doc`, so they cannot disagree with it), `created_at` |
 | `telemetry` | hypertable | `time`, `device`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
 
@@ -671,8 +674,9 @@ browser                                   rmx-server                       Times
 | Caching | `Cache-Control: no-store` behind the login | No copy of user data in a shared cache, or in the back button after logout. |
 
 **What's public:** `/health` (only up/down and the version, for the
-deploy script and monitoring), login and logout, and the web app's static files
-(the same code as in this repository, no data). The router (`internal/httpx`)
+deploy script and monitoring), login and logout, the two requests of a mower
+without certificates ([Certificates by one-time code](#certificates-by-one-time-code)),
+and the web app's static files (the same code as in this repository, no data). The router (`internal/httpx`)
 has only two ways to add a route, `Public()` and `Protected()`, and every
 `Protected()` route needs a session. A unit test (`internal/app/routes_test.go`)
 compares the public routes with an allow-list, so a new public route fails CI
@@ -708,6 +712,139 @@ docker compose exec -T app /app/rmx-server create-user admin < password-file
 
 Usernames: 1–32 characters `a-z 0-9 . _ -`, case-insensitive. Passwords:
 12–256 characters. There is no default user and no default password.
+
+## Certificates by one-time code
+
+A mower without valid certificates asks the server for a one-time code. A person
+who is logged in approves the code and chooses the name of the mower. The mower
+then collects its two certificates. The side of the mower is a contract:
+[Mower-Protocol](Mower-Protocol) §18. The files that the server and the broker
+share are a contract too: [Server-Infra](Server-Infra), "Device certificates:
+signing key and revocation list". This section has the rest.
+
+Code: `internal/deviceca/` (key, signature, revocation list) and
+`internal/mower/enroll.go` (codes, approval, revocation).
+
+### Set up the signing key
+
+The root key stays on the PC. The server has its own signing key, and the root
+signs it one time.
+
+1. Set `DEVICE_CA_DIR` and `DEVICE_ROOT_CERT`, then start the server. It makes
+   `issuing.key.pem`. It never replaces a key file that exists.
+2. Log in to the app. Then open `https://app.rmx.lt/api/device-ca/request` in the
+   same browser. It downloads `rmx-server-issuing.csr.pem`. The file has only the public key.
+3. Sign the request with the root key ([Device-CA](Device-CA)). The table below has the rules.
+4. Upload the certificate with
+   `PUT /api/device-ca/certificate`. The body is the PEM text. The request needs the
+   session cookie and the header `Origin: https://app.rmx.lt`.
+5. The answer has `subject` and `until`. From then on, a code can be approved.
+
+| Part | Request of the server | Certificate that the server accepts |
+|---|---|---|
+| Format | PKCS#10, PEM (`CERTIFICATE REQUEST`) | X.509, PEM, one certificate, at most 16 KiB |
+| Subject | `CN=RMX Server Issuing CA`, no other part | the same |
+| Key | ECDSA P-256 | the same key |
+| Signature | ECDSA with SHA-256 | from the root in `DEVICE_ROOT_CERT` |
+| Extensions | none | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` |
+| Dates | none | valid now |
+
+A new certificate for the same key can replace the old one at any time. It needs
+the same `subjectKeyIdentifier`, because the login certificates name it. OpenSSL makes
+the same one with `subjectKeyIdentifier=hash`.
+
+If a file in the folder is not usable, the server writes an error to its log and
+starts without signing. Everything else works. If the key is lost, the server makes
+a new key and needs a new certificate. The broker then refuses every login
+certificate from the old key.
+
+### The requests of the app
+
+All of them need a session. A code is always in the body and never in the
+address, because the proxy logs addresses.
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /api/mower-codes/lookup` | `MowerCodeLookup`: `code` | `MowerCodeStatus` |
+| `POST /api/mower-codes/approve` | `MowerCodeApproval`: `code`, `name` | `MowerCodeStatus` |
+
+`MowerCodeStatus` has:
+
+- `state`: `waiting`, `approved`, `collected` (the mower has its certificates) or
+  `in_use` (the mower logged in with them).
+- `until`: when the code ends.
+- `name` and `cert_until`: null while the state is `waiting`.
+- `names`: the names that the server can approve. If `cert_until` of a name is not
+  null, the name has a login certificate, and an approval replaces it.
+
+| Status | When |
+|---|---|
+| 400 | The text is not a code, or the name is not allowed |
+| 404 | The code is wrong or ended |
+| 409 | The code was already approved, or one of the two certificates is not possible. `message` says what is missing. In the second case the code stays valid |
+| 429 | Too many wrong codes. `Retry-After` has the seconds |
+
+**A name needs a link certificate first.** The server does not make the
+certificate of `<name>.direct.rmx.lt`. It reads it from `DIRECT_CERT_DIR`. For a
+new name, add the name to `direct_mowers` in `rmx-server-infra` and deploy it. The
+answer 409 says so.
+
+### What is stored
+
+- Codes are in `mower_codes`, one row for each key of a mower. A new request of
+  the same key replaces the row, so the older code ends. A restart of the server loses no code.
+- The device code is stored only as SHA-256. The private key of the link
+  certificate is not in the database. The server reads it from its file for each collect request.
+- `mower_certs` keeps each login certificate with its serial, its dates and the
+  person who approved it.
+- A login certificate is valid for 3650 days, but ends at least one day before the
+  signing certificate.
+- No code and no key is in a log. A test reads the whole log of a run for them.
+
+### Limits
+
+All limits are in memory. IPv6 addresses count per /64.
+
+| What | Limit |
+|---|---|
+| Ask for a code | 20 at once per address, then one each 10 s |
+| Collect | 60 at once per address, then 5 each second |
+| Open codes of all mowers | 10,000 |
+| Wrong codes | 10 free per person and 30 per address, then a wait of 1 s that doubles up to 15 min |
+
+> ⚠️ Approve only a code that you read on the page of the mower. Everybody on the
+> internet can ask for a code and send you the link. If you approve it, that person
+> gets the certificates of the mower.
+
+The first two are budgets that refill, because many mowers can share one address
+of the mobile network. There are 20^8 codes, so a guess has no real chance.
+
+### When the old certificate is revoked
+
+A new certificate for a name does not end the old one at once. The server first
+waits for a login with the new one. The broker does not say which certificate a
+login used, so the server takes these two messages as the sign, in this order:
+
+1. After the mower collected its certificates, a live `online` arrives. The
+   `online` that the broker stored from before does not count.
+2. A `state` arrives, and its `cert_until` is the end of the link certificate that
+   the mower collected together with the login certificate.
+
+The mower stores both certificates together, so the second message shows that it
+has the new ones. Then the server revokes all older certificates of the name.
+
+This sign has one limit. If a second board gets the name of a mower that still works,
+and the link certificate did not change in between, both boards report the same
+`cert_until`. The next login of the first board then revokes its own certificate,
+even before the second board logged in. `names` in the look-up shows a name that is in use.
+
+The server writes `crl.pem` after each revocation. It also looks at the list at the
+start and every 10 minutes, and writes a new one when fewer than 60 days are left.
+A new list keeps all entries of the last one until they expire, so a lost database
+does not bring a revoked certificate back.
+
+The server knows only the certificates that it signed. It cannot revoke a
+certificate from the CA on the PC.
 
 ## Planning API
 
@@ -1167,6 +1304,8 @@ internal/
   core/                 leaf types: DeviceID (+ validation), UserID, CurrentUser, context accessors
   api/                  browser contract: REST + WebSocket types, unions, error codes; one file per domain
   config/ apperr/ clientip/
+  deviceca/             signs the login certificates of mowers, writes the revocation list
+  ratelimit/            growing wait after failures, and budgets that refill
   db/                   pool, migrations, DBTX (pool or transaction), InTx
   events/               generic in-process bus; a slow subscriber is dropped
   httpx/                Router with Public() / Protected() only, JSON helpers
@@ -1176,7 +1315,8 @@ internal/
                           service.go, store.go (all SQL, takes db.DBTX), http.go, ws.go,
                           mqtt.go (device payloads + topic suffixes), as far as the domain needs them
                           (transfer/ serves chunks; mower/ also holds the command sender,
-                          the drive and monitor streams and the caster settings)
+                          the drive and monitor streams, the caster settings and
+                          the one-time codes: enroll.go, enroll_http.go)
   integration/          harness (fresh database, own topic prefix, logged-in client)
                           + one _test.go per domain
   arch/                 arch_test.go: the import rules below; contracts_test.go: the Module map
@@ -1188,7 +1328,7 @@ with its layer, from `go list`; a package that is not listed fails the test):
 
 - **Leaves** (`core`, `api`, `buildinfo`, `migrations`) import nothing internal.
 - **Platform** (`config`, `db`, `events`, `httpx`, `mqtt`, `ws`, `apperr`,
-  `clientip`) imports leaves and other platform packages, never a domain.
+  `clientip`, `deviceca`, `ratelimit`) imports leaves and other platform packages, never a domain.
   (`apperr` imports `api` for the error codes.)
 - **Domains** import platform and leaves, never another domain. A
   cross-domain need is a small interface declared by the consumer (the way
@@ -1236,7 +1376,7 @@ A new link is a line in `links` with the reason, and a line here.
 |---|---|---|---|---|---|
 | `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
 | `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
-| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent` | `mower.go`, `command.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor` | `cmd`, `drive` | `/api/devices*`, `/api/ntrip`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
+| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes` | `mower.go`, `command.go`, `enroll.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor` | `cmd`, `drive` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
 | `transfer` | `paths` | none | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | none |
 
 Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
@@ -1256,7 +1396,8 @@ Links between modules (all made in `app`, none by a domain itself):
 - **`mower`, `transfer` → `mqtt`:** register their suffixes (`mower.Register`,
   `transfer.RegisterMQTT`); `mower` publishes through `Connect(*mqtt.Client)`.
 - **`config` → domains:** `mower.SetNTRIP` gets `config.NTRIP` and the MQTT
-  password; `transfer.Open` gets the firmware directory.
+  password; `transfer.Open` gets the firmware directory; `mower.SetDeviceCA` gets
+  the `deviceca.CA` that `app` opened.
 - **`events`:** used only inside `ws` (push to connections). Domains publish no
   events today.
 
@@ -1659,6 +1800,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 - Runs as uid **65532** (distroless `nonroot`), no shell. Needs no volumes
   unless `FIRMWARE_DIR` (see [Firmware over MQTT](#firmware-over-mqtt)) or
   `DIRECT_CERT_DIR` is set. Mount both read-only. This uid must be able to read the files.
+  `DEVICE_CA_DIR` must be a folder that this uid owns, with mode `0700`.
 - `HEALTHCHECK` built in (`/app/rmx-server healthcheck` → `GET /health`).
 - Stops cleanly on SIGTERM (closes WebSockets, publishes MQTT `offline`).
 - Memory: about 15 MB at idle; a login briefly needs ~20 MB more (Argon2, one at
@@ -1685,6 +1827,8 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
 | `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectory `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
+| `DEVICE_CA_DIR` | no | `/device-ca` | the signing key of the mower certificates, the signing certificate and the revocation list. The app makes the files. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
+| `DEVICE_ROOT_CERT` | with `DEVICE_CA_DIR` | `/device-root/root.pem` | the public root certificate that must sign the key of the app |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the mowers to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`
@@ -1701,14 +1845,16 @@ needs no `basic_auth` in front of it:
 |---|---|---|
 | `/` and every path not listed below | public | the client (static files, `index.html` fallback); it shows the login form |
 | `/api/auth/login`, `/api/auth/logout` | public | login, logout |
+| `/api/mower-codes`, `/api/mower-codes/collect` | public | a mower without certificates asks for a code and collects |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
+| `/api/devices…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
 | other `/api/…` | public | 404 |
 | `/ws` | session | WebSocket (Caddy proxies upgrades by default) |
 
 **Proxy requirements:** pass on `Host`, `Origin` and `Cookie` unchanged (Caddy
-does by default) and set `X-Forwarded-For` (Caddy does; the login rate limit
-uses it). **First user:** see [Users](#users).
+does by default) and set `X-Forwarded-For` (Caddy does; the rate limits
+use it). **First user:** see [Users](#users).
 
 **MQTT devices** connect to the broker's public TLS listener (VPS:
 `mqtts://mqtt.rmx.lt:8883`, `use_username_as_clientid`), so a device's client

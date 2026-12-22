@@ -21,6 +21,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/apperr"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
 )
 
 // Limits of the history and events queries.
@@ -56,6 +57,8 @@ type Service struct {
 	ntrip *ntripSync
 	// certDir holds the certificates of the direct links (cert.go).
 	certDir string
+	// enroll gives mowers their certificates (enroll.go).
+	enroll enrolling
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }
@@ -70,6 +73,7 @@ func New(pool *db.Pool, push Pusher) *Service {
 	}
 	s.mon.init()
 	s.drv.init()
+	s.enroll.init()
 	return s
 }
 
@@ -78,17 +82,22 @@ func New(pool *db.Pool, push Pusher) *Service {
 func (s *Service) Connect(pub Publisher) { s.pub = pub }
 
 // Run sends again the commands that get no ack, keeps the monitor streams
-// alive, and returns when ctx ends. Commands that were open when the server
+// alive, renews the revocation list, and returns when ctx ends. Commands that were open when the server
 // last stopped are closed with an unknown outcome first.
 func (s *Service) Run(ctx context.Context) {
 	s.base.Store(&ctx)
 	s.recoverOpen(ctx)
+	s.maintainEnroll(ctx)
 	tick := time.NewTicker(tickInterval)
 	defer tick.Stop()
+	maintain := time.NewTicker(maintainEvery)
+	defer maintain.Stop()
 	for {
 		select {
 		case <-tick.C:
 			s.tick(ctx, s.now())
+		case <-maintain.C:
+			s.maintainEnroll(ctx)
 		case <-ctx.Done():
 			return
 		}
@@ -185,6 +194,9 @@ func (s *Service) ingestStatus(ctx context.Context, device core.DeviceID, payloa
 		return setStatus(ctx, tx, device, status, now)
 	})
 	if err == nil {
+		if status == StatusOnline && !mqtt.Retained(ctx) {
+			s.noteOnline(ctx, device)
+		}
 		s.changed(device, "status")
 	}
 	return err
@@ -216,6 +228,9 @@ func (s *Service) ingestState(ctx context.Context, device core.DeviceID, payload
 		}
 		s.changed(device, "state")
 		s.syncNTRIP(ctx, device, st)
+		if st.CertUntil != nil {
+			s.noteCertUntil(ctx, device, *st.CertUntil)
+		}
 	}
 	return err
 }
