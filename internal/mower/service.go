@@ -74,6 +74,7 @@ type Service struct {
 func New(pool *db.Pool, push Pusher) *Service {
 	s := &Service{pool: pool, push: push, now: func() time.Time { return time.Now().UTC() }}
 	s.cmds.open = map[string]*pending{}
+	s.cmds.last = map[core.DeviceID]chan struct{}{}
 	if pool != nil {
 		s.cmds.ledger = dbLedger{pool}
 	}
@@ -132,7 +133,7 @@ func (s *Service) send(msg any) {
 		return
 	}
 	switch m := msg.(type) {
-	case api.MsgDeviceChanged, api.MsgTelemetry, api.MsgCommand, api.MsgMonitor, api.MsgMonitorSamples:
+	case api.MsgDeviceChanged, api.MsgMowerState, api.MsgMowerEvent, api.MsgTelemetry, api.MsgCommand, api.MsgMonitor, api.MsgMonitorSamples:
 		s.push.Push(api.ServerMessage{V: m})
 	}
 }
@@ -253,6 +254,7 @@ func (s *Service) ingestState(ctx context.Context, device core.DeviceID, payload
 			s.changed(device, "boot")
 		}
 		s.changed(device, "state")
+		s.send(api.MsgMowerState{Device: string(device), State: json.RawMessage(payload)})
 		s.syncNTRIP(ctx, device, st)
 		s.syncGeometry(ctx, device, st)
 		if st.CertUntil != nil {
@@ -305,6 +307,7 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 		return bad(err)
 	}
 	now := s.now()
+	at := StoredTime(e.Time, now)
 	var fresh, restarted bool
 	err = db.InTx(ctx, s.pool, func(tx db.DBTX) error {
 		if err := touchDevice(ctx, tx, device, now); err != nil {
@@ -314,7 +317,7 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 		if restarted, err = noteBoot(ctx, tx, device, e.Boot, now); err != nil {
 			return err
 		}
-		fresh, err = saveEvent(ctx, tx, device, e, StoredTime(e.Time, now), now)
+		fresh, err = saveEvent(ctx, tx, device, e, at, now)
 		return err
 	})
 	if err != nil {
@@ -326,6 +329,9 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 	}
 	if fresh {
 		s.changed(device, "event")
+		s.send(api.MsgMowerEvent{Device: string(device), Event: api.DeviceEvent{
+			Boot: e.Boot, Seq: e.Seq, Time: at, Event: e.Name, Data: e.Data, ReceivedAt: now,
+		}})
 	} else {
 		slog.Debug("dropping an event already seen", "device", string(device), "boot", e.Boot, "seq", e.Seq)
 	}

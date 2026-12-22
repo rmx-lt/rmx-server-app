@@ -107,7 +107,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(core.WithSocket(context.Background()))
 	defer cancel()
 	defer conn.CloseNow()
 

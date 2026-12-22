@@ -252,6 +252,15 @@ func (m *mower) set(name, value string) error {
 	return nil
 }
 
+// now is what the mower does at this moment, for tests.
+func (m *mower) now() map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return map[string]any{
+		"mode": m.ap.mode, "control": m.ap.control, "left": m.ap.vl, "right": m.ap.vr, "blade": m.ap.blade,
+	}
+}
+
 // switchNames lists them for the help text.
 const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback old-firmware " +
 	"log log-flood drop-logs crash drop-chunks repeat-chunks cut-chunks damage-chunks"

@@ -36,6 +36,19 @@ export type Request =
     rate: boolean | null,
   }
   | {
+    "op": "command",
+    device: string,
+    cmd: string,
+    /**
+     * As in CommandRequest.
+     */
+    params: unknown | null,
+  }
+  | {
+    "op": "mower_link",
+    device: string,
+  }
+  | {
     "op": "drive",
     device: string,
     /**
@@ -46,6 +59,11 @@ export type Request =
      * Turn rate, rad/s; positive turns left.
      */
     w: number,
+    /**
+     * When the client made it, in ms on any steady clock of its own. The server
+     * drops a setpoint that needed much longer than the others.
+     */
+    at: number,
   }
   | {
     "op": "monitor_watch",
