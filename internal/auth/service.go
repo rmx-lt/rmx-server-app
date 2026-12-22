@@ -14,7 +14,7 @@
 //
 // Files: service.go (this), store.go (all SQL; owns the users and sessions
 // tables), http.go (routes, session middleware, Origin check), and the
-// password, token and rate-limit helpers.
+// password and token helpers.
 //
 // Why sessions in a cookie, and not basic auth or a token in JavaScript:
 //   - Basic auth has no logout, sends the password with every request, and iOS
@@ -38,6 +38,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/apperr"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/ratelimit"
 )
 
 const (
@@ -57,6 +58,34 @@ const (
 	hashQueueTimeout = 10 * time.Second
 )
 
+// Slows down password guessing.
+//
+// Failed logins are counted per username and per client IP. After a few free
+// failures, each further one makes the key wait before the next attempt,
+// doubling every time (1 s, 2 s, 4 s, ... up to 15 minutes). While a key
+// waits, logins for it get 429 without the password even being checked, so the
+// right password doesn't help an attacker who is guessing.
+//
+//   - Per username: stops guessing one account from many IPs.
+//   - Per IP: stops one IP from trying a few passwords on many usernames.
+//
+// A downside of per-username limits: an attacker can make the real user wait
+// too. The cap keeps that to minutes.
+var perUsername = ratelimit.Policy{
+	FreeFailures: 5,
+	FirstDelay:   time.Second,
+	MaxDelay:     15 * time.Minute,
+	ForgetAfter:  time.Hour,
+}
+
+// perIP is looser: several people can share one (mobile networks, NAT).
+var perIP = ratelimit.Policy{
+	FreeFailures: 20,
+	FirstDelay:   perUsername.FirstDelay,
+	MaxDelay:     perUsername.MaxDelay,
+	ForgetAfter:  perUsername.ForgetAfter,
+}
+
 // CurrentUser is the user behind a request (core.CurrentUser), put into the
 // request context by RequireSession.
 type CurrentUser = core.CurrentUser
@@ -66,8 +95,8 @@ type Service struct {
 	pool *db.Pool
 
 	mu         sync.Mutex // protects the limiters
-	byUsername *limiter
-	byIP       *limiter
+	byUsername *ratelimit.Backoff
+	byIP       *ratelimit.Backoff
 
 	hashing chan struct{}
 }
@@ -76,8 +105,8 @@ type Service struct {
 func New(pool *db.Pool) *Service {
 	return &Service{
 		pool:       pool,
-		byUsername: newLimiter(perUsername),
-		byIP:       newLimiter(perIP),
+		byUsername: ratelimit.NewBackoff(perUsername),
+		byIP:       ratelimit.NewBackoff(perIP),
 		hashing:    make(chan struct{}, parallelHashes),
 	}
 }
@@ -108,11 +137,11 @@ func (s *Service) Login(ctx context.Context, username, password string, ip netip
 	now := time.Now()
 	s.mu.Lock()
 	if ok {
-		s.byUsername.success(username)
-		s.byIP.success(ipKey)
+		s.byUsername.Success(username)
+		s.byIP.Success(ipKey)
 	} else {
-		s.byUsername.failure(username, now)
-		s.byIP.failure(ipKey, now)
+		s.byUsername.Failure(username, now)
+		s.byIP.Failure(ipKey, now)
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -143,15 +172,11 @@ func (s *Service) checkLimits(username, ipKey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	wait := max(s.byUsername.check(username, now), s.byIP.check(ipKey, now))
+	wait := max(s.byUsername.Check(username, now), s.byIP.Check(ipKey, now))
 	if wait <= 0 {
 		return nil
 	}
-	secs := int(wait.Seconds())
-	if time.Duration(secs)*time.Second < wait {
-		secs++
-	}
-	return apperr.TooManyRequests(max(secs, 1))
+	return apperr.TooManyRequests(ratelimit.Wait(wait))
 }
 
 // verify runs the slow Argon2 check, one at a time. Without a stored hash
