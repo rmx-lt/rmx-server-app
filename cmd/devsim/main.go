@@ -1,15 +1,15 @@
-// devsim: a simulated mower for local development, both boards of wiki
-// Mower-Protocol: the gateway (status, state, catalogue, telemetry, commands,
-// monitor, ota) and the autopilot (state machine, telemetry, events, live
-// driving, recording, follow, paths). It connects to the local broker
-// (compose.dev.yaml) as a device and talks to the local rmx-server.
+// devsim: a simulated mower for local development, the one device of wiki
+// Mower-Protocol: status, state machine, catalogue, telemetry, events,
+// commands, live driving, recording, paths, monitor and firmware update. It
+// connects to the local broker (compose.dev.yaml) and talks to the local
+// rmx-server.
 //
 //	go run ./cmd/devsim                        # device "mower-sim"
 //	go run ./cmd/devsim -name mower-02         # another one
 //	go run ./cmd/devsim -set fix=rtk_float     # start with a switch set
 //	go run ./cmd/devsim ctl fix none           # flip a switch of the running one
-//	go run ./cmd/devsim send -board autopilot manual_start
-//	go run ./cmd/devsim send -board autopilot follow 'points=[[54.687157,25.279652]]'
+//	go run ./cmd/devsim send manual_start
+//	go run ./cmd/devsim send follow 'points=[[54.687157,25.279652]]'
 //
 // Settings come from .env like the server's: MQTT_HOST, MQTT_PORT,
 // MQTT_TOPIC_PREFIX, TEST_DEVICE_PASSWORD (device login test-device) and
@@ -77,11 +77,10 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("devsim", flag.ContinueOnError)
 	name := fs.String("name", env("DEVSIM_NAME", "mower-sim"), "device name (MQTT client id and <name> in mower/<name>/...)")
-	gwVersion := fs.String("version", "0.0.0-sim", "firmware version the gateway reports")
-	apVersion := fs.String("autopilot-version", "0.0.0-sim", "firmware version the autopilot reports")
-	statePath := fs.String("state", "", "file for the boot counters and firmware (default .dev/devsim-<name>.json; \"-\" keeps them in memory)")
+	version := fs.String("version", "0.0.0-sim", "firmware version the mower reports")
+	statePath := fs.String("state", "", "file for the boot counter and firmware (default .dev/devsim-<name>.json; \"-\" keeps them in memory)")
 	control := fs.String("control", defaultControl, "address of the control endpoint for `devsim ctl` (empty: none)")
-	period := fs.Duration("gateway-period", 60*time.Second, "gateway telemetry period (the catalogue reports it)")
+	period := fs.Duration("usage-period", 60*time.Second, "telemetry period of the data usage and the signal (the catalogue reports it)")
 	var sets setFlags
 	fs.Var(&sets, "set", "start with a switch set, name=value (repeatable); switches: "+switchNames)
 	if fs.Parse(args) != nil {
@@ -94,7 +93,7 @@ func run(args []string) int {
 	case "-":
 		path = ""
 	}
-	cfg := config2(b, *name, *gwVersion, *apVersion, path, *period)
+	cfg := simConfig{prefix: b.prefix, name: *name, version: *version, statePath: path, usagePeriod: *period}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if err := simulate(ctx, b, cfg, *control, sets); err != nil {
@@ -102,10 +101,6 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
-}
-
-func config2(b broker, name, gw, ap, statePath string, period time.Duration) simConfig {
-	return simConfig{prefix: b.prefix, name: name, gwVersion: gw, apVersion: ap, statePath: statePath, gwPeriod: period}
 }
 
 type outMsg struct {
@@ -148,7 +143,7 @@ func simulate(ctx context.Context, b broker, cfg simConfig, controlAddr string, 
 			}
 			return min(time.Second<<min(attempt-1, 4), 15*time.Second)
 		},
-		WillMessage: &paho.WillMessage{Topic: base + "gateway/status", Payload: []byte("offline"), QoS: 1, Retain: true},
+		WillMessage: &paho.WillMessage{Topic: base + "status", Payload: []byte("offline"), QoS: 1, Retain: true},
 		OnConnectionUp: func(cm *autopaho.ConnectionManager, _ *paho.Connack) {
 			go func() {
 				sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -163,7 +158,7 @@ func simulate(ctx context.Context, b broker, cfg simConfig, controlAddr string, 
 				}
 				m.setMQTT(true)
 				slog.Info("online", "device", cfg.name, "broker", net.JoinHostPort(b.host, b.port),
-					"note", "state and catalogues follow once mower/status/server says online")
+					"note", "state and catalogue follow once mower/status/server says online")
 			}()
 		},
 		OnConnectError: func(err error) { slog.Warn("cannot connect (is compose.dev.yaml up?)", "error", err) },
@@ -212,7 +207,7 @@ loop:
 	// A clean disconnect doesn't send the will: say offline first.
 	octx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _ = cm.Publish(octx, &paho.Publish{Topic: base + "gateway/status", QoS: 1, Retain: true, Payload: []byte("offline")})
+	_, _ = cm.Publish(octx, &paho.Publish{Topic: base + "status", QoS: 1, Retain: true, Payload: []byte("offline")})
 	_ = cm.Disconnect(octx)
 	return nil
 }
@@ -275,14 +270,13 @@ func newRequestID() string { return fmt.Sprintf("dev-%d", time.Now().UnixNano()%
 func send(b broker, args []string) int {
 	fs := flag.NewFlagSet("devsim send", flag.ContinueOnError)
 	name := fs.String("name", env("DEVSIM_NAME", "mower-sim"), "device to send to")
-	board := fs.String("board", "gateway", "gateway or autopilot")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for an ack")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: devsim send [-name mower-sim] [-board gateway|autopilot] [-timeout 30s] <cmd> [key=value ...]")
+		fmt.Fprintln(fs.Output(), "usage: devsim send [-name mower-sim] [-timeout 30s] <cmd> [key=value ...]")
 		fmt.Fprintln(fs.Output(), "values are JSON when they parse as JSON (numbers, true, [[1,2]]), else text")
 		fs.PrintDefaults()
 	}
-	if fs.Parse(args) != nil || fs.NArg() < 1 || (*board != "gateway" && *board != "autopilot") {
+	if fs.Parse(args) != nil || fs.NArg() < 1 {
 		fs.Usage()
 		return 2
 	}
@@ -301,7 +295,7 @@ func send(b broker, args []string) int {
 		}
 	}
 	payload, _ := json.Marshal(cmd)
-	topic := func(suffix string) string { return b.prefix + "/" + *name + "/" + *board + "/" + suffix }
+	topic := func(suffix string) string { return b.prefix + "/" + *name + "/" + suffix }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

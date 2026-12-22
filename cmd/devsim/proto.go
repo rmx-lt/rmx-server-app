@@ -11,10 +11,10 @@ import (
 // Shared pieces of the simulated mower, written from wiki Mower-Protocol (the
 // contract): ids, time, the command envelope, acks and the 2-minute id memory.
 
-const protocolVersion = "0.1"
+const protocolVersion = "0.5"
 
 // sink takes one message to publish. topic is relative to <prefix>/<name>/
-// (for example "gateway/state"); it must not block.
+// (for example "state"); it must not block.
 type sink func(topic string, qos byte, retain bool, payload []byte)
 
 var idRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -67,7 +67,7 @@ func (e cmdEnv) has(key string) bool {
 	return ok && string(r) != "null"
 }
 
-// ack is a message on <board>/cmd/ack (§5).
+// ack is a message on cmd/ack (§5).
 type ack struct {
 	ID      string   `json:"id"`
 	Cmd     string   `json:"cmd"`
@@ -85,13 +85,13 @@ type memEntry struct {
 	at    time.Time
 }
 
-// receiver is what both boards share for commands: parsing, the checks of §5,
+// receiver takes commands: parsing, the checks of §5,
 // the memory of command ids and the acks.
 type receiver struct {
 	ttl      time.Duration
 	now      func() time.Time
 	clockSet func() bool
-	publish  func(payload []byte) // the board's cmd/ack topic
+	publish  func(payload []byte) // the cmd/ack topic
 	dropAcks *atomic.Int64        // switch: acks that are not sent
 	mem      map[string]*memEntry
 	onDrop   func(a ack)
@@ -114,7 +114,7 @@ func (r *receiver) prune() {
 }
 
 // accept parses a command and runs the checks every command gets. ok is true
-// when the board should execute env; otherwise the ack (a refusal, or the
+// when the mower should execute env; otherwise the ack (a refusal, or the
 // remembered one for a repeated id) has been sent.
 func (r *receiver) accept(payload []byte) (env cmdEnv, ok bool) {
 	r.prune()

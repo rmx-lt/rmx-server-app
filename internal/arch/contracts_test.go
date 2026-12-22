@@ -18,7 +18,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/config"
 	"github.com/rmx-lt/rmx-server-app/internal/mower"
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
@@ -30,7 +29,7 @@ import (
 type contract struct {
 	tables  []string // the tables it creates and queries
 	api     []string // its files in internal/api, besides sharedAPI
-	mqttIn  []string // the suffixes and trees ("gateway/#") it registers, below <prefix>/<device>/
+	mqttIn  []string // the suffixes ("metrics/#" too) it registers, below <prefix>/<device>/
 	mqttOut []string // the suffixes it publishes on
 }
 
@@ -45,15 +44,15 @@ var contracts = map[string]contract{
 		api:    []string{"planning.go"},
 	},
 	"mower": {
-		tables:  []string{"devices", "board_state", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent"},
+		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent"},
 		api:     []string{"mower.go", "command.go"},
-		mqttIn:  []string{"gateway/#", "autopilot/#"},
-		mqttOut: []string{"gateway/cmd", "autopilot/cmd", "autopilot/drive"},
+		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"},
+		mqttOut: []string{"cmd", "drive"},
 	},
 	"transfer": {
 		tables:  []string{"paths"},
-		mqttIn:  []string{"gateway/fw/req", "autopilot/fw/req", "autopilot/path/req"},
-		mqttOut: []string{"gateway/fw/chunk", "gateway/fw/res", "autopilot/fw/chunk", "autopilot/fw/res", "autopilot/path/chunk", "autopilot/path/res"},
+		mqttIn:  []string{"fw/req", "path/req"},
+		mqttOut: []string{"fw/chunk", "fw/res", "path/chunk", "path/res"},
 	},
 }
 
@@ -62,11 +61,11 @@ var contracts = map[string]contract{
 var sharedAPI = []string{"api.go", "app.go", "union.go", "ws.go"}
 
 // links are the declared ties between two domains. A link allows a foreign
-// key between their tables, one's topics inside the other's trees, and an
+// key between their tables, one's topics below the other's "/#", and an
 // integration test file that covers both ("a+b").
 var links = []struct{ a, b, why string }{
 	{"planning", "auth", "maps and user_settings reference users"},
-	{"transfer", "mower", "the chunk transfer topics sit inside mower's gateway/# and autopilot/# trees"},
+	{"transfer", "mower", "mower's ota and path_start name files that transfer serves"},
 }
 
 func linked(a, b string) bool {
@@ -89,7 +88,7 @@ var mqttRegister = map[string]func(*mqtt.Client){
 // hand; TestPublishSuffixesComeFromMQTTGo keeps every builder in that one file.
 var mqttPublished = map[string]func() []string{
 	"mower": func() []string {
-		return []string{mower.CommandTopic(api.BoardGateway), mower.CommandTopic(api.BoardAutopilot), mower.DriveTopic}
+		return []string{mower.CommandTopic, mower.DriveTopic}
 	},
 	"transfer": func() []string {
 		var out []string
@@ -327,11 +326,11 @@ func TestMQTTTopics(t *testing.T) {
 			outOwner[s] = d
 		}
 	}
-	// A suffix inside another domain's tree needs a link.
+	// A suffix below another domain's "/#" needs a link.
 	for s, d := range inOwner {
 		root, _, _ := strings.Cut(s, "/")
 		if o, ok := inOwner[root+"/#"]; ok && o != d && !linked(d, o) {
-			t.Errorf("MQTT %s (%s) sits in %s's tree %s/#, and they have no declared link", s, d, o, root)
+			t.Errorf("MQTT %s (%s) sits below %s's %s/#, and they have no declared link", s, d, o, root)
 		}
 	}
 	// A domain that imports mqtt must be registered here, or its topics go unchecked.
@@ -462,7 +461,7 @@ func TestContractCheckerRefuses(t *testing.T) {
 			t.Errorf("validLabel(%q) = %v, want ok=%v", c.label, err, c.ok)
 		}
 	}
-	if !builtIn(&ast.Ident{Name: "DriveTopic"}, map[string]bool{"DriveTopic": true}) || builtIn(&ast.BasicLit{Kind: token.STRING, Value: `"autopilot/drive"`}, nil) {
+	if !builtIn(&ast.Ident{Name: "DriveTopic"}, map[string]bool{"DriveTopic": true}) || builtIn(&ast.BasicLit{Kind: token.STRING, Value: `"drive"`}, nil) {
 		t.Error("builtIn accepts a literal or refuses a declared name")
 	}
 	if m := sqlTable.FindAllStringSubmatch("SELECT x FROM users u JOIN maps m ON true", -1); len(m) != 2 || m[0][1] != "users" || m[1][1] != "maps" {

@@ -5,8 +5,8 @@ import (
 	"regexp"
 )
 
-// Firmware update (wiki Mower-Protocol §6.5), the same on both boards: parse
-// the command, download over the board's fw topics, check the image.
+// Firmware update (wiki Mower-Protocol §6): parse
+// the command, download over the fw topics, check the image.
 
 var fwFileName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
@@ -41,7 +41,7 @@ func parseOTA(env cmdEnv, running string) (p otaParams, code, msg string) {
 	return p, "", ""
 }
 
-// verifyImage is what the board checks after the download. The simulator has
+// verifyImage is what the mower checks after the download. The simulator has
 // no signature check; an ESP-IDF image carries its version, any other test
 // file is accepted.
 func verifyImage(p otaParams, image []byte) (code, msg string) {

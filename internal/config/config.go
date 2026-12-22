@@ -32,19 +32,19 @@ type Config struct {
 	// in local development, where the Bun dev server serves the client instead.
 	StaticDir string
 	// FirmwareDir is FIRMWARE_DIR: the firmware images served to the boards
-	// over MQTT, in the subdirectories "gateway" and "autopilot". Empty means
+	// over MQTT, in the subdirectory "autopilot". Empty means
 	// no firmware is served.
 	FirmwareDir string
 	// DirectCertDir is DIRECT_CERT_DIR: the certificates of the mowers' direct
 	// links, as <mower>/fullchain.pem and <mower>/privkey.pem. Empty means the
 	// app brings the mowers no new certificates.
 	DirectCertDir string
-	// NTRIP is the correction caster the gateways use (NTRIP_* variables).
+	// NTRIP is the correction caster the mowers use (NTRIP_* variables).
 	// The zero value means none is configured.
 	NTRIP NTRIP
 }
 
-// NTRIP holds the caster settings the server sends to every gateway with
+// NTRIP holds the caster settings the server sends to every mower with
 // ntrip_set (wiki Mower-Protocol §13). The password is a secret: it is read
 // only from the environment, never logged, never returned by the API.
 type NTRIP struct {

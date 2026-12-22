@@ -14,11 +14,11 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 )
 
-// Metric catalogues: wiki Mower-Protocol §16.1 to §16.4. A board publishes an
+// Metric catalogues: wiki Mower-Protocol §16.1 to §16.4. A mower publishes an
 // index (revision and part names) and one message per part; the server uses
 // a catalogue only when it holds the index and every part it lists, all at
 // the index's revision. Nothing here knows what a mower measures: it checks
-// the shape of what the board sends and keeps it.
+// the shape of what the mower sends and keeps it.
 
 // IndexPart is the name of the catalogue part that lists the others.
 const IndexPart = "index"
@@ -228,8 +228,8 @@ func parseMetric(b json.RawMessage) (api.CatalogueMetric, error) {
 // holds. It is complete only when every listed part is present with the
 // index's revision; otherwise missing names the parts still needed (a part of
 // another revision counts as missing).
-func Assemble(board api.Board, idx Index, parts map[string]Part) (cat api.BoardCatalogue, missing []string) {
-	cat = api.BoardCatalogue{Board: board, Parts: []api.CataloguePart{}, MissingParts: []string{}}
+func Assemble(idx Index, parts map[string]Part) (cat api.Catalogue, missing []string) {
+	cat = api.Catalogue{Parts: []api.CataloguePart{}, MissingParts: []string{}}
 	for _, name := range idx.Parts {
 		p, ok := parts[name]
 		if !ok || p.Revision != idx.Revision {
@@ -239,7 +239,7 @@ func Assemble(board api.Board, idx Index, parts map[string]Part) (cat api.BoardC
 		cat.Parts = append(cat.Parts, api.CataloguePart{Name: name, Label: p.Label, Metrics: p.Metrics})
 	}
 	if len(missing) > 0 {
-		return api.BoardCatalogue{}, missing
+		return api.Catalogue{}, missing
 	}
 	rev := idx.Revision
 	cat.Revision = &rev
@@ -306,26 +306,17 @@ var Keys = []KeySpec{
 	{Key: "signal.strength", Type: "number"},
 }
 
-// ResolveKeys resolves every key of §16.4 against the catalogues in use, one
-// per board (nil or absent: no catalogue in use). A key that no metric links,
-// or that more than one links, counts as not linked (§16.4). The metric that
-// links a key must have the key's type, and an enum key's values must be the
-// metric's values in the same order; otherwise the key is "wrong_type".
-func ResolveKeys(cats ...*api.BoardCatalogue) []api.KeyStatus {
-	type link struct {
-		board  api.Board
-		metric api.CatalogueMetric
-	}
-	links := map[string][]link{}
-	for _, c := range cats {
-		if c == nil {
-			continue
-		}
-		for _, p := range c.Parts {
-			for _, m := range p.Metrics {
-				if m.Key != nil {
-					links[*m.Key] = append(links[*m.Key], link{c.Board, m})
-				}
+// ResolveKeys resolves every key of §16.4 against the catalogue in use (an
+// empty one when there is none). A key that no metric links, or that more than
+// one links, counts as not linked (§16.4). The metric that links a key must
+// have the key's type, and an enum key's values must be the metric's values in
+// the same order; otherwise the key is "wrong_type".
+func ResolveKeys(cat api.Catalogue) []api.KeyStatus {
+	links := map[string][]api.CatalogueMetric{}
+	for _, p := range cat.Parts {
+		for _, m := range p.Metrics {
+			if m.Key != nil {
+				links[*m.Key] = append(links[*m.Key], m)
 			}
 		}
 	}
@@ -333,18 +324,17 @@ func ResolveKeys(cats ...*api.BoardCatalogue) []api.KeyStatus {
 	for _, spec := range Keys {
 		st := api.KeyStatus{Key: spec.Key, Type: spec.Type, State: api.KeyMissing, Candidates: []string{}}
 		l := links[spec.Key]
-		for _, x := range l {
-			st.Candidates = append(st.Candidates, string(x.board)+":"+x.metric.Name)
+		for _, m := range l {
+			st.Candidates = append(st.Candidates, m.Name)
 		}
 		switch {
 		case len(l) == 0:
 		case len(l) > 1:
 			st.State = api.KeyDuplicate
 		default:
-			b, name := l[0].board, l[0].metric.Name
-			st.Board, st.Metric = &b, &name
+			st.Metric = &l[0].Name
 			st.State = api.KeyLinked
-			if l[0].metric.Type != spec.Type || (spec.Type == "enum" && !slices.Equal(l[0].metric.Values, spec.Values)) {
+			if l[0].Type != spec.Type || (spec.Type == "enum" && !slices.Equal(l[0].Values, spec.Values)) {
 				st.State = api.KeyWrongType
 			}
 		}

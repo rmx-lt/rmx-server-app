@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// The board side of chunk transfer (wiki Mower-Protocol §12): one request open
+// The mower side of chunk transfer (wiki Mower-Protocol §12): one request open
 // per topic set, a binary chunk or a JSON error as the answer, a new request
 // after 10 s without one, five retries in a row.
 
@@ -68,9 +68,9 @@ type dlError struct{ kind, message string }
 func (e *dlError) Error() string { return e.kind + ": " + e.message }
 
 // downloader is one download over one topic set. It is a state machine the
-// board drives with inbound messages and tick, so it needs no goroutines.
+// mower drives with inbound messages and tick, so it needs no goroutines.
 type downloader struct {
-	publish func(payload []byte) // on <board>/<set>/req
+	publish func(payload []byte) // on <set>/req
 	timeout time.Duration
 	prefix  string // request id prefix, unique per boot
 

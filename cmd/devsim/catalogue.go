@@ -70,7 +70,7 @@ type catPart struct {
 
 var groupLabels = map[string]string{
 	"position": "Position", "gnss": "GNSS", "path": "Path", "battery": "Battery", "drive": "Drive",
-	"blade": "Blade", "system": "System", "link": "Board link", "signal": "Signal", "usage": "Data usage",
+	"blade": "Blade", "system": "System", "signal": "Signal", "usage": "Data usage",
 }
 
 // buildCatalogue groups the metrics by the first part of their name and splits
@@ -146,16 +146,17 @@ func lookupDef(defs []metricDef, name string) (metricDef, bool) {
 var (
 	fixNames   = []string{"none", "single", "dgps", "rtk_float", "rtk_fixed"}
 	monRates   = []int{10, 20, 50, 100}
-	gwMonRates = []int{1, 2, 5, 10}
+	usageRates = []int{1, 2, 5, 10}
 	posRates   = []int{10}
 	noRates    []int
 )
 
-// autopilotDefs is the autopilot's catalogue (§16.5).
-func autopilotDefs() []metricDef {
+// metricDefs is the mower's catalogue (§16.5); period is the telemetry period in
+// seconds of the data usage and the signal (60 in the contract).
+func metricDefs(period float64) []metricDef {
 	return []metricDef{
-		def("position.lat", "Latitude", "Latitude of the antenna.", "degrees", 1, posRates, false).key("position.lat").dec(8),
-		def("position.lon", "Longitude", "Longitude of the antenna.", "degrees", 1, posRates, false).key("position.lon").dec(8),
+		def("position.lat", "Latitude", "Latitude of the middle of the drive axle.", "degrees", 1, posRates, false).key("position.lat").dec(8),
+		def("position.lon", "Longitude", "Longitude of the middle of the drive axle.", "degrees", 1, posRates, false).key("position.lon").dec(8),
 		def("position.heading", "Heading", "Direction of travel, clockwise from north; unknown while standing still.", "degrees", 1, posRates, false).key("position.heading").rng(0, 360).dec(1),
 		def("position.alt", "Altitude", "Height above the ellipsoid.", "m", 1, posRates, true).dec(2),
 		def("position.speed", "Ground speed", "Speed over ground.", "m/s", 1, posRates, true).rng(0, 1).dec(2),
@@ -186,31 +187,12 @@ func autopilotDefs() []metricDef {
 		def("system.memory.pct", "Memory used", "Share of the internal memory in use.", "%", 10, posRates, true).rng(0, 100).dec(0),
 		def("system.nvs.pct", "Settings area used", "Share of the settings flash in use.", "%", 10, noRates, true).rng(0, 100).dec(0),
 		def("system.temperature", "Chip temperature", "Temperature of the chip.", "°C", 10, posRates, true).warnHigh(85).dec(1),
-		def("link.crc_errors", "Link CRC errors", "Frames dropped for a bad CRC since boot.", "frames", 10, noRates, true).counter().dec(0),
-		def("link.dropped", "Link frames dropped", "Frames dropped after retries since boot.", "frames", 10, noRates, true).counter().dec(0),
-	}
-}
-
-// gatewayDefs is the gateway's catalogue (§16.5); period is the telemetry
-// period in seconds of the slow metrics (60 in the contract).
-func gatewayDefs(period float64) []metricDef {
-	return []metricDef{
 		def("signal.rssi", "Signal strength", "Received signal strength of the mobile network.", "dBm", period, noRates, true).key("signal.strength").rng(-113, -51).warnLow(-95).dec(0),
-		def("usage.total.up", "Data sent", "Bytes sent over the mobile connection since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("usage.total.down", "Data received", "Bytes received over the mobile connection since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("usage.ntrip.up", "NTRIP sent", "Bytes sent to the correction caster since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("usage.ntrip.down", "NTRIP received", "Bytes of corrections received since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("usage.mqtt.up.*", "MQTT sent, by topic", "Bytes sent on one MQTT topic since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("usage.mqtt.down.*", "MQTT received, by topic", "Bytes received on one MQTT topic since boot.", "B", period, gwMonRates, true).counter().dec(0),
-		def("link.crc_errors", "Link CRC errors", "Frames dropped for a bad CRC since boot.", "frames", period, noRates, true).counter().dec(0),
-		def("link.dropped", "Link frames dropped", "Frames dropped after retries since boot.", "frames", period, noRates, true).counter().dec(0),
-		def("system.cpu", "CPU load", "Processor load.", "%", period, gwMonRates, true).rng(0, 100).warnHigh(90).dec(0),
-		def("system.core0", "CPU load, core 0", "Load of the first core.", "%", period, gwMonRates, true).rng(0, 100).dec(0),
-		def("system.core1", "CPU load, core 1", "Load of the second core.", "%", period, gwMonRates, true).rng(0, 100).dec(0),
-		def("system.memory.free", "Memory free", "Free internal memory.", "B", period, gwMonRates, true).dec(0),
-		def("system.memory.min_free", "Memory low-water mark", "Least free memory since boot.", "B", period, gwMonRates, true).dec(0),
-		def("system.memory.largest", "Largest free block", "Largest free internal block.", "B", period, gwMonRates, true).dec(0),
-		def("system.memory.pct", "Memory used", "Share of the internal memory in use.", "%", period, gwMonRates, true).rng(0, 100).dec(0),
-		def("system.nvs.pct", "Settings area used", "Share of the settings flash in use.", "%", period, noRates, true).rng(0, 100).dec(0),
+		def("usage.total.up", "Data sent", "Bytes sent over the mobile connection since boot.", "B", period, usageRates, true).counter().dec(0),
+		def("usage.total.down", "Data received", "Bytes received over the mobile connection since boot.", "B", period, usageRates, true).counter().dec(0),
+		def("usage.ntrip.up", "NTRIP sent", "Bytes sent to the correction caster since boot.", "B", period, usageRates, true).counter().dec(0),
+		def("usage.ntrip.down", "NTRIP received", "Bytes of corrections received since boot.", "B", period, usageRates, true).counter().dec(0),
+		def("usage.mqtt.up.*", "MQTT sent, by topic", "Bytes sent on one MQTT topic since boot.", "B", period, usageRates, true).counter().dec(0),
+		def("usage.mqtt.down.*", "MQTT received, by topic", "Bytes received on one MQTT topic since boot.", "B", period, usageRates, true).counter().dec(0),
 	}
 }
