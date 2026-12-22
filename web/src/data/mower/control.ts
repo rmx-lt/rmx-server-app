@@ -44,6 +44,8 @@ function explain(err: CommandError, otherSide: string): string {
             return `${otherSide} controls the mower. Press Stop to take over.`;
         case "wrong_mode":
             return "The mower can't do this in its current mode.";
+        case "unknown_cmd":
+            return "The firmware of the mower is too old for this.";
         default:
             return `The mower refused: ${err.message || err.code}`;
     }

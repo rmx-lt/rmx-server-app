@@ -26,7 +26,7 @@ import (
 // commands. A command gets an id, is published on cmd, and is sent
 // again with the same id when no ack comes within 5 s, up to 3 times; after
 // that the outcome is unknown. A new boot value of the mower fails every open
-// command of it. The mower answers with one final ack, and first with
+// command of it, except an update, which restarts the mower itself. The mower answers with one final ack, and first with
 // "accepted" when the command is long-running.
 
 const (
@@ -34,11 +34,17 @@ const (
 	AckTimeout = 5 * time.Second
 	// MaxResends is how often a command is sent again (§5).
 	MaxResends = 3
+	// updateWait is how long an update may take to report after a restart of the
+	// mower. Without a limit, an update that the restart ended stays open for ever.
+	updateWait = 10 * time.Minute
 	// maxExpiresIn is the longest expires_in the API takes, in seconds.
 	maxExpiresIn = 3600
 	// tickInterval is how often the open commands and the monitor streams are looked at.
 	tickInterval = 250 * time.Millisecond
 )
+
+// errUnknownCmd is the mower's answer when its firmware is older than the command (§2).
+const errUnknownCmd = "unknown_cmd"
 
 // Error codes the server itself puts on a command; the mower's are in §5.
 const (
@@ -159,7 +165,9 @@ func applyAck(c api.Command, a Ack, now time.Time) (api.Command, bool) {
 		code = "failed"
 	}
 	c.Error = &code
-	if a.Message != "" {
+	if code == errUnknownCmd {
+		c.Message = strp("The firmware of the mower does not know the command " + c.Cmd + ". A newer firmware can bring it")
+	} else if a.Message != "" {
 		c.Message = strp(a.Message)
 	}
 	return c, true
@@ -224,6 +232,8 @@ type pending struct {
 	nextAt time.Time
 	// accepted stops the resends: the mower has it.
 	accepted bool
+	// failAt is when an update is given up after a restart of the mower; zero before one.
+	failAt time.Time
 	// persist: the command is in the ledger. Monitor keep-alives are not.
 	persist bool
 	// hook is told about every ack that changes the command, and with a
@@ -336,9 +346,14 @@ func (s *Service) transmit(p *pending) {
 // with the same id, up to 3 times; after the last resend and another 5 s its
 // outcome is unknown. It also runs the monitor keep-alives.
 func (s *Service) tick(ctx context.Context, now time.Time) {
-	var resend, lost []*pending
+	var resend, lost, restarted []*pending
 	s.cmds.mu.Lock()
 	for id, p := range s.cmds.open {
+		if !p.failAt.IsZero() && now.After(p.failAt) {
+			delete(s.cmds.open, id)
+			restarted = append(restarted, p)
+			continue
+		}
 		if p.accepted || now.Before(p.nextAt) {
 			continue
 		}
@@ -375,6 +390,9 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 	for _, p := range lost {
 		slog.Warn("a command got no ack", "device", string(p.device), "cmd", p.cmd, "id", p.id)
 		s.finishLost(ctx, p, now)
+	}
+	for _, p := range restarted {
+		s.failRestarted(ctx, p.id, now)
 	}
 	s.monitorTick(ctx, now)
 }
@@ -443,13 +461,20 @@ func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, payload [
 	return nil
 }
 
-// mowerRestarted fails every open command of a mower whose boot value changed (§5).
+// mowerRestarted fails every open command of a mower whose boot value changed
+// (§5). An update stays open: its final ack comes after the restart (§6).
 func (s *Service) mowerRestarted(ctx context.Context, device core.DeviceID) {
 	now := s.now()
 	var gone []*pending
+	updates := map[string]bool{}
 	s.cmds.mu.Lock()
 	for id, p := range s.cmds.open {
-		if p.device == device {
+		switch {
+		case p.device != device:
+		case p.cmd == "ota":
+			p.accepted, p.failAt = true, now.Add(updateWait) // it had it: no resends
+			updates[id] = true
+		default:
 			delete(s.cmds.open, id)
 			gone = append(gone, p)
 		}
@@ -461,18 +486,24 @@ func (s *Service) mowerRestarted(ctx context.Context, device core.DeviceID) {
 		slog.Error("listing the open commands failed", "device", string(device), "error", err)
 	}
 	for _, id := range ids {
-		c, changed, err := s.cmds.ledger.update(ctx, id, func(c api.Command) (api.Command, bool) { return markMowerRestarted(c, now) })
-		switch {
-		case err != nil:
-			slog.Error("failing an open command failed", "id", id, "error", err)
-		case changed:
-			s.send(api.MsgCommand{Command: c})
+		if !updates[id] {
+			s.failRestarted(ctx, id, now)
 		}
 	}
 	for _, p := range gone {
 		if p.hook != nil {
 			p.hook(Ack{ID: p.id, Cmd: p.cmd, State: "failed", Error: errMowerRestarted, Message: "the mower restarted"})
 		}
+	}
+}
+
+func (s *Service) failRestarted(ctx context.Context, id string, now time.Time) {
+	c, changed, err := s.cmds.ledger.update(ctx, id, func(c api.Command) (api.Command, bool) { return markMowerRestarted(c, now) })
+	switch {
+	case err != nil:
+		slog.Error("failing an open command failed", "id", id, "error", err)
+	case changed:
+		s.send(api.MsgCommand{Command: c})
 	}
 }
 
@@ -515,12 +546,14 @@ const (
 	pType                  // a segment type (§11)
 	pRPM                   // a number from 0 to maxRPM (§7.1)
 	pLimits                // speed limits (§8): one or more of limitNames, each a number of 0 or above or null
+	pLogLevel              // a log level (§19.2)
+	pSeconds               // a whole number from 1 to maxLogSeconds (§19.2)
 )
 
 // commandSpecs lists the commands a user may send (§8) and their
 // parameters. Left out: monitor_start and monitor_stop (the monitor sends
 // them), ntrip_set and ntrip_clear (the server sends them when its settings
-// change).
+// change), and cert (only over the direct link, §5.1).
 var commandSpecs = map[string][]param{
 	"stop":         nil,
 	"manual_start": nil,
@@ -542,7 +575,14 @@ var commandSpecs = map[string][]param{
 	"ota": {
 		{"version", pString, true}, {"file", pFile, false}, {"size", pCount, false},
 	},
-	"restart": nil,
+	"restart":  nil,
+	"geometry": nil,
+	// The condition of the mower (§8.1).
+	"status":    nil,
+	"tasks":     nil,
+	"memory":    nil,
+	"network":   nil,
+	"log_level": {{"level", pLogLevel, true}, {"seconds", pSeconds, false}},
 }
 
 var (
@@ -551,10 +591,11 @@ var (
 	sha256RE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// segmentTypes are the path segment types (§11); limitNames the speed limits (§7.1).
+// segmentTypes are the path segment types (§11); limitNames the speed limits (§7.1); logLevels the log levels (§19.2).
 var (
 	segmentTypes = []string{"transit", "edge", "fill"}
 	limitNames   = []string{"max", "transit", "edge", "fill", "manual"}
+	logLevels    = []string{"error", "warning", "info", "debug"}
 )
 
 const (
@@ -562,6 +603,8 @@ const (
 	maxPoints = 100
 	// maxRPM is the highest blade speed (§8).
 	maxRPM = 3000
+	// maxLogSeconds is how long a log level can hold (§19.2).
+	maxLogSeconds = 3600
 )
 
 // ParseCommandParams checks the parameters of a command a user asked for and
@@ -575,6 +618,8 @@ func ParseCommandParams(cmd string, raw *json.RawMessage) (map[string]json.RawMe
 			return nil, apperr.BadRequest("%s is sent by the monitor: use the monitor_watch request on the WebSocket", cmd)
 		case "ntrip_set", "ntrip_clear":
 			return nil, apperr.BadRequest("%s is sent by the server when its NTRIP settings change", cmd)
+		case "cert":
+			return nil, apperr.BadRequest("cert works only over the Wi-Fi of the mower: the app sends it there")
 		}
 		return nil, apperr.BadRequest("%q is not a command", truncate(cmd, 40))
 	}
@@ -663,6 +708,15 @@ func checkParam(p param, v json.RawMessage) (json.RawMessage, error) {
 		var t string
 		if err := json.Unmarshal(v, &t); err != nil || !slices.Contains(segmentTypes, t) {
 			return nil, fmt.Errorf("must be one of %s", strings.Join(segmentTypes, ", "))
+		}
+	case pLogLevel:
+		var l string
+		if err := json.Unmarshal(v, &l); err != nil || !slices.Contains(logLevels, l) {
+			return nil, fmt.Errorf("must be one of %s", strings.Join(logLevels, ", "))
+		}
+	case pSeconds:
+		if n, err := strconv.ParseUint(string(v), 10, 32); err != nil || n < 1 || n > maxLogSeconds {
+			return nil, fmt.Errorf("must be a whole number from 1 to %d", maxLogSeconds)
 		}
 	case pLimits:
 		var m map[string]json.RawMessage

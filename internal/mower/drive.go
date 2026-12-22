@@ -33,12 +33,12 @@ type driveState struct {
 	v, w    float64
 	last    time.Time
 	running bool
+	seq     int64 // of this mower: it grows by one per setpoint (§9)
 }
 
 type driving struct {
 	mu   sync.Mutex
 	devs map[core.DeviceID]*driveState
-	seq  int64
 }
 
 func (d *driving) init() { d.devs = map[core.DeviceID]*driveState{} }
@@ -63,8 +63,8 @@ func (d *driving) step(device core.DeviceID, now time.Time) (Setpoint, bool) {
 		}
 		return Setpoint{}, false
 	}
-	d.seq++
-	return Setpoint{Seq: d.seq, Time: float64(now.UnixMilli()) / 1000, V: st.v, W: st.w}, true
+	st.seq++
+	return Setpoint{Seq: st.seq, Time: float64(now.UnixMilli()) / 1000, V: st.v, W: st.w}, true
 }
 
 // Drive takes the browser's setpoint. It starts the publishing loop of the

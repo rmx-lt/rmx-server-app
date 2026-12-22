@@ -28,6 +28,8 @@ func cmdParams(r *rig, cmd string) []string {
 		return []string{`"session":"m-1","metrics":["battery.v"],"rate":10`}
 	case "ntrip_set":
 		return []string{ntripParams}
+	case "log_level":
+		return []string{`"level":"info"`}
 	case "ota":
 		return []string{`"version":"9.9.9"`}
 	}
@@ -79,6 +81,12 @@ func TestStateMachineTable(t *testing.T) {
 		"restart":       {"idle", "fault"},
 		"ntrip_set":     any5,
 		"ntrip_clear":   any5,
+		"geometry":      any5,
+		"status":        any5,
+		"tasks":         any5,
+		"memory":        any5,
+		"network":       any5,
+		"log_level":     any5,
 	}
 	for cmd, modes := range allowed {
 		for _, mode := range any5 {

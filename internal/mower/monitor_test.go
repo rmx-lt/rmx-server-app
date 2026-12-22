@@ -28,10 +28,11 @@ func TestDriveSetpoints(t *testing.T) {
 	if b.Seq != a.Seq+1 {
 		t.Fatalf("seq %d then %d: it grows by one per setpoint", a.Seq, b.Seq)
 	}
-	// Another device shares no state but the counter, which only has to grow.
+	// Another mower between them has its own counter.
 	d.devs["m2"] = &driveState{last: t0, running: true}
-	if c, _ := d.step("m2", t0); c.Seq != b.Seq+1 {
-		t.Fatalf("seq %d", c.Seq)
+	d.step("m2", t0)
+	if c, _ := d.step("m1", t0.Add(200*time.Millisecond)); c.Seq != b.Seq+1 {
+		t.Fatalf("seq %d after %d, with another mower between them", c.Seq, b.Seq)
 	}
 	// The browser went quiet: the server falls silent, and the loop ends.
 	if _, ok := d.step("m1", t0.Add(driveFresh+time.Millisecond)); ok {

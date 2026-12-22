@@ -44,7 +44,7 @@ func (a *autopilot) updateReach(now time.Time) {
 	if r == a.online {
 		return
 	}
-	a.online = r
+	a.online, a.onlineAt = r, now
 	switch {
 	case r:
 		a.clockSet = true
@@ -139,18 +139,19 @@ func (a *autopilot) inbound(topic string, payload []byte, now time.Time) {
 
 // ---- corrections ------------------------------------------------------------------
 
-func (a *autopilot) cmdNTRIPSet(env cmdEnv) {
+func (a *autopilot) cmdNTRIPSet(env cmdEnv) (func(), string) {
 	host, ok1 := env.str("host")
 	port, ok2 := env.num("port")
 	_, ok3 := env.str("mountpoint")
 	_, ok4 := env.str("user")
 	_, ok5 := env.str("password")
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || host == "" || port < 1 || port > 65535 || port != math.Trunc(port) {
-		a.recv.fail(env, "bad_request", "ntrip_set needs host, port (1-65535), mountpoint, user and password")
-		return
+		return nil, "ntrip_set needs host, port (1-65535), mountpoint, user and password"
 	}
-	a.setNTRIP(true)
-	a.recv.done(env, nil)
+	return func() {
+		a.setNTRIP(true)
+		a.recv.done(env, nil)
+	}, ""
 }
 
 // setNTRIP keeps only that settings are stored: the simulator does not connect
@@ -208,9 +209,6 @@ func (a *autopilot) usageValue(name string) any {
 }
 
 // ---- the direct link --------------------------------------------------------------
-
-// bothSides are the commands that work whoever is in control (§17.4).
-var bothSides = []string{"stop", "clear_fault", "speed_limit"}
 
 // phoneTakes is a phone that sends manual_start over the direct link. The
 // simulator has no direct link itself, only its effect on the server's side.

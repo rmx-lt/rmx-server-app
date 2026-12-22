@@ -14,6 +14,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +31,19 @@ import (
 // startDevsim builds devsim and runs it against the app's broker under a new
 // device name; it returns the name once the simulated mower's state is in.
 func startDevsim(t *testing.T, app *testApp) string {
+	name, _ := startDevsimSwitches(t, app)
+	return name
+}
+
+// startDevsimSwitches is startDevsim with a function that flips a switch of the simulated mower.
+func startDevsimSwitches(t *testing.T, app *testApp) (name string, set func(name, value string)) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := ln.Addr().String()
+	_ = ln.Close()
 	bin := filepath.Join(t.TempDir(), "devsim")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
@@ -35,9 +51,9 @@ func startDevsim(t *testing.T, app *testApp) string {
 	if out, err := exec.Command("go", "build", "-o", bin, "github.com/rmx-lt/rmx-server-app/cmd/devsim").CombinedOutput(); err != nil {
 		t.Fatalf("building devsim: %v\n%s", err, out)
 	}
-	name := "it-" + randomHex(4)
+	name = "it-" + randomHex(4)
 	ctx, stop := context.WithCancel(context.Background())
-	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", "", "-usage-period", "2s")
+	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", control, "-usage-period", "2s")
 	sim.Env = append(os.Environ(), "MQTT_TOPIC_PREFIX="+app.prefix)
 	sim.Stdout, sim.Stderr = os.Stderr, os.Stderr
 	if err := sim.Start(); err != nil {
@@ -45,7 +61,20 @@ func startDevsim(t *testing.T, app *testApp) string {
 	}
 	t.Cleanup(func() { stop(); _ = sim.Wait() })
 	app.waitDevice(name, "the simulated mower's state", func(d api.DeviceDetail) bool { return hasState(d.State) })
-	return name
+	return name, func(key, value string) {
+		t.Helper()
+		var status int
+		eventually(t, "the switch "+key, func() bool {
+			res, err := http.PostForm("http://"+control+"/switch", url.Values{"name": {key}, "value": {value}})
+			if err != nil {
+				return false // it does not listen yet
+			}
+			_ = res.Body.Close()
+			status = res.StatusCode
+			return true
+		})
+		eq(t, status, 200)
+	}
 }
 
 func TestDevsimDownloadsAndFollowsAPathFromTheDatabase(t *testing.T) {

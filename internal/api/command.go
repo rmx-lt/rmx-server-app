@@ -28,8 +28,8 @@ const (
 // CommandRequest is the body of POST /api/devices/{name}/commands.
 type CommandRequest struct {
 	// The command name of wiki Mower-Protocol §8, except the monitor
-	// commands (WebSocket monitor_watch) and ntrip_set / ntrip_clear (the
-	// server sends those itself).
+	// commands (WebSocket monitor_watch), ntrip_set / ntrip_clear (the
+	// server sends those itself) and cert (only over the mower's Wi-Fi).
 	Cmd string `json:"cmd"`
 	// The command's parameters as one JSON object; null for none.
 	Params *json.RawMessage `json:"params"`
@@ -49,8 +49,9 @@ type Command struct {
 	Params json.RawMessage `json:"params"`
 	State  CommandState    `json:"state"`
 	// The error code of a failed command: the mower's (wiki Mower-Protocol §5,
-	// for example "not_in_control") or "mower_restarted" (its boot value changed
-	// while the command was open).
+	// for example "not_in_control", or "unknown_cmd" when its firmware is too old
+	// for the command) or "mower_restarted" (its boot value changed while the
+	// command was open).
 	Error *string `json:"error"`
 	// The mower's text for people, or the server's.
 	Message *string `json:"message"`

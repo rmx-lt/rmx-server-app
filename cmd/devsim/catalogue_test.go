@@ -390,7 +390,7 @@ func TestAllMessagesFit4096Bytes(t *testing.T) {
 func TestStateMessages(t *testing.T) {
 	r := newRig(t).online()
 	s := r.apState()
-	if s["protocol"] != "0.5" || s["boot"].(float64) != 1 || s["firmware"] != "0.0.0-sim" ||
+	if s["protocol"] != "0.7" || s["boot"].(float64) != 1 || s["firmware"] != "0.0.0-sim" ||
 		s["partition"] != "ota_0" || s["time"] == nil {
 		t.Errorf("%v", s)
 	}
