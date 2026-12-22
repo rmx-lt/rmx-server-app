@@ -44,8 +44,8 @@ var contracts = map[string]contract{
 		api:    []string{"planning.go"},
 	},
 	"mower": {
-		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent"},
-		api:     []string{"mower.go", "command.go"},
+		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent", "mower_certs", "mower_codes"},
+		api:     []string{"mower.go", "command.go", "enroll.go"},
 		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"},
 		mqttOut: []string{"cmd", "drive"},
 	},

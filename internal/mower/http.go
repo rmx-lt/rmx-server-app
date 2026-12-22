@@ -11,9 +11,11 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/httpx"
 )
 
-// Routes registers the /api/devices routes and /api/ntrip, all protected. Every user sees
+// Routes registers the /api/devices routes and /api/ntrip, all protected,
+// and the one-time codes (enroll_http.go). Every user sees
 // every device: devices do not belong to users yet.
 func (s *Service) Routes(r *httpx.Router) {
+	s.enrollRoutes(r)
 	p := r.Protected()
 	p.HandleFunc("GET /api/devices", s.handleList)
 	p.HandleFunc("GET /api/devices/{name}", s.handleGet)

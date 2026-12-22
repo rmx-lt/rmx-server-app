@@ -21,6 +21,11 @@ var publicRoutes = []string{
 	"GET /health",           // status only, for the deploy script and monitoring
 	"POST /api/auth/login",  // the login itself
 	"POST /api/auth/logout", // always 204, also without a session
+	// A mower without a certificate has no login. The first gives a code that
+	// is worth nothing until a logged-in person approves it, the second needs
+	// the secret of the first. Both have a budget per address.
+	"POST /api/mower-codes",
+	"POST /api/mower-codes/collect",
 }
 
 func testApp(staticDir string) *app {
@@ -55,6 +60,7 @@ func TestProtectedRoutes(t *testing.T) {
 		"DELETE /api/maps/{id}",
 		"DELETE /api/settings/{key}",
 		"GET /api/auth/me",
+		"GET /api/device-ca/request",
 		"GET /api/devices",
 		"GET /api/devices/{name}",
 		"GET /api/devices/{name}/commands",
@@ -71,6 +77,9 @@ func TestProtectedRoutes(t *testing.T) {
 		"POST /api/auth/logout-all",
 		"POST /api/devices/{name}/commands",
 		"POST /api/maps",
+		"POST /api/mower-codes/approve",
+		"POST /api/mower-codes/lookup",
+		"PUT /api/device-ca/certificate",
 		"PUT /api/maps/{id}",
 		"PUT /api/settings/{key}",
 	}

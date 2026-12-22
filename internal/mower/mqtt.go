@@ -59,6 +59,9 @@ type State struct {
 	Boot     *int64
 	Protocol string
 	Mode     string
+	// CertUntil is the end of the certificate of the direct link on the mower
+	// (Unix time), nil without one.
+	CertUntil *int64
 }
 
 // ParseState checks a state message: one JSON object. Fields the server does
@@ -66,9 +69,10 @@ type State struct {
 // a message with a field missing is still the mower's state.
 func ParseState(payload []byte) (State, error) {
 	var raw struct {
-		Boot     json.RawMessage `json:"boot"`
-		Protocol *string         `json:"protocol"`
-		Mode     *string         `json:"mode"`
+		Boot      json.RawMessage `json:"boot"`
+		Protocol  *string         `json:"protocol"`
+		Mode      *string         `json:"mode"`
+		CertUntil json.RawMessage `json:"cert_until"`
 	}
 	if err := decodeObject(payload, &raw); err != nil {
 		return State{}, err
@@ -80,6 +84,12 @@ func ParseState(payload []byte) (State, error) {
 			return State{}, err
 		}
 		s.Boot = &boot
+	}
+	// Null without a certificate. Another value is no reason to drop the state.
+	if len(raw.CertUntil) > 0 {
+		if until, err := wholeNumber(raw.CertUntil, "cert_until"); err == nil {
+			s.CertUntil = &until
+		}
 	}
 	if raw.Protocol != nil {
 		s.Protocol = *raw.Protocol

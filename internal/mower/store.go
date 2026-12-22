@@ -11,11 +11,12 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/deviceca"
 )
 
 // All SQL of the mower domain, which owns the devices,
-// catalogue_parts, catalogues, device_events, metric_latest and telemetry
-// tables. Each function runs on q: the pool, or a transaction from db.InTx.
+// catalogue_parts, catalogues, device_events, metric_latest, telemetry,
+// commands, ntrip_sent, mower_certs and mower_codes tables. Each function runs on q: the pool, or a transaction from db.InTx.
 
 var errNoDevice = errors.New("no such device")
 
@@ -371,4 +372,148 @@ func saveNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID, 
 func deleteNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID) error {
 	_, err := q.Exec(ctx, `DELETE FROM ntrip_sent WHERE device = $1`, string(device))
 	return err
+}
+
+// ---- Certificates by one-time code (enroll.go) ------------------------------------------
+
+var errNoCode = errors.New("no such code")
+
+// codeRow is a code that is not ended, with the certificate of its approval.
+type codeRow struct {
+	ends time.Time
+	// cert is nil before the approval, and so are the fields below it.
+	cert            *int64
+	name, serial    string
+	pem             string
+	notAfter        time.Time
+	collected, used bool
+}
+
+func deleteOldCodes(ctx context.Context, q db.DBTX, now time.Time) error {
+	_, err := q.Exec(ctx, `DELETE FROM mower_codes WHERE ends_at <= $1`, now)
+	return err
+}
+
+// saveCode stores a code for a public key in place of an older one. It reports
+// false when limit codes are open.
+func saveCode(ctx context.Context, q db.DBTX, publicKey, deviceHash []byte, userCode string, ends time.Time, limit int) (bool, error) {
+	tag, err := q.Exec(ctx,
+		`INSERT INTO mower_codes (public_key, device_hash, user_code, ends_at)
+		 SELECT $1, $2, $3, $4 WHERE (SELECT count(*) FROM mower_codes) < $5
+		 ON CONFLICT (public_key) DO UPDATE
+		 SET device_hash = EXCLUDED.device_hash, user_code = EXCLUDED.user_code, ends_at = EXCLUDED.ends_at, cert = NULL`,
+		publicKey, deviceHash, userCode, ends, limit)
+	return tag.RowsAffected() > 0, err
+}
+
+// A certificate that is revoked in the meantime ends its code.
+const selectCode = `SELECT k.ends_at, k.cert, COALESCE(c.name, ''), COALESCE(c.serial, ''), COALESCE(c.pem, ''),
+	        COALESCE(c.not_after, k.ends_at), c.collected_at IS NOT NULL, c.used_at IS NOT NULL
+	 FROM mower_codes k LEFT JOIN mower_certs c ON c.id = k.cert
+	 WHERE k.ends_at > $2 AND c.revoked_at IS NULL AND `
+
+func scanCode(row pgx.Row) (codeRow, error) {
+	var c codeRow
+	err := row.Scan(&c.ends, &c.cert, &c.name, &c.serial, &c.pem, &c.notAfter, &c.collected, &c.used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errNoCode
+	}
+	return c, err
+}
+
+func codeByDevice(ctx context.Context, q db.DBTX, deviceHash []byte, now time.Time) (codeRow, error) {
+	return scanCode(q.QueryRow(ctx, selectCode+`k.device_hash = $1`, deviceHash, now))
+}
+
+func codeByUser(ctx context.Context, q db.DBTX, userCode string, now time.Time) (codeRow, error) {
+	return scanCode(q.QueryRow(ctx, selectCode+`k.user_code = $1`, userCode, now))
+}
+
+// lockCode locks a code until the transaction ends and returns its key.
+func lockCode(ctx context.Context, tx db.DBTX, userCode string, now time.Time) (publicKey []byte, used bool, err error) {
+	err = tx.QueryRow(ctx,
+		`SELECT public_key, cert IS NOT NULL FROM mower_codes WHERE user_code = $1 AND ends_at > $2 FOR UPDATE`,
+		userCode, now).Scan(&publicKey, &used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errNoCode
+	}
+	return publicKey, used, err
+}
+
+// saveApproval stores the certificate of a locked code.
+func saveApproval(ctx context.Context, tx db.DBTX, userCode, name string, c deviceca.Signed, by string, now, collectUntil time.Time) error {
+	var id int64
+	err := tx.QueryRow(ctx,
+		`INSERT INTO mower_certs (serial, name, pem, not_before, not_after, approved_by, approved_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		c.Serial, name, c.PEM, c.NotBefore, c.NotAfter, by, now).Scan(&id)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE mower_codes SET cert = $2, ends_at = $3 WHERE user_code = $1`, userCode, id, collectUntil)
+	return err
+}
+
+// markCollected records what the mower got. It reports whether this was the first time.
+func markCollected(ctx context.Context, q db.DBTX, id int64, linkUntil, now time.Time) (first bool, err error) {
+	err = q.QueryRow(ctx,
+		`UPDATE mower_certs SET link_until = $2, collected_at = COALESCE(collected_at, $3)
+		 WHERE id = $1 RETURNING collected_at = $3`, id, linkUntil, now).Scan(&first)
+	return first, err
+}
+
+// certEnds returns the end of the newest valid login certificate of each name.
+func certEnds(ctx context.Context, q db.DBTX, now time.Time) (map[string]time.Time, error) {
+	rows, err := q.Query(ctx,
+		`SELECT DISTINCT ON (name) name, not_after FROM mower_certs
+		 WHERE revoked_at IS NULL AND not_after > $1 AND collected_at IS NOT NULL ORDER BY name, id DESC`, now)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]time.Time{}
+	var name string
+	var end time.Time
+	_, err = pgx.ForEachRow(rows, []any{&name, &end}, func() error {
+		out[name] = end
+		return nil
+	})
+	return out, err
+}
+
+// newestCollected is the certificate that the mower $1 uses, or will use next.
+const newestCollected = `(SELECT id FROM mower_certs WHERE name = $1 AND collected_at IS NOT NULL ORDER BY id DESC LIMIT 1)`
+
+// markOnline records the first login of a mower after it collected a certificate.
+func markOnline(ctx context.Context, q db.DBTX, device core.DeviceID, now time.Time) error {
+	_, err := q.Exec(ctx,
+		`UPDATE mower_certs SET online_at = $2 WHERE id = `+newestCollected+` AND online_at IS NULL`, string(device), now)
+	return err
+}
+
+// markUsed records that the mower uses its newest certificate, if the link
+// certificate it reports ends when the one from the same collection does. Then
+// it revokes the older ones of the name.
+func markUsed(ctx context.Context, tx db.DBTX, device core.DeviceID, linkUntil, now time.Time) (used bool, revoked int64, err error) {
+	var id int64
+	err = tx.QueryRow(ctx,
+		`UPDATE mower_certs SET used_at = $3 WHERE id = `+newestCollected+`
+		 AND used_at IS NULL AND online_at IS NOT NULL AND link_until = $2 RETURNING id`,
+		string(device), linkUntil, now).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, nil
+	} else if err != nil {
+		return false, 0, err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE mower_certs SET revoked_at = $3 WHERE name = $1 AND id < $2 AND revoked_at IS NULL AND not_after > $3`,
+		string(device), id, now)
+	return true, tag.RowsAffected(), err
+}
+
+func listRevoked(ctx context.Context, q db.DBTX) ([]deviceca.Revoked, error) {
+	rows, err := q.Query(ctx, `SELECT serial, revoked_at, not_after FROM mower_certs WHERE revoked_at IS NOT NULL ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[deviceca.Revoked])
 }

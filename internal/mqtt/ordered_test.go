@@ -41,8 +41,8 @@ func TestOrderedMessagesAreHandledInOrder(t *testing.T) {
 	running(t, c)
 
 	for i := range 200 {
-		c.receive("mower/m1/telemetry", fmt.Append(nil, i))
-		c.receive("mower/m1/metrics/battery", fmt.Append(nil, i))
+		c.receive("mower/m1/telemetry", fmt.Append(nil, i), false)
+		c.receive("mower/m1/metrics/battery", fmt.Append(nil, i), false)
 	}
 	for i := range 200 {
 		for _, suffix := range []string{"telemetry", "metrics/battery"} {
@@ -65,13 +65,13 @@ func TestMessagesGoToTheHandlerOfTheirSuffix(t *testing.T) {
 	c.HandleOrdered("metrics/#", h)
 	running(t, c)
 
-	c.receive("mower/m1/cmd", nil)
-	c.receive("mower/m1/metrics", nil)
-	c.receive("mower/m1/fw/chunk", nil)
-	c.receive("other/m1/cmd/ack", nil)
-	c.receive("mower/m1/fw/req", []byte("a"))
-	c.receive("mower/m1/metrics/battery", nil)
-	c.receive("mower/m1/cmd/ack", nil)
+	c.receive("mower/m1/cmd", nil, false)
+	c.receive("mower/m1/metrics", nil, false)
+	c.receive("mower/m1/fw/chunk", nil, false)
+	c.receive("other/m1/cmd/ack", nil, false)
+	c.receive("mower/m1/fw/req", []byte("a"), false)
+	c.receive("mower/m1/metrics/battery", nil, false)
+	c.receive("mower/m1/cmd/ack", nil, false)
 	if got := next(t, exact); got != "a" {
 		t.Fatalf("exact handler got %q", got)
 	}

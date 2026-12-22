@@ -18,6 +18,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/auth"
 	"github.com/rmx-lt/rmx-server-app/internal/config"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
+	"github.com/rmx-lt/rmx-server-app/internal/deviceca"
 	"github.com/rmx-lt/rmx-server-app/internal/mower"
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
 	"github.com/rmx-lt/rmx-server-app/internal/planning"
@@ -76,6 +77,15 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	mowerSvc.Connect(mq)
 	mowerSvc.SetNTRIP(cfg.NTRIP, cfg.MQTT.Password)
 	mowerSvc.SetDirectCertDir(cfg.DirectCertDir)
+	if cfg.DeviceCADir != "" {
+		ca, err := deviceca.Open(cfg.DeviceCADir, cfg.DeviceRootCert)
+		if err != nil {
+			// Only new certificates need it; the mowers must keep working.
+			slog.Error("mower certificates can not be signed", "error", err)
+		} else {
+			mowerSvc.SetDeviceCA(ca)
+		}
+	}
 	static, closeStatic := openStatic(cfg.StaticDir)
 	defer closeStatic()
 
