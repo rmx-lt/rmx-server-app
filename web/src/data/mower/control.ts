@@ -1,6 +1,5 @@
 import { createStore } from "zustand/vanilla";
 import { CommandError, type ChannelHandlers, type LinkState, type MowerChannel, type MowerCommand, type MowerEvent, type MowerMetrics, type MowerState } from "./channel";
-import { renewCertificate, warnsOfEnd, type FetchNewerCert } from "./certificate";
 import { steer } from "./steering";
 
 const CENTER = { x: 0, y: 0 };
@@ -12,34 +11,49 @@ const LIMITS_MS = 400;
 
 export interface ControlSnapshot {
     link: LinkState;
+    /** Why the connection waits for the user, for people. */
+    reason: string | null;
+    /** What the user must know about the connection itself. */
+    notice: string | null;
     /** Null until the mower reports it, and while not connected. */
     state: MowerState | null;
     metrics: MowerMetrics;
     /** The user started, and the mower follows the setpoints of this app. */
     driving: boolean;
+    /** Start works now. */
+    canStart: boolean;
+    /** Who else has the mower, for people. Stop takes it over. */
+    otherDriver: string | null;
     /** The joystick: x to the right, y forward, each -1 to 1. */
     stick: { x: number; y: number };
     /** What went wrong last, for people. */
     message: string | null;
-    /** When the mower's certificate ends soon and could not be replaced: its end, Unix time. */
-    certEnds: number | null;
 }
 
+/** What is known without a connection. */
+const NOT_CONNECTED = { reason: null, notice: null, state: null, metrics: {}, canStart: false, otherDriver: null };
+
 /** What the user reads for an error code of a command. */
-function explain(err: CommandError): string {
+function explain(err: CommandError, otherSide: string): string {
     switch (err.code) {
         case "disconnected":
             return "Not connected to the mower.";
         case "no_answer":
             return "The mower did not answer.";
         case "not_in_control":
-            return "The server controls the mower. Press Stop to take over.";
+            return `${otherSide} controls the mower. Press Stop to take over.`;
         case "wrong_mode":
             return "The mower can't do this in its current mode.";
         default:
             return `The mower refused: ${err.message || err.code}`;
     }
 }
+
+/** §7.1: in these modes the motors and the blade are off. */
+const stands = (state: MowerState) => state.mode === "idle" || state.mode === "fault";
+
+/** Without the speeds and the blade: the next telemetry can be 10 s away, and until then they would show a mower that still moves. */
+const withoutMotion = (metrics: MowerMetrics): MowerMetrics => Object.fromEntries(Object.entries(metrics).filter(([name]) => !/^(drive|blade)\./.test(name)));
 
 /**
  * The driving controls, the same for every channel. The rules that keep the
@@ -48,11 +62,17 @@ function explain(err: CommandError): string {
  * again by itself.
  */
 export class MowerControl {
-    readonly store = createStore<ControlSnapshot>(() => ({ link: "connecting", state: null, metrics: {}, driving: false, stick: CENTER, message: null, certEnds: null }));
+    readonly store = createStore<ControlSnapshot>(() => ({ ...NOT_CONNECTED, link: "connecting", driving: false, stick: CENTER, message: null }));
 
     private readonly channel: MowerChannel;
     /** The user pressed start, and nothing ended it since. */
     private started = false;
+    /**
+     * This app took the mower into `manual`, and it did not leave it since. It
+     * outlives a lost connection: through the server the mower stays in
+     * `manual`, and other screens share the connection (§5.1).
+     */
+    private mine = false;
     private maxSpeed = 0;
     private setpointTimer?: ReturnType<typeof setInterval>;
     private limitsTimer?: ReturnType<typeof setTimeout>;
@@ -63,25 +83,18 @@ export class MowerControl {
     private bladeRpm = 0;
     private bladeSent: number | null = null;
     private bladeBusy = false;
-    /** The certificate was compared on this connection. */
-    private certChecked = false;
-    /** Counts the connections, so that an old answer of the server does not go to a new one. */
-    private connection = 0;
 
-    constructor(
-        connect: (handlers: ChannelHandlers) => MowerChannel,
-        /** Asks the server for a certificate of this mower that ends later. */
-        private readonly fetchNewerCert: FetchNewerCert,
-    ) {
+    constructor(connect: (handlers: ChannelHandlers) => MowerChannel) {
         this.channel = connect({
-            onLink: (link) => this.onLink(link),
+            onLink: (link, reason) => this.onLink(link, reason),
             onState: (state) => this.onState(state),
             onMetrics: (metrics) => this.onMetrics(metrics),
             onEvent: (event) => this.onEvent(event),
+            onNotice: (notice) => this.store.setState({ notice }),
         });
     }
 
-    /** Connects and stays connected. Also connects again after another device took the link. */
+    /** Connects and stays connected. Also connects again when the connection waits for the user. */
     open(): void {
         this.channel.open();
     }
@@ -90,7 +103,7 @@ export class MowerControl {
     close(): void {
         this.stopOwn();
         this.channel.close();
-        this.store.setState({ link: "connecting", state: null, metrics: {}, message: null });
+        this.store.setState({ ...NOT_CONNECTED, link: "connecting", message: null });
     }
 
     setVisible(visible: boolean): void {
@@ -98,9 +111,12 @@ export class MowerControl {
         this.channel.setVisible(visible);
     }
 
-    /** Starts live driving. Works from `idle` only. */
+    /** Starts live driving: from `idle`, or from the `manual` that a lost connection left behind. */
     async start(): Promise<void> {
+        // §8: `manual_start` works from `idle` only.
+        if (this.mine && this.follows()) void this.run({ cmd: "stop" });
         this.started = true;
+        this.mine = true;
         const done = this.run({ cmd: "manual_start" });
         this.allowMaxSpeed();
         if (!(await done)) this.end();
@@ -115,7 +131,7 @@ export class MowerControl {
 
     /** Stops the mower if this app drives it, for example when something covers the screen. */
     stopOwn(): void {
-        if (this.started || this.follows()) this.stop();
+        if (this.started || (this.mine && this.follows())) this.stop();
     }
 
     /** Moves the joystick. Without effect while the user did not start. */
@@ -158,25 +174,20 @@ export class MowerControl {
 
     // ---- What the mower reports --------------------------------------------
 
-    private onLink(link: LinkState): void {
+    private onLink(link: LinkState, reason: string | null = null): void {
         if (link !== "open") {
             this.end();
-            this.connection++;
-            this.certChecked = false;
-            this.store.setState({ link, state: null, metrics: {}, certEnds: null });
+            this.store.setState({ ...NOT_CONNECTED, link, reason });
         } else this.store.setState({ link, message: null });
     }
 
     private onState(state: MowerState): void {
         const followed = this.store.getState().driving;
-        this.store.setState({ state });
+        this.store.setState((s) => ({ state, metrics: stands(state) && s.state && !stands(s.state) ? withoutMotion(s.metrics) : s.metrics }));
         // It left `manual`, or somebody else took over: the user starts again.
         if (followed && !this.follows()) this.end();
+        if (!this.started && !this.follows()) this.mine = false;
         this.update();
-        if (!this.certChecked && this.takesCert()) {
-            this.certChecked = true;
-            void this.renewCert(state.cert_until ?? 0, this.connection);
-        }
     }
 
     private onMetrics(metrics: MowerMetrics): void {
@@ -193,35 +204,24 @@ export class MowerControl {
         }
     }
 
-    // ---- The certificate of the link -----------------------------------------
-
-    /** §8: the mower takes a certificate only while it stands. */
-    private takesCert(): boolean {
-        const mode = this.store.getState().state?.mode;
-        return mode === "idle" || mode === "fault";
-    }
-
-    /** Silent when it works. The user hears of it only when the end is near. */
-    private async renewCert(until: number, connection: number): Promise<void> {
-        const here = () => connection === this.connection;
-        const result = await renewCertificate(until, this.fetchNewerCert, (part) => this.channel.send(part), () => here() && this.takesCert());
-        if (!here()) return;
-        // The user drives: again when the mower stands.
-        if (result === "interrupted") this.certChecked = false;
-        else this.store.setState({ certEnds: result !== "renewed" && warnsOfEnd(until) ? until : null });
-    }
-
     // ---- Setpoints -----------------------------------------------------------
 
-    /** The mower follows setpoints of the direct link. */
+    /** The mower follows setpoints of this connection. */
     private follows(): boolean {
         const { state } = this.store.getState();
-        return state?.mode === "manual" && state.control === "link";
+        return state?.mode === "manual" && state.control === "this";
+    }
+
+    private otherDriver(): string | null {
+        if (this.store.getState().state?.control === "other") return this.channel.otherSide;
+        return this.follows() && !this.mine ? "Another screen" : null;
     }
 
     /** Starts or ends the setpoints, after `started` or the mower's state changed. */
     private update(): void {
         const driving = this.started && this.follows();
+        const canStart = !driving && (this.store.getState().state?.mode === "idle" || (this.mine && this.follows()));
+        this.store.setState({ canStart, otherDriver: this.otherDriver() });
         if (driving === this.store.getState().driving) return;
         this.store.setState({ driving });
         clearInterval(this.setpointTimer);
@@ -257,7 +257,7 @@ export class MowerControl {
         } catch (err) {
             if (!(err instanceof CommandError)) throw err;
             // A link that breaks meanwhile shows as the connection, not as an error.
-            if (err.code !== "disconnected" || link !== "open") this.store.setState({ message: explain(err) });
+            if (err.code !== "disconnected" || link !== "open") this.store.setState({ message: explain(err, this.channel.otherSide) });
             return false;
         }
     }

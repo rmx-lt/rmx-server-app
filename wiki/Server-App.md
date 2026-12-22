@@ -1006,19 +1006,24 @@ whether the session still exists and shows the login form if not.
 The app at `https://app.rmx.lt` drives the mower over the mower's own Wi-Fi.
 The browser opens the direct link of
 [Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17. The server takes no
-part in it. The code is in `web/src/data/mower/`:
+part in it. The code is in `web/src/data/mower/`, and it follows
+[Mower-Protocol](Mower-Protocol#51-the-same-commands-on-every-connection) 0.7 §5.1,
+so that the screen works over any connection:
 
 | File | What |
 |---|---|
-| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving` and the last message for the user |
-| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events |
-| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link` |
+| `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving`, who else drives, and the last message for the user |
+| `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events. What differs between the connections stays inside it: the control and the screen read `this` or `other` for who is in control, and get ready texts |
+| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link`. Only it knows the certificate and "another device took the link" |
+| `simServerChannel.ts` | A simulated second channel for the tests and the local development. The production build does not have it |
 | `steering.ts` | Joystick position and maximum speed to a setpoint |
 | `certificate.ts` | Brings the mower a newer certificate, in parts |
 
-The channel through the server
-([rmx-server-app#94](https://github.com/rmx-lt/rmx-server-app/issues/94))
-becomes a second `MowerChannel`. The control and the screen stay as they are.
+`web/src/features/drive/data/connection.ts` selects the connection, with the
+steps that the screen shows while it does not connect. The channel through the
+server ([rmx-server-app#226](https://github.com/rmx-lt/rmx-server-app/issues/226))
+becomes a second `MowerChannel` there. It must give the mower the commands in the
+order of the calls.
 
 **Connection.**
 
@@ -1040,9 +1045,17 @@ becomes a second `MowerChannel`. The control and the screen stay as they are.
   setpoint while an older one waits in the socket.
 - A lost link, a hidden page, `stop`, a fault and another mode end the driving.
   The user presses Start again.
+- Through the server, the mower stays in `manual` after a lost connection. The
+  screen that drove can press Start again: the app sends `stop`, then
+  `manual_start`. Another screen on the same connection reads that somebody else
+  drives, and its user presses Stop first.
 - When the page becomes hidden, or the user leaves the screen, the app sends
-  `stop` if the link controls the mower. It does not stop a mower that the
-  server controls. `stop` from the user always goes out, whoever is in control.
+  `stop` if this screen drives the mower. It does not stop a mower that the other
+  side or another screen drives. `stop` from the user always goes out, whoever is in control.
+
+**Old values.** Through the server, telemetry comes only every 10 s in `idle`. When
+the mower goes to `idle` or `fault`, the app forgets the speeds and the blade. The
+screen shows "–" until the next values.
 
 **Speed.** No wheel gets a speed above the slider. Speed and turn shrink
 together, so the curve stays the same. The distance between the tire centers is
@@ -1124,7 +1137,7 @@ needs a session. It reads `<DIRECT_CERT_DIR>/<name>/fullchain.pem` and
   occur for a moment while the infra stack replaces the files.
 - Every answer has `Cache-Control: no-store`. The key is in no log and no error.
 
-**App.** It asks the server once for each connection, when the mower is in
+**App.** The Wi-Fi channel does this alone. It asks the server once for each connection, when the mower is in
 `idle` or `fault`, and sends the text in parts of 2,048 characters. If the mower
 leaves these modes before the last part, the app tries again when the mower stands.
 The next connection uses the new certificate. The app never stores the key.
@@ -1280,7 +1293,7 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
       mower/            the driving controls and the channels to the mower
     components/         generic widgets only (ui/ Button and Modal, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
     hooks/ utils/ config/ styles/ assets/
-    testing/            simMower.ts, the simulated mower of the direct link (dev server and tests only)
+    testing/            simMower.ts and simServer.ts, the simulated mower of the driving screen and a server in front of it (dev server and tests only)
 ```
 
 Folders are created when the first file needs them.
@@ -1479,7 +1492,11 @@ mower (`web/src/testing/simMower.ts`): all of
 not the simulated mower on MQTT (`cmd/devsim`), and the two share nothing. A development build of the app opens
 `/link` on the dev server in place of the mower's name. The choice is made at build time
 (`NODE_ENV`), and a test makes sure that the production build has neither the
-simulator nor that address. `GET /sim` shows what it does, and a `POST`
+simulator nor that address.
+
+Open `http://localhost:3000/?connection=server` to drive the same simulated mower
+through a simulated server (`web/src/testing/simServer.ts`), with the rules and the
+delay of that connection. It is not the real server. `GET /sim` shows what it does, and a `POST`
 provokes what can go wrong:
 
 ```powershell
@@ -1489,6 +1506,8 @@ curl -X POST "http://localhost:3000/sim?wifi=down"      # the connection breaks
 curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
 curl -X POST "http://localhost:3000/sim?fault=motor_stall"
 curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
+curl -X POST "http://localhost:3000/sim?link=start"     # a phone on the Wi-Fi takes control
+curl -X POST "http://localhost:3000/sim?internet=down"  # the browser loses the simulated server (also silent, up)
 curl -X POST "http://localhost:3000/sim?battery=12"
 curl -X POST "http://localhost:3000/sim?certDays=5"     # its certificate ends in 5 days
 ```
@@ -1521,15 +1540,18 @@ Then open <http://localhost:8080/>.
 | Regenerate TS types | `go run ./cmd/gen-ts` |
 | Web lint (incl. layer boundaries) / types / tests / build | `cd web; bun run check` (lint, typecheck, `bun test`, build) |
 
-`bun test` drives the simulated mower of the direct link through the control
-interface, over a real WebSocket (`web/src/data/mower/__tests__/`): a lost link,
-a hidden page, a second device, rejected commands, the blade and the speed limits.
+`bun test` drives the simulated mower through the control interface, over a real
+WebSocket (`web/src/data/mower/__tests__/`): a lost link, a hidden page, a second
+device, rejected commands, the blade and the speed limits. `control.test.ts` runs
+the same steps over the direct link and through a simulated server.
+`wifiChannel.test.ts` tests the certificate.
 
 ### Browser test
 
 `bun run e2e` (in `web/`) uses the driving screen in the installed Chrome at three
 sizes: a phone upright, a phone on its side (both with touch, also two fingers)
-and a laptop with a mouse and a keyboard. Bun drives the browser itself
+and a laptop with a mouse and a keyboard. The phone upright and the laptop do the
+same steps again through the simulated server. Bun drives the browser itself
 (`Bun.WebView`), so the test needs no package. It starts the web dev server with
 its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
 It needs no Docker. It needs `openssl` (on Windows, the one of Git), which makes
@@ -1546,7 +1568,8 @@ run `bun run e2e`:
 | `E2E_USER`, `E2E_PASSWORD` | A login of the app |
 | `E2E_WIFI_UP`, `E2E_WIFI_DOWN` | Optional commands (PowerShell, or `sh` outside Windows) that join the Wi-Fi of the mower and go back to the internet. The test loads the page after `DOWN` and connects after `UP`. Without them, the computer must reach both at the same time, and the test of the lost Wi-Fi is skipped |
 
-`bun run e2e -t "laptop"` runs one size. The tests of one size share the page, so
+`bun run e2e -t "laptop"` runs one size, over both connections. With
+`-t "laptop through the server"`, only the second one runs. The tests of one size share the page, so
 one test alone (`-t "laptop the blade"`) does not work.
 
 `go test ./...` includes the import rules (`internal/arch`) and the public-route

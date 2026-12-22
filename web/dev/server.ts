@@ -6,13 +6,15 @@
  * - Proxies the backend routes to rmx-server, so the browser sees one
  *   origin exactly like in production (no CORS, same relative URLs).
  * - Plays the mower's direct link at /link (src/testing/simMower.ts), for the
- *   Drive mode. /sim shows the simulated mower and provokes what can go wrong
+ *   Drive mode, and a server between the browser and that mower at /sim-server
+ *   (src/testing/simServer.ts), for `/?connection=server`. /sim shows the simulated mower and provokes what can go wrong
  *   (wiki Server-App, "Local development").
  */
 
 import { serve, type Server, type ServerWebSocket } from "bun";
 import index from "../public/index.html";
 import { SimMower } from "../src/testing/simMower";
+import { SimServer } from "../src/testing/simServer";
 
 const BACKEND = process.env.BACKEND_URL ?? "http://127.0.0.1:8080";
 const BACKEND_WS = BACKEND.replace(/^http/, "ws");
@@ -43,8 +45,8 @@ async function proxy(req: Request): Promise<Response> {
  * headers rmx-server checks on the handshake (session cookie, Origin).
  */
 type WsData = {
-  /** The socket belongs to the simulated mower, not to rmx-server. */
-  link?: boolean;
+  /** The socket belongs to the simulated mower or the simulated server, not to rmx-server. */
+  sim?: SimMower | SimServer;
   upstream?: WebSocket;
   queue: (string | Uint8Array<ArrayBuffer>)[];
   headers: Record<string, string>;
@@ -74,8 +76,9 @@ function sendableCode(code: number): number {
 }
 
 const mower = new SimMower();
+const simServer = new SimServer(mower);
 
-/** GET: what the simulated mower does. POST ?fault=, ?wifi=down|silent|up, ?battery=, ?server=start, ?certDays=: provokes it. */
+/** GET: what the simulated mower does. POST ?fault=, ?wifi=down|silent|up, ?internet=down|silent|up, ?battery=, ?server=start, ?link=start, ?certDays=: provokes it. */
 function sim(req: Request): Response {
   if (req.method === "POST") {
     const p = new URL(req.url).searchParams;
@@ -84,9 +87,12 @@ function sim(req: Request): Response {
     const wifi = p.get("wifi");
     if (wifi === "up") mower.wifiUp();
     else if (wifi) mower.wifiDown(wifi === "silent");
+    const internet = p.get("internet");
+    if (internet === "up") simServer.goUp();
+    else if (internet) simServer.goDown(internet === "silent");
     if (p.has("battery")) mower.battery = Number(p.get("battery"));
     if (p.has("certDays")) mower.cert = { ...mower.cert, until: Math.floor(Date.now() / 1000) + Number(p.get("certDays")) * 86400 };
-    if (p.get("server") === "start") mower.serverStarts();
+    for (const side of ["server", "link"] as const) if (p.get(side) === "start") mower.takenBy(side);
   }
   return Response.json(mower.snapshot());
 }
@@ -101,7 +107,11 @@ const server = serve<WsData>({
       return new Response("WebSocket upgrade expected", { status: 400 });
     },
     "/link": (req: Request, server: Server<WsData>) => {
-      if (!mower.down && server.upgrade(req, { data: { link: true, queue: [], headers: {} } })) return undefined;
+      if (!mower.down && server.upgrade(req, { data: { sim: mower, queue: [], headers: {} } })) return undefined;
+      return new Response(null, { status: 503 });
+    },
+    "/sim-server": (req: Request, server: Server<WsData>) => {
+      if (!simServer.down && server.upgrade(req, { data: { sim: simServer, queue: [], headers: {} } })) return undefined;
       return new Response(null, { status: 503 });
     },
     "/sim": sim,
@@ -109,10 +119,10 @@ const server = serve<WsData>({
     "/*": index,
   },
 
-  // Relays WebSocket frames both ways between the browser and rmx-server (and hands the link's to the simulated mower).
+  // Relays WebSocket frames both ways between the browser and rmx-server (and hands the simulated ones over).
   websocket: {
     open(ws: ServerWebSocket<WsData>) {
-      if (ws.data.link) return mower.connected(ws);
+      if (ws.data.sim) return ws.data.sim.connected(ws);
       const upstream = new BunWebSocket(`${BACKEND_WS}/ws`, { headers: ws.data.headers });
       ws.data.upstream = upstream;
       upstream.onopen = () => {
@@ -124,17 +134,17 @@ const server = serve<WsData>({
       upstream.onerror = () => ws.close(1011, "rmx-server is not reachable");
     },
     message(ws, raw) {
-      if (ws.data.link) return mower.received(ws, String(raw));
+      if (ws.data.sim) return ws.data.sim.received(ws, String(raw));
       const msg = typeof raw === "string" ? raw : new Uint8Array(raw);
       const upstream = ws.data.upstream;
       if (upstream?.readyState === WebSocket.OPEN) upstream.send(msg);
       else ws.data.queue.push(msg);
     },
     pong(ws) {
-      if (ws.data.link) mower.heard(ws);
+      if (ws.data.sim === mower) mower.heard(ws);
     },
     close(ws) {
-      if (ws.data.link) return mower.disconnected(ws);
+      if (ws.data.sim) return ws.data.sim.disconnected(ws);
       ws.data.upstream?.close();
     },
   },

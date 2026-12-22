@@ -1,6 +1,7 @@
 /**
  * The driving screen in a real browser: a phone upright and on its side, and
- * a laptop. `bun run e2e` uses the dev server and its simulated mower. With
+ * a laptop, over the direct link and through a simulated server. `bun run e2e`
+ * uses the dev server and its simulated mower. With
  * E2E_URL it uses a real app and the REAL mower, which must be lifted: the
  * wheels and the blade run (wiki Server-App, "Browser test").
  */
@@ -18,6 +19,13 @@ const SIZES: Size[] = [
 ];
 
 const REAL = process.env.E2E_URL;
+
+/** What differs between the connections. The steps of the user are the same. */
+const CONNECTIONS = [
+    { name: "", query: "", param: "wifi", help: "Turn on mobile data", other: "server", otherSide: "The server", sizes: SIZES },
+    // Nothing of the layout depends on the connection, so one screen with touch and one without are enough.
+    { name: " through the server", query: "?connection=server", param: "internet", help: "simulated server", other: "link", otherSide: "A phone on the mower's Wi-Fi", sizes: SIZES.filter((s) => s.name !== "phone-side") },
+] as const;
 const USER = process.env.E2E_USER ?? "dev";
 const PASSWORD = process.env.E2E_PASSWORD ?? "123";
 /** The mower of a real run can need a while to open the link. */
@@ -34,9 +42,9 @@ async function sim(change?: string): Promise<{ mode: string; left: number; right
     return (await res.json()) as Awaited<ReturnType<typeof sim>>;
 }
 
-/** Leaves or joins the mower's Wi-Fi: the simulated one, or with the command in E2E_WIFI_DOWN / E2E_WIFI_UP. */
-async function wifi(to: "down" | "up"): Promise<void> {
-    if (!REAL) return void (await sim(`wifi=${to}`));
+/** Leaves or joins the mower's Wi-Fi (or loses the server): the simulated one, or with the command in E2E_WIFI_DOWN / E2E_WIFI_UP. */
+async function network(param: string, to: "down" | "up"): Promise<void> {
+    if (!REAL) return void (await sim(`${param}=${to}`));
     const command = process.env[`E2E_WIFI_${to.toUpperCase()}`];
     if (!command) return;
     const shell = process.platform === "win32" ? ["pwsh", "-NoProfile", "-Command", command] : ["sh", "-c", command];
@@ -63,11 +71,14 @@ afterAll(async () => {
     await backend?.stop();
 });
 
-for (const size of SIZES) {
-    describe(size.name, () => {
+const RUNS = CONNECTIONS.filter((c) => !REAL || c.param === "wifi").flatMap((connection) => connection.sizes.map((size) => ({ connection, size })));
+
+for (const { connection, size } of RUNS) {
+    describe(size.name + connection.name, () => {
         let page: Browser;
 
-        const shot = (name: string) => page.screenshot(`e2e/screenshots/${size.name}-${name}.png`);
+        const wifi = (to: "down" | "up") => network(connection.param, to);
+        const shot = (name: string) => page.screenshot(`e2e/screenshots/${size.name}${connection.name.replaceAll(" ", "-")}-${name}.png`);
 
         /** The tiles with what the mower reports. */
         async function reports(): Promise<{ left: number; right: number; blade: number; battery: number }> {
@@ -75,13 +86,19 @@ for (const size of SIZES) {
             return { left: v[0]!, right: v[1]!, blade: v[2]!, battery: v[3]! };
         }
         const reported = (what: string, ok: (r: Awaited<ReturnType<typeof reports>>) => boolean, ms?: number) => until(what, async () => ok(await reports()), ms);
-        const stands = () => reported("the wheels stand", (r) => Math.abs(r.left) < 0.02 && Math.abs(r.right) < 0.02);
+        /** After a stop the tiles can show "–" (NaN) for a while: nothing is known, so nothing may show a speed. */
+        const still = (v: number) => Number.isNaN(v) || Math.abs(v) < 0.02;
+        const stands = async () => {
+            await reported("the wheels stand", (r) => still(r.left) && still(r.right));
+            if (!REAL) await until("the wheels of the mower stand", async () => (await sim()).left === 0 && (await sim()).right === 0);
+        };
+        const says = (text: string) => until(text, async () => (await page.text()).includes(text));
 
         /** Opens the app like a person, up to the Drive mode. The page needs the internet, so the mower's Wi-Fi comes after it. */
         async function load(): Promise<void> {
             await wifi("down");
             // Chrome can notice the change of the network late, and then it ends the load.
-            await until("the page", () => page.goto(url).then(() => true, () => false), CONNECT_MS);
+            await until("the page", () => page.goto(url + connection.query).then(() => true, () => false), CONNECT_MS);
             const on = async (text: string) => (await page.text()).includes(text);
             await until("the login or the app", async () => (await page.find("Password")) !== null || (await on("Server:")));
             if (await page.find("Password")) {
@@ -139,7 +156,7 @@ for (const size of SIZES) {
             await load();
             if (!REAL) {
                 await wifi("down");
-                await until("the steps", async () => (await page.text()).includes("Turn on mobile data"));
+                await until("the steps", async () => (await page.text()).includes(connection.help));
                 expect(await page.text()).toContain("Not connected to mower-01");
                 expect((await page.find("Start"))?.disabled).toBe(true);
                 await page.ready("Stop");
@@ -230,8 +247,8 @@ for (const size of SIZES) {
             await stands();
             await page.up();
             if (!size.touch) await page.key("keyUp", "Space", " ");
-            expect(await page.text()).toContain("Idle");
-            await reported("the blade stands", (r) => r.blade < 50);
+            await says("Idle");
+            await reported("the blade stands", (r) => still(r.blade) || r.blade < 50);
         }, 30_000);
 
         if (!size.touch) {
@@ -269,7 +286,7 @@ for (const size of SIZES) {
             await sleep(500);
             await stands();
             await page.up();
-            expect(await page.text()).toContain("Idle");
+            await says("Idle");
             await page.ready("Start");
         }, 30_000);
 
@@ -300,21 +317,21 @@ for (const size of SIZES) {
             await page.tap("Stop");
         }, 150_000);
 
-        test.skipIf(!!REAL)("a fault, and the server in control", async () => {
+        test.skipIf(!!REAL)("a fault, and the other side in control", async () => {
             await startDriving();
             await sim("fault=motor_stall");
             await page.ready("Clear fault");
             await shot("fault");
             await page.tap("Clear fault");
             await page.ready("Start");
-            await sim("server=start");
-            await until("the hint", async () => (await page.text()).includes("The server drives the mower"));
+            await sim(`${connection.other}=start`);
+            await says(`${connection.otherSide} drives the mower`);
             expect((await page.find("Start"))?.disabled).toBe(true);
             await page.tap("Stop");
             await page.ready("Start");
         });
 
-        test.skipIf(!!REAL)("the mower gets its new certificate without a word", async () => {
+        test.skipIf(!!REAL || connection.param !== "wifi")("the mower gets its new certificate without a word", async () => {
             const reconnect = async () => {
                 await wifi("down");
                 await until("lost", async () => (await page.text()).includes("Not connected"));
