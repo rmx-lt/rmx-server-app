@@ -5,6 +5,6 @@
 user app
 topic readwrite mower/#
 
-# A device (like the LTE gateway), used by the integration tests.
+# A device (like a mower), used by the integration tests.
 user test-device
 topic readwrite mower/#

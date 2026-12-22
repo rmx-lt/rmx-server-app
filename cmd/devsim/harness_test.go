@@ -29,7 +29,7 @@ type rig struct {
 	out   []outMsg
 	read  map[string]int // per topic: how many of its messages were taken
 	files map[string][]byte
-	// drop[set]: answers to chunk requests on that set (path, gw-fw, ap-fw) that
+	// drop[set]: answers to chunk requests on that set (path, fw) that
 	// are not sent; served counts every request.
 	drop   map[string]int
 	served map[string]int
@@ -50,7 +50,7 @@ func newRig(t *testing.T, mutate ...func(*simConfig)) *rig {
 	return r
 }
 
-// online connects the gateway, says the server is online and lets the link come up.
+// online connects the mower, says the server is online and lets the link come up.
 func (r *rig) online() *rig {
 	r.m.setMQTT(true)
 	r.serverStatus("online")
@@ -82,13 +82,13 @@ func (r *rig) toMower(rel string, payload []byte) {
 	r.serve()
 }
 
-func (r *rig) cmd(board, id, cmd string, params ...string) {
+func (r *rig) cmd(id, cmd string, params ...string) {
 	r.t.Helper()
 	body := fmt.Sprintf(`{"id":%q,"cmd":%q`, id, cmd)
 	for _, p := range params {
 		body += "," + p
 	}
-	r.toMower(board+"/cmd", []byte(body+"}"))
+	r.toMower("cmd", []byte(body+"}"))
 }
 
 // msgs returns the messages on a topic that were not taken yet.
@@ -121,10 +121,10 @@ func (r *rig) takeJSON(rel string) []map[string]any {
 	return out
 }
 
-// acks returns every ack ever published for an id on a board's cmd/ack.
-func (r *rig) acks(board, id string) []map[string]any {
+// acks returns every ack ever published for an id.
+func (r *rig) acks(id string) []map[string]any {
 	var out []map[string]any
-	for _, m := range r.msgs(board + "/cmd/ack") {
+	for _, m := range r.msgs("cmd/ack") {
 		var a map[string]any
 		if json.Unmarshal(m.payload, &a) == nil && a["id"] == id {
 			out = append(out, a)
@@ -134,17 +134,17 @@ func (r *rig) acks(board, id string) []map[string]any {
 }
 
 // ack is the newest ack for an id.
-func (r *rig) ack(board, id string) map[string]any {
+func (r *rig) ack(id string) map[string]any {
 	r.t.Helper()
-	as := r.acks(board, id)
+	as := r.acks(id)
 	if len(as) == 0 {
-		r.t.Fatalf("no ack for %s on %s", id, board)
+		r.t.Fatalf("no ack for %s", id)
 	}
 	return as[len(as)-1]
 }
 
-// events returns the autopilot events not taken yet.
-func (r *rig) events() []map[string]any { return r.takeJSON("autopilot/event") }
+// events returns the events not taken yet.
+func (r *rig) events() []map[string]any { return r.takeJSON("event") }
 
 func eventNames(evs []map[string]any) []string {
 	var n []string
@@ -154,9 +154,9 @@ func eventNames(evs []map[string]any) []string {
 	return n
 }
 
-func (r *rig) wantAck(board, id, state, errCode string) map[string]any {
+func (r *rig) wantAck(id, state, errCode string) map[string]any {
 	r.t.Helper()
-	a := r.ack(board, id)
+	a := r.ack(id)
 	if a["state"] != state || (errCode != "" && a["error"] != errCode) {
 		r.t.Fatalf("ack %s: want state %s error %q, got %v", id, state, errCode, a)
 	}
@@ -166,9 +166,7 @@ func (r *rig) wantAck(board, id, state, errCode string) map[string]any {
 // ---- the server's chunk service ---------------------------------------------------
 
 // setOf maps a request topic to a name of a set of files.
-var reqTopics = map[string]string{"autopilot/path/req": "path", "gateway/fw/req": "gw-fw", "autopilot/fw/req": "ap-fw"}
-var chunkTopics = map[string]string{"path": "autopilot/path/chunk", "gw-fw": "gateway/fw/chunk", "ap-fw": "autopilot/fw/chunk"}
-var resTopics = map[string]string{"path": "autopilot/path/res", "gw-fw": "gateway/fw/res", "ap-fw": "autopilot/fw/res"}
+var reqTopics = map[string]string{"path/req": "path", "fw/req": "fw"}
 
 func (r *rig) serve() {
 	for topic, set := range reqTopics {
@@ -190,14 +188,14 @@ func (r *rig) serve() {
 			file, ok := r.files[set+"/"+req.File]
 			if !ok {
 				res, _ := json.Marshal(map[string]any{"request_id": req.RequestID, "error": map[string]string{"code": "not_found", "message": "no such file"}})
-				r.m.inbound(r.topic(resTopics[set]), res)
+				r.m.inbound(r.topic(set+"/res"), res)
 				continue
 			}
 			frames := buildFrames(req.RequestID, file)
 			if req.Chunk >= len(frames) {
 				continue
 			}
-			r.m.inbound(r.topic(chunkTopics[set]), frames[req.Chunk])
+			r.m.inbound(r.topic(set+"/chunk"), frames[req.Chunk])
 		}
 	}
 }
@@ -253,7 +251,7 @@ func shaHex(b []byte) string {
 func (r *rig) startPath(id string, file []byte, extra ...string) {
 	r.files["path/"+id+".json"] = file
 	params := append([]string{fmt.Sprintf(`"path":%q,"size":%d,"sha256":%q`, id, len(file), shaHex(file))}, extra...)
-	r.cmd("autopilot", "c-"+id, "path_start", params...)
+	r.cmd("c-"+id, "path_start", params...)
 }
 
 func pointsJSON(pts ...[2]float64) string {
@@ -263,20 +261,9 @@ func pointsJSON(pts ...[2]float64) string {
 
 func (r *rig) apState() map[string]any {
 	r.t.Helper()
-	msgs := r.msgs("autopilot/state")
+	msgs := r.msgs("state")
 	if len(msgs) == 0 {
-		r.t.Fatal("no autopilot state published")
-	}
-	var s map[string]any
-	_ = json.Unmarshal(msgs[len(msgs)-1].payload, &s)
-	return s
-}
-
-func (r *rig) gwState() map[string]any {
-	r.t.Helper()
-	msgs := r.msgs("gateway/state")
-	if len(msgs) == 0 {
-		r.t.Fatal("no gateway state published")
+		r.t.Fatal("no state published")
 	}
 	var s map[string]any
 	_ = json.Unmarshal(msgs[len(msgs)-1].payload, &s)
@@ -286,7 +273,7 @@ func (r *rig) gwState() map[string]any {
 // drive sends one live-driving setpoint.
 func (r *rig) drive(seq int, v, w float64) {
 	body := fmt.Sprintf(`{"seq":%d,"time":%.3f,"v":%g,"w":%g}`, seq, tf(r.now), v, w)
-	r.toMower("autopilot/drive", []byte(body))
+	r.toMower("drive", []byte(body))
 }
 
 // driveFor sends setpoints at 10 Hz for d.

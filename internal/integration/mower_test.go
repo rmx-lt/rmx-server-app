@@ -480,13 +480,13 @@ func TestMowerStatusAndProtocol(t *testing.T) {
 	name := m.name()
 
 	m.pub("status", "online")
-	m.pub("state", `{"protocol": "0.1", "boot": 1, "mode": "path"}`)
+	m.pub("state", `{"protocol": "0.4", "boot": 1, "mode": "path"}`)
 	d := app.waitDevice(name, "state", func(d api.DeviceDetail) bool { return hasState(d.State) })
 	eq(t, *d.ProtocolSupported, false)
 	status, _, _ := app.sendCommand(name, map[string]any{"cmd": "stop"})
 	eq(t, status, 409)
 
-	m.pub("state", `{"protocol": "0.5", "boot": 1, "mode": "path"}`)
+	m.pub("state", `{"protocol": "0.7", "boot": 1, "mode": "path"}`)
 	app.waitDevice(name, "a supported protocol", func(d api.DeviceDetail) bool { return *d.ProtocolSupported })
 	m.pub("status", "offline")
 	d = app.waitDevice(name, "offline", func(d api.DeviceDetail) bool { return *d.Status == "offline" })

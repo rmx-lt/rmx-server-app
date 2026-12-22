@@ -21,9 +21,9 @@ type sample struct {
 	samples [][]any
 }
 
-func (r *rig) samples(board string) []sample {
+func (r *rig) samples() []sample {
 	var out []sample
-	for _, m := range r.takeJSON(board + "/monitor") {
+	for _, m := range r.takeJSON("monitor") {
 		s := sample{session: m["session"].(string), index: int(m["index"].(float64)), time: m["time"].(float64), rate: int(m["rate"].(float64)), metrics: m["metrics"].([]any)}
 		for _, row := range m["samples"].([]any) {
 			s.samples = append(s.samples, row.([]any))
@@ -40,15 +40,15 @@ func monCmd(session string, metrics string, rate int, extra ...string) []string 
 
 func TestMonitorStream(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m1", "monitor_start", monCmd("m-3", `["battery.v","battery.a"]`, 100)...)
-	a := r.wantAck("autopilot", "m1", "done", "")
+	r.cmd("m1", "monitor_start", monCmd("m-3", `["battery.v","battery.a"]`, 100)...)
+	a := r.wantAck("m1", "done", "")
 	res := a["result"].(map[string]any)
 	if res["budget"].(float64) != 400 || res["used"].(float64) != 200 {
 		t.Fatalf("result %v", res)
 	}
-	r.takeJSON("autopilot/monitor")
+	r.takeJSON("monitor")
 	r.advance(2 * time.Second)
-	got := r.samples("autopilot")
+	got := r.samples()
 	if len(got) < 9 || len(got) > 11 {
 		t.Fatalf("%d messages in 2 s, want one per 0.2 s", len(got))
 	}
@@ -72,7 +72,7 @@ func TestMonitorStream(t *testing.T) {
 		approx(t, "time between messages", dt, float64(len(got[i-1].samples))/100, 0.001)
 	}
 	// Whole stream is QoS 0.
-	for _, m := range r.msgs("autopilot/monitor") {
+	for _, m := range r.msgs("monitor") {
 		if m.qos != 0 || m.retain {
 			t.Fatal("monitor must be QoS 0")
 		}
@@ -81,17 +81,17 @@ func TestMonitorStream(t *testing.T) {
 
 func TestMonitorKeepAliveAndHold(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m1", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":4`)...)
-	r.takeJSON("autopilot/monitor")
+	r.cmd("m1", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":4`)...)
+	r.takeJSON("monitor")
 	r.advance(3 * time.Second)
 	// Extended with the same session and a new command id: the index goes on.
-	r.cmd("autopilot", "m2", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":4`)...)
-	r.wantAck("autopilot", "m2", "done", "")
-	if used := r.ack("autopilot", "m2")["result"].(map[string]any)["used"].(float64); used != 10 {
+	r.cmd("m2", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":4`)...)
+	r.wantAck("m2", "done", "")
+	if used := r.ack("m2")["result"].(map[string]any)["used"].(float64); used != 10 {
 		t.Fatalf("used %v: an extension must not count twice", used)
 	}
 	r.advance(3 * time.Second) // 6 s since the first start, 3 s since the extension
-	got := r.samples("autopilot")
+	got := r.samples()
 	total := 0
 	for _, s := range got {
 		if s.index != total {
@@ -104,23 +104,23 @@ func TestMonitorKeepAliveAndHold(t *testing.T) {
 	}
 	// It ends by itself 4 s after the last monitor_start.
 	r.advance(2 * time.Second)
-	r.takeJSON("autopilot/monitor")
+	r.takeJSON("monitor")
 	r.advance(2 * time.Second)
-	if len(r.takeJSON("autopilot/monitor")) != 0 {
+	if len(r.takeJSON("monitor")) != 0 {
 		t.Fatal("the stream did not end after its hold")
 	}
 	// The session id may be used again; the index starts from 0.
-	r.cmd("autopilot", "m3", "monitor_start", monCmd("s", `["battery.v"]`, 10)...)
+	r.cmd("m3", "monitor_start", monCmd("s", `["battery.v"]`, 10)...)
 	r.advance(500 * time.Millisecond)
-	got = r.samples("autopilot")
+	got = r.samples()
 	if len(got) == 0 || got[0].index != 0 {
 		t.Fatalf("restarted stream: %+v", got)
 	}
 	// Default hold is 10 s.
 	r.advance(10 * time.Second)
-	r.takeJSON("autopilot/monitor")
+	r.takeJSON("monitor")
 	r.advance(2 * time.Second)
-	if len(r.takeJSON("autopilot/monitor")) != 0 {
+	if len(r.takeJSON("monitor")) != 0 {
 		t.Fatal("the stream outlived the default hold of 10 s")
 	}
 }
@@ -138,48 +138,48 @@ func TestMonitorErrorsAndBudget(t *testing.T) {
 		"e8": monCmd("s", `["battery.v"]`, 10, `"hold":61`),
 		"e9": {`"session":"s","rate":10`},
 	} {
-		r.cmd("autopilot", id, "monitor_start", params...)
-		a := r.wantAck("autopilot", id, "failed", "bad_request")
+		r.cmd(id, "monitor_start", params...)
+		a := r.wantAck(id, "failed", "bad_request")
 		if a["result"] == nil || a["result"].(map[string]any)["budget"].(float64) != 400 {
 			t.Fatalf("%s: a failure must carry the budget: %v", id, a)
 		}
 	}
 	// Fills the budget: 4 metrics x 100.
-	r.cmd("autopilot", "b1", "monitor_start", monCmd("a", `["battery.v","battery.a","battery.power","blade.rpm"]`, 100)...)
-	if res := r.wantAck("autopilot", "b1", "done", "")["result"].(map[string]any); res["used"].(float64) != 400 {
+	r.cmd("b1", "monitor_start", monCmd("a", `["battery.v","battery.a","battery.power","blade.rpm"]`, 100)...)
+	if res := r.wantAck("b1", "done", "")["result"].(map[string]any); res["used"].(float64) != 400 {
 		t.Fatalf("%v", res)
 	}
-	r.cmd("autopilot", "b2", "monitor_start", monCmd("b", `["drive.left.rpm"]`, 10)...)
-	a := r.wantAck("autopilot", "b2", "failed", "over_budget")
+	r.cmd("b2", "monitor_start", monCmd("b", `["drive.left.rpm"]`, 10)...)
+	a := r.wantAck("b2", "failed", "over_budget")
 	if a["result"].(map[string]any)["used"].(float64) != 400 || a["result"].(map[string]any)["budget"].(float64) != 400 {
 		t.Fatalf("%v", a)
 	}
 	// A running session id with other metrics or rate: bad_request.
-	r.cmd("autopilot", "b3", "monitor_start", monCmd("a", `["battery.v"]`, 100)...)
-	r.wantAck("autopilot", "b3", "failed", "bad_request")
+	r.cmd("b3", "monitor_start", monCmd("a", `["battery.v"]`, 100)...)
+	r.wantAck("b3", "failed", "bad_request")
 	// Streams side by side, each with its own session; stopping one frees budget.
-	r.cmd("autopilot", "s1", "monitor_stop", `"session":"a"`)
-	r.wantAck("autopilot", "s1", "done", "")
-	r.cmd("autopilot", "b4", "monitor_start", monCmd("b", `["drive.left.rpm","drive.right.rpm"]`, 100)...)
-	r.cmd("autopilot", "b5", "monitor_start", monCmd("c", `["battery.v"]`, 50)...)
-	r.wantAck("autopilot", "b5", "done", "")
+	r.cmd("s1", "monitor_stop", `"session":"a"`)
+	r.wantAck("s1", "done", "")
+	r.cmd("b4", "monitor_start", monCmd("b", `["drive.left.rpm","drive.right.rpm"]`, 100)...)
+	r.cmd("b5", "monitor_start", monCmd("c", `["battery.v"]`, 50)...)
+	r.wantAck("b5", "done", "")
 	if r.m.ap.mon.used() != 250 {
 		t.Fatalf("used %d", r.m.ap.mon.used())
 	}
-	r.takeJSON("autopilot/monitor")
+	r.takeJSON("monitor")
 	r.advance(time.Second)
 	sessions := map[string]bool{}
-	for _, s := range r.samples("autopilot") {
+	for _, s := range r.samples() {
 		sessions[s.session] = true
 	}
 	if !sessions["b"] || !sessions["c"] || sessions["a"] {
 		t.Fatalf("sessions %v", sessions)
 	}
 	// monitor_stop of a session that is not running is done; without a session every stream stops.
-	r.cmd("autopilot", "s2", "monitor_stop", `"session":"zz"`)
-	r.wantAck("autopilot", "s2", "done", "")
-	r.cmd("autopilot", "s3", "monitor_stop")
-	r.wantAck("autopilot", "s3", "done", "")
+	r.cmd("s2", "monitor_stop", `"session":"zz"`)
+	r.wantAck("s2", "done", "")
+	r.cmd("s3", "monitor_stop")
+	r.wantAck("s3", "done", "")
 	if r.m.ap.mon.used() != 0 {
 		t.Fatal("streams still running")
 	}
@@ -187,49 +187,38 @@ func TestMonitorErrorsAndBudget(t *testing.T) {
 
 func TestMonitorEndsWhenTheServerLinkIsLost(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "a", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":60`)...)
-	r.cmd("gateway", "g", "monitor_start", monCmd("s", `["system.cpu"]`, 1, `"hold":60`)...)
-	r.wantAck("gateway", "g", "done", "")
+	r.cmd("a", "monitor_start", monCmd("s", `["battery.v"]`, 10, `"hold":60`)...)
 	r.advance(2 * time.Second)
 	r.serverStatus("offline")
 	r.advance(9 * time.Second)
-	if r.m.ap.mon.used() == 0 || r.m.gw.mon.used() == 0 {
+	if r.m.ap.mon.used() == 0 {
 		t.Fatal("streams ended before the link was lost (10 s)")
 	}
 	r.advance(2 * time.Second)
-	if r.m.ap.mon.used() != 0 || r.m.gw.mon.used() != 0 {
+	if r.m.ap.mon.used() != 0 {
 		t.Fatal("streams survived a lost server link")
 	}
 }
 
-func TestGatewayMonitor(t *testing.T) {
+func TestMonitorDataUsage(t *testing.T) {
 	r := newRig(t).online()
-	// The budget is 100 on the gateway.
-	r.cmd("gateway", "a", "monitor_start", monCmd("s", `["usage.total.up","usage.total.down","usage.ntrip.up","usage.ntrip.down","system.cpu","system.core0","system.core1","system.memory.free","system.memory.pct","usage.total.up"]`, 10)...)
-	r.wantAck("gateway", "a", "done", "")
-	r.cmd("gateway", "b", "monitor_start", monCmd("t", `["system.cpu"]`, 1)...)
-	a := r.wantAck("gateway", "b", "failed", "over_budget")
-	if a["result"].(map[string]any)["budget"].(float64) != 100 {
-		t.Fatalf("%v", a)
-	}
-	// Rates the gateway offers: 1, 2, 5, 10.
-	r.cmd("gateway", "c", "monitor_start", monCmd("u", `["usage.total.up"]`, 20)...)
-	r.wantAck("gateway", "c", "failed", "bad_request")
-	r.cmd("gateway", "d", "monitor_start", monCmd("u", `["signal.rssi"]`, 1)...)
-	r.wantAck("gateway", "d", "failed", "bad_request") // no fast rates
+	// The counters offer the rates 1, 2, 5, 10.
+	r.cmd("c", "monitor_start", monCmd("u", `["usage.total.up"]`, 20)...)
+	r.wantAck("c", "failed", "bad_request")
+	r.cmd("d", "monitor_start", monCmd("u", `["signal.rssi"]`, 1)...)
+	r.wantAck("d", "failed", "bad_request") // no fast rates
 	// A family member is named in full, and exists once it has data.
-	r.cmd("gateway", "e", "monitor_stop")
-	r.cmd("gateway", "f", "monitor_start", monCmd("v", `["usage.total.up","usage.mqtt.up.autopilot/telemetry"]`, 5)...)
-	r.wantAck("gateway", "f", "done", "")
-	r.cmd("gateway", "g", "monitor_start", monCmd("w", `["usage.mqtt.up.*"]`, 5)...)
-	r.wantAck("gateway", "g", "failed", "bad_request")
-	r.cmd("gateway", "h", "monitor_start", monCmd("x", `["usage.mqtt.up.autopilot/path/chunk"]`, 5)...)
-	r.wantAck("gateway", "h", "failed", "bad_request")
+	r.cmd("f", "monitor_start", monCmd("v", `["usage.total.up","usage.mqtt.up.telemetry"]`, 5)...)
+	r.wantAck("f", "done", "")
+	r.cmd("g", "monitor_start", monCmd("w", `["usage.mqtt.up.*"]`, 5)...)
+	r.wantAck("g", "failed", "bad_request")
+	r.cmd("h", "monitor_start", monCmd("x", `["usage.mqtt.up.path/chunk"]`, 5)...)
+	r.wantAck("h", "failed", "bad_request")
 	// Counters are sent as the running count and grow.
-	r.takeJSON("gateway/monitor")
+	r.takeJSON("monitor")
 	r.advance(3 * time.Second)
 	var vals []float64
-	for _, s := range r.samples("gateway") {
+	for _, s := range r.samples() {
 		for _, row := range s.samples {
 			vals = append(vals, row[0].(float64))
 		}
@@ -247,7 +236,7 @@ func TestGatewayMonitor(t *testing.T) {
 	}
 }
 
-// ---- chunk transfer, the board side -----------------------------------------------------------
+// ---- chunk transfer, the mower side -----------------------------------------------------------
 
 func newTestDownloader(timeout time.Duration) (*downloader, *[]string) {
 	var reqs []string

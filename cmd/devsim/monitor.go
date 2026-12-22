@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Monitor streams (wiki Mower-Protocol §15), the same on both boards: fast
+// Monitor streams (wiki Mower-Protocol §15): fast
 // samples of chosen metrics, a budget of values per second, kept alive by
 // repeating monitor_start.
 
@@ -33,8 +33,8 @@ type stream struct {
 
 type monitor struct {
 	budget  int
-	publish func(payload []byte) // <board>/monitor
-	// rates says whether name is a metric of the board's catalogue and which
+	publish func(payload []byte) // the monitor topic
+	// rates says whether name is a metric of the catalogue and which
 	// monitor rates it offers; value reads it now.
 	rates func(name string) (rates []int, ok bool)
 	value func(name string) any

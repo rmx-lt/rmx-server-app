@@ -30,8 +30,8 @@ const (
 // MaxPayloadBytes is the size limit of a JSON message on MQTT (§4).
 const MaxPayloadBytes = 4096
 
-// ProtocolMajor and ProtocolMinor are the contract version the server
-// implements (wiki Mower-Protocol §2).
+// ProtocolMajor and ProtocolMinor are the lowest contract version the server
+// accepts (wiki Mower-Protocol §2).
 const (
 	ProtocolMajor = 0
 	ProtocolMinor = 5
@@ -91,8 +91,8 @@ func ParseState(payload []byte) (State, error) {
 }
 
 // ProtocolSupported reports whether the server supports a mower that reports
-// protocol (wiki §2): the same major version. While the major version is 0 a
-// minor version may change anything, so then the minor must match too.
+// protocol (wiki §2): the same major version, and ProtocolMinor or a later minor
+// version, because those only add to it.
 func ProtocolSupported(protocol string) bool {
 	maj, min, ok := strings.Cut(protocol, ".")
 	if !ok {
@@ -103,10 +103,7 @@ func ProtocolSupported(protocol string) bool {
 	if err1 != nil || err2 != nil || major < 0 || minor < 0 {
 		return false
 	}
-	if major != ProtocolMajor {
-		return false
-	}
-	return major != 0 || minor == ProtocolMinor
+	return major == ProtocolMajor && minor >= ProtocolMinor
 }
 
 // Status values (§7.1).

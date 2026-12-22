@@ -37,9 +37,9 @@ foreach ($line in Get-Content .env) {
 }
 $devUser = if ($dotenv.DEV_USER) { $dotenv.DEV_USER.ToLower() } else { 'dev' }
 if (-not $SimName) { $SimName = if ($dotenv.DEVSIM_NAME) { $dotenv.DEVSIM_NAME } else { 'mower-sim' } }
-# Firmware (gateway/ and autopilot/ below) the server serves to the simulated mower.
+# Firmware (autopilot/ below) the server serves to the simulated mower.
 if (-not $dotenv.FIRMWARE_DIR -and -not $env:FIRMWARE_DIR) { $env:FIRMWARE_DIR = 'dev/firmware' }
-New-Item -ItemType Directory -Force -Path dev/firmware/gateway, dev/firmware/autopilot, .dev | Out-Null
+New-Item -ItemType Directory -Force -Path dev/firmware/autopilot, .dev | Out-Null
 
 # --- ports --------------------------------------------------------------------
 # A leftover server or web dev server on these ports would answer instead of

@@ -10,19 +10,19 @@ import (
 
 func TestCommandIDMemory(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "c-1", "manual_start")
-	first := r.ack("autopilot", "c-1")
+	r.cmd("c-1", "manual_start")
+	first := r.ack("c-1")
 	if first["state"] != "done" {
 		t.Fatal(first)
 	}
-	raw := r.msgs("autopilot/cmd/ack")
+	raw := r.msgs("cmd/ack")
 	firstBytes := raw[len(raw)-1].payload
 
 	// A repeat within 2 minutes does not run the command again: the same ack,
 	// byte for byte, comes back (a second manual_start would be wrong_mode).
 	r.advance(119 * time.Second)
-	r.cmd("autopilot", "c-1", "manual_start")
-	acks := r.msgs("autopilot/cmd/ack")
+	r.cmd("c-1", "manual_start")
+	acks := r.msgs("cmd/ack")
 	if len(acks) != len(raw)+1 || string(acks[len(acks)-1].payload) != string(firstBytes) {
 		t.Fatalf("repeat was not answered with the same ack: %s", acks[len(acks)-1].payload)
 	}
@@ -31,32 +31,32 @@ func TestCommandIDMemory(t *testing.T) {
 	}
 
 	// A new id with the same command runs, and fails: manual is not idle.
-	r.cmd("autopilot", "c-2", "manual_start")
-	r.wantAck("autopilot", "c-2", "failed", "wrong_mode")
+	r.cmd("c-2", "manual_start")
+	r.wantAck("c-2", "failed", "wrong_mode")
 
 	// After the memory time the id is new again.
 	r.advance(2 * time.Minute)
-	r.cmd("autopilot", "c-1", "manual_start")
-	if a := r.ack("autopilot", "c-1"); a["error"] != "wrong_mode" {
+	r.cmd("c-1", "manual_start")
+	if a := r.ack("c-1"); a["error"] != "wrong_mode" {
 		t.Fatalf("an old id was still remembered after 2 minutes: %v", a)
 	}
 }
 
 func TestCommandIDMemoryLongRunning(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "f", "follow", pointsJSON(r.geo(3, 0)))
+	r.cmd("f", "follow", pointsJSON(r.geo(3, 0)))
 	r.advance(time.Second)
 	// While the command runs, a repeat gets the "accepted" ack again.
-	n := len(r.acks("autopilot", "f"))
-	r.cmd("autopilot", "f", "follow", pointsJSON(r.geo(3, 0)))
-	acks := r.acks("autopilot", "f")
+	n := len(r.acks("f"))
+	r.cmd("f", "follow", pointsJSON(r.geo(3, 0)))
+	acks := r.acks("f")
 	if len(acks) != n+1 || acks[len(acks)-1]["state"] != "accepted" {
 		t.Fatalf("running repeat: %v", acks)
 	}
 	// After the end, the final ack.
 	r.advance(10 * time.Second)
-	r.cmd("autopilot", "f", "follow", pointsJSON(r.geo(3, 0)))
-	acks = r.acks("autopilot", "f")
+	r.cmd("f", "follow", pointsJSON(r.geo(3, 0)))
+	acks = r.acks("f")
 	if last := acks[len(acks)-1]; last["state"] != "done" {
 		t.Fatalf("finished repeat: %v", last)
 	}
@@ -71,66 +71,57 @@ func TestLostAcksAreAnsweredAgain(t *testing.T) {
 	if err := r.m.set("drop-acks", "1"); err != nil {
 		t.Fatal(err)
 	}
-	r.cmd("gateway", "g-1", "ping")
-	if len(r.acks("gateway", "g-1")) != 0 {
+	r.cmd("g-1", "speed_limit", `"limits":{"edge":0.2}`)
+	if len(r.acks("g-1")) != 0 {
 		t.Fatal("the ack was not lost")
 	}
-	// The server asks again with the same id; the gateway answers from memory.
-	r.cmd("gateway", "g-1", "ping")
-	a := r.wantAck("gateway", "g-1", "done", "")
-	if a["result"].(map[string]any)["pong"] != testName {
+	// The server asks again with the same id; the mower answers from memory.
+	r.cmd("g-1", "speed_limit", `"limits":{"edge":0.2}`)
+	a := r.wantAck("g-1", "done", "")
+	if a["result"].(map[string]any)["edge"] != 0.2 {
 		t.Fatalf("%v", a)
 	}
 	// A lost "accepted" does not start a second path.
 	_ = r.m.set("drop-acks", "1")
-	r.cmd("autopilot", "f", "follow", pointsJSON(r.geo(2, 0)))
-	r.cmd("autopilot", "f", "follow", pointsJSON(r.geo(2, 0)))
-	r.wantAck("autopilot", "f", "accepted", "")
+	r.cmd("f", "follow", pointsJSON(r.geo(2, 0)))
+	r.cmd("f", "follow", pointsJSON(r.geo(2, 0)))
+	r.wantAck("f", "accepted", "")
 	r.advance(8 * time.Second)
-	acks := r.acks("autopilot", "f")
+	acks := r.acks("f")
 	if acks[len(acks)-1]["state"] != "done" {
 		t.Fatal("no final ack")
 	}
 	// Drop N acks.
 	_ = r.m.set("drop-acks", "2")
-	r.cmd("gateway", "g-2", "ping")
-	r.cmd("gateway", "g-3", "ping")
-	r.cmd("gateway", "g-4", "ping")
-	if len(r.acks("gateway", "g-2"))+len(r.acks("gateway", "g-3")) != 0 || len(r.acks("gateway", "g-4")) != 1 {
+	r.cmd("g-2", "speed_limit", `"limits":{"edge":0.2}`)
+	r.cmd("g-3", "speed_limit", `"limits":{"edge":0.2}`)
+	r.cmd("g-4", "speed_limit", `"limits":{"edge":0.2}`)
+	if len(r.acks("g-2"))+len(r.acks("g-3")) != 0 || len(r.acks("g-4")) != 1 {
 		t.Fatal("drop-acks 2 did not drop exactly two acks")
 	}
 }
 
 func TestReceiverChecks(t *testing.T) {
 	r := newRig(t).online()
-	for _, board := range []string{"gateway", "autopilot"} {
-		for id, body := range map[string]string{
-			"x1": `not json`,
-		} {
-			r.toMower(board+"/cmd", []byte(body))
-			_ = id
+	r.toMower("cmd", []byte("not json"))
+	r.cmd("u-1", "dance")
+	r.wantAck("u-1", "failed", "unknown_cmd")
+	r.cmd("e-1", "stop", `"expires_at":1700000000`)
+	r.wantAck("e-1", "failed", "expired")
+	r.cmd("e-2", "stop", `"expires_at":"soon"`)
+	r.wantAck("e-2", "failed", "bad_request")
+	r.cmd("e-3", "stop", `"expires_at":9999999999`)
+	r.wantAck("e-3", "done", "")
+	r.toMower("cmd", []byte(`{"cmd":"stop"}`))
+	r.toMower("cmd", []byte(`{"id":"has space","cmd":"stop"}`))
+	bad := 0
+	for _, a := range r.takeJSON("cmd/ack") {
+		if a["error"] == "bad_request" {
+			bad++
 		}
-		r.cmd(board, "u-1", "dance")
-		r.wantAck(board, "u-1", "failed", "unknown_cmd")
-		r.cmd(board, "e-1", "ping", `"expires_at":1700000000`)
-		r.wantAck(board, "e-1", "failed", "expired")
-		r.cmd(board, "e-2", "ping", `"expires_at":"soon"`)
-		r.wantAck(board, "e-2", "failed", "bad_request")
-		r.cmd(board, "e-3", "ping", `"expires_at":`+"9999999999")
-		if a := r.ack(board, "e-3"); a["error"] == "expired" {
-			t.Fatalf("future expires_at refused: %v", a)
-		}
-		r.toMower(board+"/cmd", []byte(`{"cmd":"ping"}`))
-		r.toMower(board+"/cmd", []byte(`{"id":"has space","cmd":"stop"}`))
-		bad := 0
-		for _, a := range r.takeJSON(board + "/cmd/ack") {
-			if a["error"] == "bad_request" {
-				bad++
-			}
-		}
-		if bad != 4 {
-			t.Fatalf("%s: %d bad_request acks, want 4", board, bad)
-		}
+	}
+	if bad != 4 {
+		t.Fatalf("%d bad_request acks, want 4", bad)
 	}
 }
 
@@ -154,7 +145,7 @@ func TestNoClockRefusesExpiry(t *testing.T) {
 
 func TestLiveDrivingMovesAndStopsWithin500ms(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m", "manual_start")
+	r.cmd("m", "manual_start")
 	r.events()
 	x0, y0 := r.m.ap.x, r.m.ap.y
 	seq := 0
@@ -205,9 +196,12 @@ func TestLiveDrivingMovesAndStopsWithin500ms(t *testing.T) {
 
 func TestLiveDrivingTimeoutSwitchesBladeOff(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m", "manual_start")
-	r.cmd("autopilot", "b", "blade", `"on":true`)
+	r.cmd("m", "manual_start")
 	r.drive(1, 0.2, 0)
+	r.cmd("b", "blade", `"on":true,"rpm":2000`)
+	if !r.m.ap.blade {
+		t.Fatal("blade not on")
+	}
 	r.advance(600 * time.Millisecond)
 	if r.m.ap.blade {
 		t.Fatal("blade still on after a drive timeout")
@@ -226,7 +220,7 @@ func TestLiveDrivingSetpointRules(t *testing.T) {
 	if r.m.ap.speed != 0 {
 		t.Fatal("setpoint applied in idle")
 	}
-	r.cmd("autopilot", "m", "manual_start")
+	r.cmd("m", "manual_start")
 
 	// A setpoint with a seq not above the last applied one is dropped.
 	r.drive(10, 0.5, 0)
@@ -243,11 +237,11 @@ func TestLiveDrivingSetpointRules(t *testing.T) {
 	}
 
 	// More than 1 s old: dropped.
-	r.toMower("autopilot/drive", []byte(`{"seq":12,"time":`+jsonNum(tf(r.now)-1.5)+`,"v":0.1,"w":0}`))
+	r.toMower("drive", []byte(`{"seq":12,"time":`+jsonNum(tf(r.now)-1.5)+`,"v":0.1,"w":0}`))
 	if r.m.ap.tgtV != 0.3 {
 		t.Fatal("a stale setpoint was applied")
 	}
-	r.toMower("autopilot/drive", []byte(`{"seq":13,"time":`+jsonNum(tf(r.now)-0.5)+`,"v":0.1,"w":0}`))
+	r.toMower("drive", []byte(`{"seq":13,"time":`+jsonNum(tf(r.now)-0.5)+`,"v":0.1,"w":0}`))
 	if r.m.ap.tgtV != 0.1 {
 		t.Fatal("a setpoint 0.5 s old was dropped")
 	}
@@ -265,18 +259,18 @@ func TestLiveDrivingSetpointRules(t *testing.T) {
 	}
 
 	// Garbage is ignored.
-	r.toMower("autopilot/drive", []byte(`not json`))
-	r.toMower("autopilot/drive", []byte(`{"seq":16}`))
+	r.toMower("drive", []byte(`not json`))
+	r.toMower("drive", []byte(`{"seq":16}`))
 }
 
 func jsonNum(f float64) string { return strconv.FormatFloat(f, 'f', 3, 64) }
 
 func TestSeqForgottenOnModeEntry(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m", "manual_start")
+	r.cmd("m", "manual_start")
 	r.drive(5000, 0.3, 0)
-	r.cmd("autopilot", "s", "manual_stop")
-	r.cmd("autopilot", "m2", "manual_start")
+	r.cmd("s", "manual_stop")
+	r.cmd("m2", "manual_start")
 	r.drive(1, 0.2, 0) // the server may start counting anywhere
 	if r.m.ap.tgtV != 0.2 {
 		t.Fatal("seq was not forgotten when manual was entered again")
@@ -305,7 +299,7 @@ type batch struct {
 
 func (r *rig) batches() []batch {
 	var out []batch
-	for _, m := range r.takeJSON("autopilot/recording") {
+	for _, m := range r.takeJSON("recording") {
 		b := batch{session: m["session"].(string), index: int(m["index"].(float64)), fix: m["fix"].(string)}
 		for _, p := range m["points"].([]any) {
 			pp := p.([]any)
@@ -318,9 +312,9 @@ func (r *rig) batches() []batch {
 
 func TestRecordingProducesPointBatches(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "m", "manual_start")
-	r.cmd("autopilot", "rs", "record_start", `"session":"r-17"`)
-	r.wantAck("autopilot", "rs", "done", "")
+	r.cmd("m", "manual_start")
+	r.cmd("rs", "record_start", `"session":"r-17"`)
+	r.wantAck("rs", "done", "")
 	seq := 0
 	r.driveFor(&seq, 4*time.Second, 0.5, 0) // 2 m: about 20 points at 0.1 m
 	var all []batch
@@ -342,7 +336,7 @@ func TestRecordingProducesPointBatches(t *testing.T) {
 	approx(t, "spacing", math.Hypot(x1-x0, y1-y0), 0.1, 0.005)
 
 	// record_stop publishes what is held, then acks with the number of points.
-	r.cmd("autopilot", "rstop", "record_stop")
+	r.cmd("rstop", "record_stop")
 	tail := r.batches()
 	for _, b := range tail {
 		if b.index != next {
@@ -350,7 +344,7 @@ func TestRecordingProducesPointBatches(t *testing.T) {
 		}
 		next += len(b.points)
 	}
-	a := r.wantAck("autopilot", "rstop", "done", "")
+	a := r.wantAck("rstop", "done", "")
 	if n := int(a["result"].(map[string]any)["index"].(float64)); n != next || n < 18 {
 		t.Fatalf("record_stop index %d, points received %d", n, next)
 	}
@@ -361,7 +355,7 @@ func TestRecordingProducesPointBatches(t *testing.T) {
 
 func TestRecordingBatchLimits(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "rs", "record_start", `"session":"r-1","spacing":0.01`)
+	r.cmd("rs", "record_start", `"session":"r-1","spacing":0.01`)
 	seq := 0
 	r.m.ap.mode = "recording"
 	r.driveFor(&seq, 6*time.Second, 0.6, 0) // ~360 points at 1 cm
@@ -374,7 +368,7 @@ func TestRecordingBatchLimits(t *testing.T) {
 			t.Fatalf("batch of %d points", len(b.points))
 		}
 	}
-	r.cmd("autopilot", "rstop", "record_stop")
+	r.cmd("rstop", "record_stop")
 	total := 0
 	for _, b := range bs {
 		total += len(b.points)
@@ -385,7 +379,7 @@ func TestRecordingBatchLimits(t *testing.T) {
 		}
 		total += len(b.points)
 	}
-	a := r.ack("autopilot", "rstop")
+	a := r.ack("rstop")
 	if int(a["result"].(map[string]any)["index"].(float64)) != total {
 		t.Fatalf("index %v, points %d", a["result"], total)
 	}
@@ -393,7 +387,7 @@ func TestRecordingBatchLimits(t *testing.T) {
 
 func TestRecordingFixRules(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "rs", "record_start", `"session":"r-1"`)
+	r.cmd("rs", "record_start", `"session":"r-1"`)
 	seq := 0
 	_ = r.m.set("fix", "rtk_float")
 	r.driveFor(&seq, 2*time.Second, 0.5, 0)
@@ -431,11 +425,11 @@ func TestRecordingFixRules(t *testing.T) {
 
 func TestRecordingStopsOnLinkLoss(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "rs", "record_start", `"session":"r-9"`)
+	r.cmd("rs", "record_start", `"session":"r-9"`)
 	seq := 0
 	r.driveFor(&seq, 2*time.Second, 0.5, 0)
 	r.events()
-	r.takeJSON("autopilot/recording")
+	r.takeJSON("recording")
 	r.serverStatus("offline")
 	r.advance(11 * time.Second)
 	if r.m.ap.mode != "manual" {
@@ -454,12 +448,12 @@ func TestRecordingStopsOnLinkLoss(t *testing.T) {
 
 func TestRecordStartErrors(t *testing.T) {
 	r := newRig(t).online()
-	r.cmd("autopilot", "a", "record_start")
-	r.wantAck("autopilot", "a", "failed", "bad_request")
-	r.cmd("autopilot", "b", "record_start", `"session":"bad id"`)
-	r.wantAck("autopilot", "b", "failed", "bad_request")
-	r.cmd("autopilot", "c", "record_start", `"session":"ok","spacing":0`)
-	r.wantAck("autopilot", "c", "failed", "bad_request")
+	r.cmd("a", "record_start")
+	r.wantAck("a", "failed", "bad_request")
+	r.cmd("b", "record_start", `"session":"bad id"`)
+	r.wantAck("b", "failed", "bad_request")
+	r.cmd("c", "record_start", `"session":"ok","spacing":0`)
+	r.wantAck("c", "failed", "bad_request")
 	if r.m.ap.mode != "idle" {
 		t.Fatal("mode changed on a refused record_start")
 	}

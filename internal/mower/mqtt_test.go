@@ -176,7 +176,7 @@ func TestParseStatus(t *testing.T) {
 
 func TestProtocolSupported(t *testing.T) {
 	for v, want := range map[string]bool{
-		"0.5": true, "0.1": false, "0.6": false, "0.0": false, "1.0": false, "1.1": false,
+		"0.4": false, "0.5": true, "0.7": true, "0.10": true, "0.1": false, "0.0": false, "1.0": false, "1.1": false,
 		"": false, "0": false, "x.y": false, "0.5.2": false, "-1.1": false,
 	} {
 		if got := ProtocolSupported(v); got != want {
