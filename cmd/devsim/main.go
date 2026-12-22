@@ -10,6 +10,8 @@
 //	go run ./cmd/devsim ctl fix none           # flip a switch of the running one
 //	go run ./cmd/devsim send manual_start
 //	go run ./cmd/devsim send follow 'points=[[54.687157,25.279652]]'
+//	go run ./cmd/devsim ca                     # test certificates for the local server
+//	go run ./cmd/devsim enroll                 # a new mower that needs a one-time code
 //
 // Settings come from .env like the server's: MQTT_HOST, MQTT_PORT,
 // MQTT_TOPIC_PREFIX, TEST_DEVICE_PASSWORD (device login test-device) and
@@ -73,6 +75,10 @@ func run(args []string) int {
 			return send(b, args[1:])
 		case "ctl":
 			return ctl(args[1:])
+		case "ca":
+			return ca(args[1:])
+		case "enroll":
+			return enroll(b, args[1:])
 		}
 	}
 	fs := flag.NewFlagSet("devsim", flag.ContinueOnError)

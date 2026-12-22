@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { readLastMapId, rememberLastMapId } from "../pageStore";
+import { readLastMapId, rememberLastMapId, startPage } from "../pageStore";
 
 const store = new Map<string, string>();
 const working = {
@@ -19,6 +19,13 @@ test("the last map id is kept and forgotten", () => {
     expect(readLastMapId()).toBe(7);
     rememberLastMapId(null);
     expect(readLastMapId()).toBeNull();
+});
+
+test("the link of a mower starts at its page, everything else at the last map or Home", () => {
+    expect(startPage("/")).toBe("home");
+    rememberLastMapId(7);
+    expect(startPage("/")).toBe("workbench");
+    expect(startPage("/approve")).toBe("approve");
 });
 
 test("a bad stored value reads as none", () => {

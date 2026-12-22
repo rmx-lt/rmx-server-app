@@ -140,13 +140,24 @@ export class Browser {
     }
 
     async key(type: "keyDown" | "keyUp", code: string, key: string): Promise<void> {
-        const windowsVirtualKeyCode = { ArrowUp: 38, ArrowLeft: 37, Space: 32, Enter: 13 }[code] ?? code.charCodeAt(3);
+        const windowsVirtualKeyCode = { ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, Space: 32, Enter: 13, Tab: 9 }[code] ?? code.charCodeAt(3);
         await this.view.cdp("Input.dispatchKeyEvent", { type, code, key, windowsVirtualKeyCode });
+    }
+
+    /** Presses and releases a key that does something in a page without a mouse. */
+    async press(code: "Tab" | "Enter" | "Space" | "ArrowDown"): Promise<void> {
+        const text = { Enter: "\r", Space: " ", Tab: undefined, ArrowDown: undefined }[code];
+        await this.view.cdp("Input.dispatchKeyEvent", { type: "keyDown", code, key: code === "Space" ? " " : code, text, windowsVirtualKeyCode: { Enter: 13, Space: 32, Tab: 9, ArrowDown: 40 }[code] });
+        await this.key("keyUp", code, code === "Space" ? " " : code);
+    }
+
+    async type(text: string): Promise<void> {
+        await this.view.cdp("Input.insertText", { text });
     }
 
     async fill(name: string, text: string): Promise<void> {
         await this.tap(name);
-        await this.view.cdp("Input.insertText", { text });
+        await this.type(text);
     }
 
     async screenshot(path: string): Promise<void> {

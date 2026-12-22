@@ -44,7 +44,7 @@ type apState struct {
 	Recording  *string            `json:"recording"`
 	Fault      *faultInfo         `json:"fault"`
 	SpeedLimit map[string]float64 `json:"speed_limit"`
-	CertUntil  *float64           `json:"cert_until"` // null: no direct link in the simulator
+	CertUntil  *int64             `json:"cert_until"`
 	Time       *float64           `json:"time"`
 }
 
@@ -786,7 +786,7 @@ func (a *autopilot) publishState(now time.Time) {
 		control = &a.control
 	}
 	s := apState{Protocol: protocolVersion, Boot: a.st.Boot, Firmware: a.version, Previous: a.st.Previous,
-		Partition: a.st.Partition, Mode: a.mode, Control: control, Paused: a.paused, Path: a.pathID, Recording: a.recording, Fault: a.fault, SpeedLimit: a.limits()}
+		Partition: a.st.Partition, Mode: a.mode, Control: control, Paused: a.paused, Path: a.pathID, Recording: a.recording, Fault: a.fault, SpeedLimit: a.limits(), CertUntil: a.cfg.certUntil}
 	key, _ := json.Marshal(s)
 	if string(key) == a.lastState {
 		return
