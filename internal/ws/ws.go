@@ -188,7 +188,9 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 	// request runs. It never waits for a request.
 	queue, newest := make(chan request, maxWaiting), make(chan request, 1)
 	running := make(chan struct{}, maxWaiting) // the ones of the lane Now
+	s.sockets.Add(1) // a stop that it reads last still counts
 	go func() {
+		defer s.sockets.Done()
 		defer close(queue)
 		for {
 			kind, data, err := conn.Read(ctx)
