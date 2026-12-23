@@ -36,6 +36,8 @@ export class ApiRequestError extends Error {
         readonly status: number,
         readonly code: ErrorCode | "unreachable",
         message: string,
+        /** Seconds to wait (429), when the server says so. */
+        readonly retryAfter: number | null = null,
     ) {
         super(message);
         this.name = "ApiRequestError";
@@ -61,7 +63,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
     }
     if (!res.ok) {
         const err = (await res.json().catch(() => null)) as ApiError | null;
-        throw new ApiRequestError(res.status, err?.code ?? "internal", err?.message ?? `HTTP ${res.status}`);
+        throw new ApiRequestError(res.status, err?.code ?? "internal", err?.message ?? `HTTP ${res.status}`, Number(res.headers.get("retry-after")) || null);
     }
     if (res.status === 204) return undefined as T;
     return (await res.json()) as T;

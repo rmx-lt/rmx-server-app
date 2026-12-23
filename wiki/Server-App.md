@@ -770,6 +770,31 @@ starts without signing. Everything else works. If the key is lost, the server ma
 a new key and needs a new certificate. The broker then refuses every login
 certificate from the old key.
 
+### The page for the code
+
+The page of the mower links to `/approve#<code>`. The page is also in the side panel of
+Home ("Connect a mower"). Code: `web/src/features/approve/` and
+`web/src/layouts/approve-window/`.
+
+1. The person types the code. A link fills it in. The app then removes the code
+   from the address, so it is not in the history of the browser. It keeps the code
+   during a login.
+2. The person chooses the name of the mower. The page marks a name that is in use.
+3. The page shows the code again, and what will happen. The person must confirm that
+   the page of the mower shows this code. Only then the button works.
+4. The page shows the result. It asks the server every 3 s until the mower is
+   connected or the code ended.
+
+A link never approves a code by itself. The page has two warnings:
+
+- Somebody sent the code or the link: stop, because a stranger can also ask for a code.
+- The name is in use: a mower that works with this name can lose its connection.
+  The button is then red and says "Replace the access".
+
+The page does not use the word certificate. It says "access". When the server refuses
+a name, the page also shows the text of the server, for the person who runs it.
+If another person used the code before, the page says so and shows the name.
+
 ### The requests of the app
 
 All of them need a session. A code is always in the body and never in the
@@ -1437,9 +1462,9 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
   scripts/build.ts      production build → dist/
   src/
     app/                main, App, login gate, WebSocket keep-alive
-    layouts/            the shell: home-window/, workbench-window/ (side-panel, top-bar, canvas, right-panel, settings), bottom-bar/, account/; composes features
+    layouts/            the shell: home-window/, approve-window/ (the code of a mower), workbench-window/ (side-panel, top-bar, canvas, right-panel, settings), bottom-bar/, account/; composes features
     features/<name>/    {components,hooks,stores,data,utils,types}; auth + the blade-terminal features
-    model/              state several features share (the open map, the map list, the page: Home or workbench, the connection)
+    model/              state several features share (the open map, the map list, the page: Home, workbench or the code of a mower, the connection)
     data/               the functions features call
       api/              http + WebSocket clients; generated/ (cmd/gen-ts output, committed)
       planning/         maps (load, save, conversion to the wire format), settings
@@ -1509,7 +1534,9 @@ renames the login). The script:
   waits for the next save. Ctrl+C stops all three;
 - sets `FIRMWARE_DIR=dev/firmware` (with `autopilot/` below it,
   gitignored) when `.env` sets none: drop any `<version>.bin` into that
-  subdirectory.
+  subdirectory;
+- makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`,
+  `DEVICE_ROOT_CERT` and `DIRECT_CERT_DIR` to them, when none of the three is set.
 
 
 **Simulated mower** (`cmd/devsim`). One device on the local broker, written from
@@ -1607,6 +1634,30 @@ go run ./cmd/devsim send speed_limit 'limits={"edge":0.2,"max":null}'
 go run ./cmd/devsim ctl fix rtk_float
 go run ./cmd/devsim -name mower-02                     # a second mower
 ```
+
+**A simulated mower that needs a code.** `devsim enroll` plays
+[Mower-Protocol](Mower-Protocol) §18, separate from the simulated mower that
+`bun run dev` starts:
+
+```powershell
+go run ./cmd/devsim enroll                        # start it while bun run dev runs
+curl -X POST http://127.0.0.1:18092/expire        # its certificates count as ended
+```
+
+1. Open <http://127.0.0.1:18092/>. This is the page of the mower. It shows a code and a
+   link. As on the real mower, it asks for a code only while its page is open.
+2. Follow the link and approve the code, for example as `mower-test-1`.
+3. The mower collects its certificates, does the checks of §18.4 and runs as the
+   simulated mower with that name.
+
+It keeps the certificates in `.dev/devsim-certs.json`. Delete the file to start as
+a new mower. The local broker has no TLS, so the login to the broker still uses
+`test-device`.
+
+`devsim ca` makes the files that the server needs: a test root, the signing key with
+its certificate, and the link certificates of `mower-test-1` and `mower-test-2`
+(`-names` changes them). Do not use the name of a real mower here. The app brings a
+newer link certificate to the mower, and a test certificate breaks its direct link.
 
 The server stores what the mower reports ([Mower ingest](#mower-ingest)),
 sends commands and live-driving setpoints and serves chunk transfer
@@ -1730,6 +1781,15 @@ run `bun run e2e`:
 `bun run e2e -t "laptop"` runs one size, over both connections. With
 `-t "laptop through the server"`, only the second one runs. The tests of one size share the page, so
 one test alone (`-t "laptop the blade"`) does not work.
+
+`bun run e2e:approve` (in `web/`) tests [the page for the code](#the-page-for-the-code)
+in the same browser, on a phone and on a laptop. It uses the real server, the
+database, the broker and `devsim enroll`, so it needs Go and the compose stack. It
+makes its own database, topic prefix and test certificates. It does a first setup, a new
+setup after the certificates ended, and a setup with the keyboard only. It also
+tests wrong, used and old codes, a name without a link certificate, a server
+without a signing certificate, and too many wrong codes. It takes about one
+minute. CI runs it in the job **integration**.
 
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).

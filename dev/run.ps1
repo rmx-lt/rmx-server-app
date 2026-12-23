@@ -85,6 +85,17 @@ function Stop-Tree($proc) {
 Say 'building'
 if (-not (Build)) { throw 'go build failed' }
 
+# Test certificates, so the server can approve the code of a simulated mower
+# (`go run ./cmd/devsim enroll`). Not when .env has its own.
+$caVars = 'DEVICE_CA_DIR', 'DEVICE_ROOT_CERT', 'DIRECT_CERT_DIR'
+if (-not ($caVars | Where-Object { $dotenv[$_] -or [Environment]::GetEnvironmentVariable($_) })) {
+    & $sim ca -dir .dev/ca
+    if ($LASTEXITCODE -ne 0) { throw 'devsim ca failed' }
+    $env:DEVICE_CA_DIR = '.dev/ca/device-ca'
+    $env:DEVICE_ROOT_CERT = '.dev/ca/root.pem'
+    $env:DIRECT_CERT_DIR = '.dev/ca/direct-certs'
+}
+
 # Dev login with password 123. The CLI refuses passwords under 12 characters
 # (production rule), so create the user with a throwaway one (this also runs the
 # migrations; it fails harmlessly when the user exists), then write the Argon2id

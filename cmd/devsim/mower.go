@@ -17,6 +17,7 @@ type simConfig struct {
 	version      string
 	statePath    string
 	clock        func() time.Time
+	certUntil    *int64 // the end of the link certificate in the state; null: none stored
 
 	usagePeriod time.Duration // telemetry period of the data usage and the signal (60 s in the contract)
 	restart     time.Duration // how long the mower is away on restart

@@ -5,9 +5,11 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { takeCodeFromAddress } from "@/features/approve/stores/approveCodeStore";
 import { initTheme } from "@/utils/theme";
 
 initTheme();
+takeCodeFromAddress();
 
 const elem = document.getElementById("root")!;
 const app = (

@@ -1,7 +1,10 @@
 import { create } from "zustand";
 
-/** Which page shows: Home (the maps) or the workbench (the open map). No router: this is the whole navigation. */
-export type Page = "home" | "workbench";
+/** Which page shows: Home (the maps), the workbench (the open map) or the page that approves the code of a mower. No router: this is the whole navigation. */
+export type Page = "home" | "workbench" | "approve";
+
+/** The page of a mower links here, with its code after the "#" (wiki Mower-Protocol §18). */
+export const APPROVE_PATH = "/approve";
 
 const LAST_MAP_KEY = "rmx:last-map";
 
@@ -25,8 +28,14 @@ export function rememberLastMapId(id: number | null): void {
     }
 }
 
-export const usePageStore = create<{ page: Page; setPage: (page: Page) => void }>()((set) => ({
+/** The page at the start. */
+export function startPage(path: string): Page {
+    if (path === APPROVE_PATH) return "approve";
     // Home right away for a first visit, so the workbench does not flash.
-    page: readLastMapId() === null ? "home" : "workbench",
+    return readLastMapId() === null ? "home" : "workbench";
+}
+
+export const usePageStore = create<{ page: Page; setPage: (page: Page) => void }>()((set) => ({
+    page: startPage(globalThis.location?.pathname ?? "/"),
     setPage: (page) => set({ page }),
 }));
