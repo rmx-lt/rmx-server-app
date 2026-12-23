@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -81,6 +82,11 @@ func Connect(ctx context.Context, url string, maxConns int32) (*Pool, error) {
 // them in _sqlx_migrations. A database that has that table but no goose table
 // yet is adopted first: its versions are copied over, so nothing runs twice.
 // The old table stays, which keeps a rollback to the Rust image possible.
+//
+// The jobs of TimescaleDB stand still while migrations run. A policy job that
+// reads its hypertable at the moment when a migration drops it reads a null
+// pointer, and that crash restarts the whole database server
+// (rmx-server-app#251, also in TimescaleDB 2.32.3).
 func Migrate(ctx context.Context, pool *Pool) error {
 	conn := stdlib.OpenDBFromPool(pool)
 	defer conn.Close()
@@ -92,10 +98,42 @@ func Migrate(ctx context.Context, pool *Pool) error {
 	if err != nil {
 		return fmt.Errorf("database migration failed: %w", err)
 	}
+	pending, err := provider.HasPending(ctx)
+	if err != nil {
+		return fmt.Errorf("database migration failed: %w", err)
+	}
+	// Always, also with nothing to do: an earlier run can have ended before it.
+	defer setJobs(context.WithoutCancel(ctx), conn, "start")
+	if !pending {
+		return nil
+	}
+	// The first migration makes the extension too, but then its jobs run already.
+	if _, err := conn.ExecContext(ctx, "CREATE EXTENSION IF NOT EXISTS timescaledb"); err != nil {
+		return fmt.Errorf("database migration failed: %w", err)
+	}
+	setJobs(ctx, conn, "stop")
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("database migration failed: %w", err)
 	}
 	return nil
+}
+
+// setJobs starts or stops the background jobs of TimescaleDB in this database.
+// "stop" returns when they ended. It needs a superuser. A failure is only
+// logged: the server works without the jobs, and old data stays uncompressed.
+func setJobs(ctx context.Context, conn *sql.DB, action string) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var ok bool
+	err := conn.QueryRowContext(ctx, "SELECT _timescaledb_functions."+action+"_background_workers()").Scan(&ok)
+	switch {
+	case err != nil:
+		slog.Warn("the TimescaleDB jobs did not "+action, "error", err)
+	case !ok && action == "stop":
+		slog.Warn("the TimescaleDB jobs did not stop")
+	case !ok:
+		slog.Info("the TimescaleDB jobs wait for a free worker")
+	}
 }
 
 // adoptSqlx records the migrations sqlx already applied as applied in goose's table.
