@@ -72,8 +72,20 @@ type cmdMsg struct {
 	Raw        json.RawMessage `json:"-"`
 }
 
-// nextCmd is the next command on the cmd topic.
+// nextCmd is the next command on the cmd topic. The question for the geometry,
+// which the server asks by itself, gets the answer of an older firmware here.
 func (s *sim) nextCmd(within time.Duration) (cmdMsg, bool) {
+	s.t.Helper()
+	for deadline := time.Now().Add(within); ; {
+		c, ok := s.anyCmd(time.Until(deadline))
+		if !ok || c.Cmd != "geometry" {
+			return c, ok
+		}
+		s.ack(c.ID, c.Cmd, "failed", `,"error":"unknown_cmd","message":"unknown command"`)
+	}
+}
+
+func (s *sim) anyCmd(within time.Duration) (cmdMsg, bool) {
 	s.t.Helper()
 	b, ok := s.dev.nextOnFor(s.dev.topic("cmd"), within)
 	if !ok {
@@ -173,7 +185,7 @@ func TestCommandIsAcknowledged(t *testing.T) {
 			t.Errorf("%s: %d %s", c.why, s, body)
 		}
 	}
-	if m.dev.nextOnNothing(m.dev.topic("cmd"), 300*time.Millisecond) {
+	if _, ok := m.nextCmd(300 * time.Millisecond); ok {
 		t.Fatal("a refused command was published")
 	}
 
@@ -222,11 +234,12 @@ func TestCommandIsAcknowledged(t *testing.T) {
 		t.Fatalf("%+v", failed)
 	}
 
-	// The list shows both, newest first.
+	// The list shows both, newest first, above the question for the geometry.
 	status, _, body = app.req(app.http, "GET", "/api/devices/"+name+"/commands", nil)
 	eq(t, status, 200)
 	list := decode[api.CommandList](t, body)
-	eq(t, len(list.Commands), 2)
+	eq(t, len(list.Commands), 3)
+	eq(t, list.Commands[2].Cmd, "geometry")
 	eq(t, list.Commands[0].ID, follow.ID)
 }
 
@@ -376,7 +389,7 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	if !isError(socket.await("w1")) {
 		t.Fatal("an unknown metric was accepted")
 	}
-	if m.dev.nextOnNothing(m.dev.topic("cmd"), 200*time.Millisecond) {
+	if _, ok := m.nextCmd(200 * time.Millisecond); ok {
 		t.Fatal("a refused watch was sent to the mower")
 	}
 

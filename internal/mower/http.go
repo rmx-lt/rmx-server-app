@@ -26,6 +26,8 @@ func (s *Service) Routes(r *httpx.Router) {
 	p.HandleFunc("GET /api/devices/{name}/commands/{id}", s.handleCommand)
 	p.HandleFunc("GET /api/devices/{name}/monitor", s.handleMonitor)
 	p.HandleFunc("GET /api/devices/{name}/direct-cert", s.handleDirectCert)
+	p.HandleFunc("GET /api/devices/{name}/geometry", s.handleGeometry)
+	p.HandleFunc("PUT /api/devices/{name}/geometry", s.handleEditGeometry)
 	p.HandleFunc("GET /api/devices/{name}/logs", s.handleLogs)
 	p.HandleFunc("GET /api/devices/{name}/crash-reports", s.handleCrashReports)
 	p.HandleFunc("GET /api/devices/{name}/crash-reports/{sha256}", s.handleCrashReport)

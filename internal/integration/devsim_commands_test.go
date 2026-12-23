@@ -35,11 +35,11 @@ type simMower struct {
 	set  func(name, value string)
 }
 
-func newSimMower(t *testing.T, app *testApp) *simMower {
+func newSimMower(t *testing.T, app *testApp, sets ...string) *simMower {
 	t.Helper()
 	a := *app // the same server, but failures go to this test
 	a.t = t
-	name, set := startDevsimSwitches(t, &a)
+	name, set := startDevsimSwitches(t, &a, sets...)
 	return &simMower{testApp: &a, name: name, set: set}
 }
 
@@ -391,7 +391,7 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 			}
 		}
 		for _, c := range m.commands() {
-			if c.Cmd != "ntrip_set" { // the server's own
+			if c.Cmd != "ntrip_set" && c.Cmd != "geometry" { // the server's own
 				t.Errorf("%s was sent", c.Cmd)
 			}
 		}

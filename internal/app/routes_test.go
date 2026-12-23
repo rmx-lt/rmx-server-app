@@ -69,6 +69,7 @@ func TestProtectedRoutes(t *testing.T) {
 		"GET /api/devices/{name}/crash-reports/{sha256}",
 		"GET /api/devices/{name}/direct-cert",
 		"GET /api/devices/{name}/events",
+		"GET /api/devices/{name}/geometry",
 		"GET /api/devices/{name}/history",
 		"GET /api/devices/{name}/logs",
 		"GET /api/devices/{name}/monitor",
@@ -83,6 +84,7 @@ func TestProtectedRoutes(t *testing.T) {
 		"POST /api/mower-codes/approve",
 		"POST /api/mower-codes/lookup",
 		"PUT /api/device-ca/certificate",
+		"PUT /api/devices/{name}/geometry",
 		"PUT /api/maps/{id}",
 		"PUT /api/settings/{key}",
 	}

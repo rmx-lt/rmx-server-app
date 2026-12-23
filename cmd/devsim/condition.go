@@ -23,6 +23,18 @@ var geometry = json.RawMessage(`{"outline":[[-0.15,0.1375],[-0.15,-0.1375],[0.20
 	`"wheels":{"track_width":0.375,"diameter":0.3,"width":0.05},"antenna":[0.18,0],` +
 	`"blades":[{"centre":[0.18,0],"diameter":0.22}],"cut_width":0.22}`)
 
+// wheels are the ones of geometry, so the movement fits what the mower tells.
+var wheels = func() (w struct {
+	TrackWidth float64 `json:"track_width"`
+	Diameter   float64 `json:"diameter"`
+}) {
+	g := struct{ Wheels any }{&w}
+	if err := json.Unmarshal(geometry, &g); err != nil {
+		panic(err)
+	}
+	return w
+}()
+
 // condTasks lists the tasks with the least free stack first; core null: it can run on both.
 var condTasks = json.RawMessage(`{"count":6,"tasks":[` +
 	`{"name":"IDLE0","core":0,"priority":0,"cpu":88,"stack_free":620},` +

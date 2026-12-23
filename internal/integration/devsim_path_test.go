@@ -38,7 +38,7 @@ func startDevsim(t *testing.T, app *testApp) string {
 }
 
 // startDevsimSwitches is startDevsim with a function that flips a switch of the simulated mower.
-func startDevsimSwitches(t *testing.T, app *testApp) (name string, set func(name, value string)) {
+func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name string, set func(name, value string)) {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "devsim")
 	if runtime.GOOS == "windows" {
@@ -49,7 +49,11 @@ func startDevsimSwitches(t *testing.T, app *testApp) (name string, set func(name
 	}
 	name = "it-" + randomHex(4)
 	ctx, stop := context.WithCancel(context.Background())
-	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", "127.0.0.1:0", "-usage-period", "2s")
+	args := []string{"-name", name, "-state", "-", "-control", "127.0.0.1:0", "-usage-period", "2s"}
+	for _, s := range sets {
+		args = append(args, "-set", s)
+	}
+	sim := exec.CommandContext(ctx, bin, args...)
 	sim.Env = append(os.Environ(), "MQTT_TOPIC_PREFIX="+app.prefix)
 	sim.Stdout = os.Stderr
 	logs, err := sim.StderrPipe()

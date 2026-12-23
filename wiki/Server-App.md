@@ -90,6 +90,7 @@ stays, so nothing runs twice.
 | `mower_codes` | plain table | the open one-time codes: `public_key` of the mower (primary key), `device_hash` (SHA-256 of the device code), `user_code`, `ends_at`, `cert` (→ `mower_certs`, null before the approval) |
 | `mower_logs` | plain table | log lines: `device`, `boot`, `line` (its number since the start), `uptime`, `time`, `estimated` (the server worked the time out), `level`, `part`, `text`, `received_at`; primary key `device` + `boot` + `line`. Kept for 14 days. See [Logs and crash reports](#logs-and-crash-reports) |
 | `crash_reports` | plain table | per `device` and `sha256`: `size`, `elf_sha256`, `task`, `reason`, `boot`, `reported_at`, `downloads` (when downloads of the last 24 hours began), `received_at` and `data` (bytea; both null while only the mower has the report), `secrets_removed` |
+| `mower_geometry` | plain table | per `device`: `source` (`mower` or `default`), `doc` (JSONB: the geometry), `firmware` (of the last answer), `updated_at`, `edited_by`. See [Geometry](#geometry) |
 | `paths` | plain table | the path files the mower downloads: `id` (primary key; the path id of [Mower-Protocol](Mower-Protocol) §11), `doc` (bytea, the file's bytes exactly as the mower gets them, at most 1 MiB), `size` and `sha256` (both generated from `doc`, so they cannot disagree with it), `created_at` |
 | `telemetry` | hypertable | `time`, `device`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
 
@@ -343,8 +344,9 @@ says what the server does with it. Code: `internal/mower/` (`mqtt.go` payloads,
 `internal/api/mower.go`. The command acks and monitor samples, which arrive in the
 same queue, are handled by [Mower commands](#mower-commands).
 
-**The server holds no formulas or hardware constants.** It stores and shows
-what the mower sends. The one thing it knows about a mower is the list of keys
+**The server holds no formulas or hardware constants**, except the default
+[geometry](#geometry) for older firmware. It stores and shows
+what the mower sends. The one other thing it knows about a mower is the list of keys
 of §16.4 (`Keys` in `catalogue.go`); everything else (which values exist,
 their units, ranges and warning levels) comes from the mower's catalogue.
 
@@ -455,6 +457,8 @@ All routes need a session; every user sees every device.
 | `GET /api/devices/{name}` | `DeviceDetail`: `status`, `state` (as sent), `boot`, `protocol_supported`, `catalogue` (the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
 | `GET /api/devices/{name}/history?metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
 | `GET /api/devices/{name}/events?limit=` | `DeviceEventList`, newest first (default 100, at most 1000) |
+| `GET /api/devices/{name}/geometry` | `DeviceGeometry`: `source`, `geometry`, `firmware`, `updated_at`, `edited_by`; 404 before the first answer of the mower |
+| `PUT /api/devices/{name}/geometry` | takes a `Geometry` and replaces the default values; 409 when the values come from the mower |
 | `GET /api/devices/{name}/logs` | `MowerLog`, oldest first; optional `from`, `to` (RFC 3339), `level` (that level and every more serious one), `limit` (default 500, at most 5000; the newest are kept and `truncated` says so) |
 | `GET /api/devices/{name}/crash-reports` | `CrashReportList`, newest first, also the reports that only the mower has (`received_at` is null) |
 | `GET /api/devices/{name}/crash-reports/{sha256}` | the bytes of the report, as a download; 404 while the server does not have them |
@@ -474,8 +478,28 @@ Pushed to every open socket (no request):
 
 | `type` | Fields | When |
 |---|---|---|
-| `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), `event`, `log` or `crash_report`; the client loads the device, the log or the reports again |
+| `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), `event`, `log`, `crash_report` or `geometry`; the client loads what changed again |
 | `telemetry` | `device`, `time`, `boot`, `values` (`metric`, `value`) | every telemetry message stored, so a live view needs no polling |
+
+### Geometry
+
+The contract is [Mower-Protocol](Mower-Protocol#8-autopilot-commands) §8. Code:
+`geometry.go` in `internal/mower/`, wire types in `internal/api/geometry.go`.
+
+When a state arrives, the server sends the command `geometry` in two cases: it has
+no geometry of this mower, or the `firmware` in the state is not the one of the
+last answer. If the answer is lost, fails or does not follow the contract, the
+next state brings the question again. The command is in the list of commands,
+without a user.
+
+| Answer | What the server stores |
+|---|---|
+| `done` | the values, with the source `mower`. Nobody can edit them. They replace edited default values |
+| `unknown_cmd` | the default values, with the source `default`, if it has no values yet. A user can edit them. If it has values, they stay: edited ones, and the ones that the mower gave with newer firmware |
+
+The default values are the ones of [Mower-Hardware](Mower-Hardware#geometry). The
+server refuses a geometry with fewer than 3 or more than 32 points in the
+outline, more than 16 blades, a size of 0 or a number above 5 m.
 
 ### Logs and crash reports
 
@@ -1429,7 +1453,8 @@ internal/
                           (transfer/ serves chunks; mower/ also holds the command sender,
                           the drive and monitor streams, the caster settings,
                           the one-time codes: enroll.go, enroll_http.go, and the
-                          logs and crash reports: logs.go, crash.go, redact.go)
+                          logs and crash reports: logs.go, crash.go, redact.go;
+                          geometry.go: the shape of each mower)
   integration/          harness (fresh database, own topic prefix, logged-in client)
                           + one _test.go per domain
   arch/                 arch_test.go: the import rules below; contracts_test.go: the Module map
@@ -1489,7 +1514,7 @@ A new link is a line in `links` with the reason, and a line here.
 |---|---|---|---|---|---|
 | `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
 | `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
-| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes`, `mower_logs`, `crash_reports` | `mower.go`, `command.go`, `enroll.go`, `logs.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor`, `log`, `crash/info`, `crash/chunk`, `crash/res` | `cmd`, `drive`, `crash/req`, `crash/done` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
+| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes`, `mower_logs`, `crash_reports`, `mower_geometry` | `mower.go`, `command.go`, `enroll.go`, `logs.go`, `geometry.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor`, `log`, `crash/info`, `crash/chunk`, `crash/res` | `cmd`, `drive`, `crash/req`, `crash/done` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
 | `transfer` | `paths` | none | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | none |
 
 Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
@@ -1653,7 +1678,7 @@ bridge link between the boards (§14) is not simulated.
   `from_point` continues. Pauses for command, link or fix (§7.1), faults,
   and monitor streams with the budget of 400 values per second.
 - **Condition** (§8, §8.1, §19.2): `geometry` answers with the example of the
-  contract. `status`, `tasks`, `memory` and `network` answer in every mode, also
+  contract, and the wheels turn as its track width and wheel diameter say. `status`, `tasks`, `memory` and `network` answer in every mode, also
   during an update, with the same numbers as the telemetry. `log_level` keeps the
   level and its end time, and `status` shows it.
 - **Logs and crash reports** (§19): log lines about its start, link, faults and

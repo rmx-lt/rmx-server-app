@@ -63,6 +63,8 @@ type Service struct {
 	// logs limits what a mower can store, crash fetches the reports (logs.go, crash.go).
 	logs  logLimits
 	crash crashes
+	// geometry holds the open questions for it (geometry.go).
+	geometry questions
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }
@@ -252,6 +254,7 @@ func (s *Service) ingestState(ctx context.Context, device core.DeviceID, payload
 		}
 		s.changed(device, "state")
 		s.syncNTRIP(ctx, device, st)
+		s.syncGeometry(ctx, device, st)
 		if st.CertUntil != nil {
 			s.noteCertUntil(ctx, device, *st.CertUntil)
 		}
