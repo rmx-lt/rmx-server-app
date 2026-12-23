@@ -88,6 +88,8 @@ stays, so nothing runs twice.
 | `ntrip_sent` | plain table | per `device`: a keyed fingerprint of the caster settings that the mower acknowledged (not the password, and it cannot be turned back into it), `sent_at` |
 | `mower_certs` | plain table | every login certificate that the app signed: `id`, `serial` (hex), `name`, `pem` (public: the certificate and the signing certificate), `not_before`, `not_after`, `approved_by`, `approved_at`, `collected_at`, `link_until` (end of the link certificate given with it), `online_at`, `used_at`, `revoked_at`. See [Certificates by one-time code](#certificates-by-one-time-code) |
 | `mower_codes` | plain table | the open one-time codes: `public_key` of the mower (primary key), `device_hash` (SHA-256 of the device code), `user_code`, `ends_at`, `cert` (→ `mower_certs`, null before the approval) |
+| `mower_logs` | plain table | log lines: `device`, `boot`, `line` (its number since the start), `uptime`, `time`, `estimated` (the server worked the time out), `level`, `part`, `text`, `received_at`; primary key `device` + `boot` + `line`. Kept for 14 days. See [Logs and crash reports](#logs-and-crash-reports) |
+| `crash_reports` | plain table | per `device` and `sha256`: `size`, `elf_sha256`, `task`, `reason`, `boot`, `reported_at`, `downloads` (when downloads of the last 24 hours began), `received_at` and `data` (bytea; both null while only the mower has the report), `secrets_removed` |
 | `paths` | plain table | the path files the mower downloads: `id` (primary key; the path id of [Mower-Protocol](Mower-Protocol) §11), `doc` (bytea, the file's bytes exactly as the mower gets them, at most 1 MiB), `size` and `sha256` (both generated from `doc`, so they cannot disagree with it), `created_at` |
 | `telemetry` | hypertable | `time`, `device`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
 
@@ -362,11 +364,12 @@ logged. The topics the domain handles:
 | `event` | stores the event unless it was seen (below) |
 | `metrics/<part>` | catalogue (below) |
 | `cmd/ack`, `monitor` | see [Mower commands](#mower-commands) |
+| `log`, `crash/info`, `crash/chunk`, `crash/res` | see [Logs and crash reports](#logs-and-crash-reports) |
 
 The server does not subscribe to other topics, so the topics that a mower had for
 each of its boards before protocol 0.5 do nothing. A device is **learned from its topics**: the
 first valid message creates it, and every message sets `last_seen_at`. A
-message over 4096 bytes, one that is not the JSON object the contract
+message over 4096 bytes (4160 for `crash/chunk`), one that is not the JSON object the contract
 describes, or an unknown status text is dropped and logged; an empty payload
 (an emptied retained topic) is ignored.
 
@@ -452,6 +455,9 @@ All routes need a session; every user sees every device.
 | `GET /api/devices/{name}` | `DeviceDetail`: `status`, `state` (as sent), `boot`, `protocol_supported`, `catalogue` (the revision in use, its parts and metrics, and the pending revision), `keys`, `latest` values; 404 for an unknown device |
 | `GET /api/devices/{name}/history?metric=` | `MetricHistory`; optional `from`, `to` (RFC 3339; default the hour before now), `limit` (default 2000, at most 10000; the newest are kept and `truncated` says so), `rate` (default `true` for a counter, `false` otherwise) |
 | `GET /api/devices/{name}/events?limit=` | `DeviceEventList`, newest first (default 100, at most 1000) |
+| `GET /api/devices/{name}/logs` | `MowerLog`, oldest first; optional `from`, `to` (RFC 3339), `level` (that level and every more serious one), `limit` (default 500, at most 5000; the newest are kept and `truncated` says so) |
+| `GET /api/devices/{name}/crash-reports` | `CrashReportList`, newest first, also the reports that only the mower has (`received_at` is null) |
+| `GET /api/devices/{name}/crash-reports/{sha256}` | the bytes of the report, as a download; 404 while the server does not have them |
 | `GET /api/devices/{name}/direct-cert?after=` | `DirectCert`: the certificate of the direct link with its private key. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 
 A metric name in a family (`usage.mqtt.up.telemetry`) goes in `metric` as it is; the history looks the kind up in the family's entry.
@@ -468,8 +474,76 @@ Pushed to every open socket (no request):
 
 | `type` | Fields | When |
 |---|---|---|
-| `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), or `event`; the client loads the device again |
+| `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), `event`, `log` or `crash_report`; the client loads the device, the log or the reports again |
 | `telemetry` | `device`, `time`, `boot`, `values` (`metric`, `value`) | every telemetry message stored, so a live view needs no polling |
+
+### Logs and crash reports
+
+The contract is [Mower-Protocol](Mower-Protocol#19-logs-and-crash-reports) §19.
+Code: `logs.go`, `crash.go` and `redact.go` in `internal/mower/`, wire types in
+`internal/api/logs.go`. Only a logged-in person can read logs and reports.
+The command `log_level` sets which lines a mower sends (see
+[Mower commands](#mower-commands)).
+
+**Log lines.** The server stores a line once for each mower, `boot` and number.
+The time is the one of the mower. If the mower had no clock, the server works
+the time out from the uptime, and `time_estimated` is true. `missing_before`
+says how many lines directly before a line the server does not have. A log
+message does not change the stored `boot`.
+
+The server deletes lines after 14 days, and the oldest lines of a mower above
+about 100,000. It does this at its start and every 10 minutes. A mower can send
+64 KB at once and then 32 KB per minute, which is double the limit of the
+contract. The server drops the messages above that and logs one warning per
+minute. The gap stays visible in `missing_before`.
+
+**Crash reports.** After `crash/info` the server asks for one chunk per second
+at most, and only while the mower is online in `idle` or `fault`. It asks again
+after 10 s without a good answer, up to 5 times. Then it keeps the chunks and
+waits for the next `crash/info`. A lost, damaged or late chunk is the same as no
+answer, and a repeated one changes nothing.
+
+- The chunks stay in memory until the report is complete and its secrets are
+  removed. So the raw bytes are never on the disk of the server. If the server
+  restarts in the middle, it starts again at the next `crash/info`, which the
+  mower sends when the link comes back.
+- The server publishes `crash/done` only after the database committed the
+  report. If the database does not take it, the server keeps the bytes and tries
+  again every 5 s.
+- At most 10 downloads of one mower begin in 24 hours. Each download from
+  chunk 0 counts, also a second one of the same report.
+- A report over 256 KB is in the list, but the server does not fetch it and
+  never sends `crash/done` for it.
+- The server keeps the newest 100 reports of each mower, and the newest 20
+  entries without the bytes.
+
+**Passwords and keys.** The firmware must not write them into a log line, and it
+is the only place that can prevent it for sure. The server removes what it can
+recognize before it stores a line or a report:
+
+| What | Log lines | Crash reports |
+|---|---|---|
+| The caster password, also as `user:password` in base64, and the MQTT password of the server | yes | yes |
+| The key of the direct link of this mower, as text and as raw bytes | text | yes |
+| A PEM private key, a one-time code, an `Authorization` header, `//user:password@` in an address | yes | yes |
+| The value after a word such as `password`, `psk`, `secret`, `token` or `key` and `=` or `:` | yes | yes |
+| 14 to 22 digits in a row (IMEI, IMSI, ICCID) | yes | yes |
+| A random string of 32 or more characters (hex or base64) | yes | no: a report needs the hash of its firmware |
+
+In a line the server writes `[removed]`. In a report it writes the same number of
+`*` and then writes the checksum of the core dump again, so the ESP-IDF tools can
+still read the file. `secrets_removed` counts these places. If it is not 0, the
+SHA-256 of the file differs from the name of the report.
+
+The server can not find these secrets, so only the firmware can keep them out:
+
+- a password in free text without such a word, for example "the password is abc"
+- the raw bytes of a key that only the mower has: the login key, the Wi-Fi
+  password, and session keys of TLS
+- a value shorter than 6 characters that the server knows
+
+The firmware does this if it never logs such a value, clears a buffer after use,
+and keeps `CONFIG_ESP_COREDUMP_CAPTURE_DRAM` off.
 
 ## Mower commands
 
@@ -1341,6 +1415,7 @@ internal/
   core/                 leaf types: DeviceID (+ validation), UserID, CurrentUser, context accessors
   api/                  browser contract: REST + WebSocket types, unions, error codes; one file per domain
   config/ apperr/ clientip/
+  chunk/                the binary frame of a file in chunks (transfer sends, mower receives)
   deviceca/             signs the login certificates of mowers, writes the revocation list
   ratelimit/            growing wait after failures, and budgets that refill
   db/                   pool, migrations, DBTX (pool or transaction), InTx
@@ -1352,8 +1427,9 @@ internal/
                           service.go, store.go (all SQL, takes db.DBTX), http.go, ws.go,
                           mqtt.go (device payloads + topic suffixes), as far as the domain needs them
                           (transfer/ serves chunks; mower/ also holds the command sender,
-                          the drive and monitor streams, the caster settings and
-                          the one-time codes: enroll.go, enroll_http.go)
+                          the drive and monitor streams, the caster settings,
+                          the one-time codes: enroll.go, enroll_http.go, and the
+                          logs and crash reports: logs.go, crash.go, redact.go)
   integration/          harness (fresh database, own topic prefix, logged-in client)
                           + one _test.go per domain
   arch/                 arch_test.go: the import rules below; contracts_test.go: the Module map
@@ -1365,7 +1441,7 @@ with its layer, from `go list`; a package that is not listed fails the test):
 
 - **Leaves** (`core`, `api`, `buildinfo`, `migrations`) import nothing internal.
 - **Platform** (`config`, `db`, `events`, `httpx`, `mqtt`, `ws`, `apperr`,
-  `clientip`, `deviceca`, `ratelimit`) imports leaves and other platform packages, never a domain.
+  `chunk`, `clientip`, `deviceca`, `ratelimit`) imports leaves and other platform packages, never a domain.
   (`apperr` imports `api` for the error codes.)
 - **Domains** import platform and leaves, never another domain. A
   cross-domain need is a small interface declared by the consumer (the way
@@ -1413,7 +1489,7 @@ A new link is a line in `links` with the reason, and a line here.
 |---|---|---|---|---|---|
 | `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
 | `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
-| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes` | `mower.go`, `command.go`, `enroll.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor` | `cmd`, `drive` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
+| `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes`, `mower_logs`, `crash_reports` | `mower.go`, `command.go`, `enroll.go`, `logs.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor`, `log`, `crash/info`, `crash/chunk`, `crash/res` | `cmd`, `drive`, `crash/req`, `crash/done` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
 | `transfer` | `paths` | none | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | none |
 
 Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
@@ -1542,9 +1618,7 @@ renames the login). The script:
 **Simulated mower** (`cmd/devsim`). One device on the local broker, written from
 wiki [Mower-Protocol](Mower-Protocol) (not from firmware or server code), so a
 server and an app built against it work with the real mower. It implements
-version 0.7 of the contract, except logs and crash reports (§19,
-[rmx-server-app#228](https://github.com/rmx-lt/rmx-server-app/issues/228)) and the
-metric `direct.rssi`. The
+version 0.7 of the contract, except the metric `direct.rssi`. The
 bridge link between the boards (§14) is not simulated.
 
 - **Connection.** Logs in as `test-device`, client id `<name>` (default
@@ -1581,7 +1655,11 @@ bridge link between the boards (§14) is not simulated.
 - **Condition** (§8, §8.1, §19.2): `geometry` answers with the example of the
   contract. `status`, `tasks`, `memory` and `network` answer in every mode, also
   during an update, with the same numbers as the telemetry. `log_level` keeps the
-  level and its end time, and `status` shows it, but the simulator sends no logs.
+  level and its end time, and `status` shows it.
+- **Logs and crash reports** (§19): log lines about its start, link, faults and
+  commands, with the buffer and the limits of the contract. The switch `crash`
+  makes a report in the form of a core dump, with made-up secrets in it, and
+  restarts the mower. The mower keeps the report until `crash/done`.
 - **Speed limits** (§7.1, §8): `speed_limit` is allowed in every mode and applies
   at once, to a running path (each segment is driven at the limit of its type)
   and to live driving (`v` is limited by `manual` and `max`, both ways). The
@@ -1622,6 +1700,12 @@ bridge link between the boards (§14) is not simulated.
 | `signal <dBm>` | the modem's signal; an `ota` below -105 is refused with `low_signal` |
 | `ota-rollback on` | the next update does not confirm: the old image runs again, final ack `rolled_back` |
 | `old-firmware on` / `off` | the mower answers `unknown_cmd` to `geometry`, `status`, `tasks`, `memory`, `network` and `log_level`, like firmware from before these commands |
+| `log <text>` | the mower writes a log line with the level `warning` |
+| `log-flood N` | N full log messages at once, against every limit |
+| `drop-logs N` | the next N log messages are lost |
+| `crash <bytes>` | the firmware crashes: a report of 1024 to 262144 bytes, and a restart |
+| `drop-chunks N`, `repeat-chunks N`, `cut-chunks N` | the next N parts of a report are lost, sent twice, or cut in half |
+| `damage-chunks N` | one byte in the next N parts is wrong; only the SHA-256 of the report shows it |
 
 `go run ./cmd/devsim send <cmd> [key=value ...]`
 publishes a command as the `app` login, standing in for the server, and prints

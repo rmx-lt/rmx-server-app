@@ -61,6 +61,31 @@ func ridHash(rid string) (h [8]byte) {
 	return h
 }
 
+// buildFrames makes the chunk frames of a file (§12.2): of a crash report, and in
+// the tests of the files of the server.
+func buildFrames(rid string, file []byte) [][]byte {
+	sum := sha256.Sum256(file)
+	h := ridHash(rid)
+	count := max((len(file)+chunkSize-1)/chunkSize, 1)
+	var out [][]byte
+	for i := 0; i < count; i++ {
+		data := file[min(i*chunkSize, len(file)):min((i+1)*chunkSize, len(file))]
+		b := make([]byte, headerLen+len(data))
+		copy(b, "RMFW")
+		b[4], b[5] = 1, 1
+		binary.LittleEndian.PutUint16(b[6:], headerLen)
+		binary.LittleEndian.PutUint32(b[8:], uint32(i))
+		binary.LittleEndian.PutUint32(b[12:], uint32(count))
+		binary.LittleEndian.PutUint32(b[16:], uint32(len(file)))
+		binary.LittleEndian.PutUint16(b[20:], uint16(len(data)))
+		copy(b[24:], h[:])
+		copy(b[32:], sum[:])
+		copy(b[64:], data)
+		out = append(out, b)
+	}
+	return out
+}
+
 // dlError ends a download: kind "failed" (no complete file) or "corrupt" (the
 // chunks do not add up to a file with the announced hash).
 type dlError struct{ kind, message string }

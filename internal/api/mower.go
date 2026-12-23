@@ -203,8 +203,8 @@ type MetricValue struct {
 // MsgDeviceChanged is pushed when something about a device changed that a
 // client shows: Change is "status" (online/offline), "state", "boot" (the
 // mower restarted), "catalogue" (the catalogue in use changed, which may
-// change the keys) or "event". The client loads the
-// device again.
+// change the keys), "event", "log" (new log lines) or "crash_report" (a report
+// was offered or stored). The client loads the device, the log or the reports again.
 type MsgDeviceChanged struct {
 	Device string `json:"device"`
 	Change string `json:"change"`

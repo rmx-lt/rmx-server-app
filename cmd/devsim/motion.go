@@ -130,6 +130,7 @@ func (a *autopilot) step(now time.Time) {
 		a.confirmUpdate()
 	}
 	a.stepTelemetry(now)
+	a.stepLogs(now)
 	a.mon.step(now)
 	a.pathDL.tick(now)
 	a.fwDL.tick(now)
@@ -153,11 +154,14 @@ func (a *autopilot) stepLink(now time.Time) {
 		a.rawUp, a.linkSeen, a.lost, a.downSince = true, true, false, time.Time{}
 		a.lastState = ""
 		a.publishCatalogue()
+		a.offerCrash()
+		a.logf("info", "link_server", "the server link is up")
 	case !raw && a.rawUp:
 		a.rawUp, a.downSince = false, now
 	}
 	if !raw && !a.lost && !a.downSince.IsZero() && now.Sub(a.downSince) >= a.cfg.linkLost {
 		a.lost = true
+		a.logf("warning", "link_server", "the server link is lost")
 		a.onLinkLost(now)
 	}
 }

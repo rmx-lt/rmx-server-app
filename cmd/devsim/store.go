@@ -30,6 +30,8 @@ type savedState struct {
 	SpeedLimit map[string]float64 `json:"speed_limit,omitempty"`
 	// NTRIP: caster settings are stored. The settings themselves are never written here.
 	NTRIP bool `json:"ntrip,omitempty"`
+	// Crash is the report that the server does not have yet (§19.3).
+	Crash *savedCrash `json:"crash,omitempty"`
 }
 
 type store struct {

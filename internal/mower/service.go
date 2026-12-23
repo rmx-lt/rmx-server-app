@@ -19,6 +19,7 @@ import (
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/apperr"
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
@@ -59,6 +60,9 @@ type Service struct {
 	certDir string
 	// enroll gives mowers their certificates (enroll.go).
 	enroll enrolling
+	// logs limits what a mower can store, crash fetches the reports (logs.go, crash.go).
+	logs  logLimits
+	crash crashes
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }
@@ -74,6 +78,11 @@ func New(pool *db.Pool, push Pusher) *Service {
 	s.mon.init()
 	s.drv.init()
 	s.enroll.init()
+	s.logs.init()
+	s.crash.fetches = map[core.DeviceID]*fetch{}
+	if pool != nil {
+		s.crash.store = dbReports{pool}
+	}
 	return s
 }
 
@@ -82,12 +91,14 @@ func New(pool *db.Pool, push Pusher) *Service {
 func (s *Service) Connect(pub Publisher) { s.pub = pub }
 
 // Run sends again the commands that get no ack, keeps the monitor streams
-// alive, renews the revocation list, and returns when ctx ends. Commands that were open when the server
+// alive, fetches crash reports, renews the revocation list, deletes old log
+// lines, and returns when ctx ends. Commands that were open when the server
 // last stopped are closed with an unknown outcome first.
 func (s *Service) Run(ctx context.Context) {
 	s.base.Store(&ctx)
 	s.recoverOpen(ctx)
 	s.maintainEnroll(ctx)
+	s.maintainLogs(ctx)
 	tick := time.NewTicker(tickInterval)
 	defer tick.Stop()
 	maintain := time.NewTicker(maintainEvery)
@@ -98,6 +109,7 @@ func (s *Service) Run(ctx context.Context) {
 			s.tick(ctx, s.now())
 		case <-maintain.C:
 			s.maintainEnroll(ctx)
+			s.maintainLogs(ctx)
 		case <-ctx.Done():
 			return
 		}
@@ -138,7 +150,11 @@ func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffi
 		return // an emptied retained topic
 	}
 	log := slog.With("device", string(device), "topic", suffix)
-	if len(payload) > MaxPayloadBytes {
+	limit := MaxPayloadBytes
+	if suffix == "crash/chunk" {
+		limit = chunk.HeaderSize + chunk.Bytes
+	}
+	if len(payload) > limit {
 		log.Warn("dropping a message over the size limit", "bytes", len(payload))
 		return
 	}
@@ -156,6 +172,14 @@ func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffi
 		err = s.ingestAck(ctx, device, payload)
 	case "monitor":
 		err = s.ingestSamples(device, payload)
+	case "log":
+		err = s.ingestLog(ctx, device, payload)
+	case "crash/info":
+		err = s.ingestCrashInfo(ctx, device, payload)
+	case "crash/chunk":
+		err = s.ingestCrashChunk(device, payload)
+	case "crash/res":
+		err = s.ingestCrashError(device, payload)
 	default:
 		part, _ := strings.CutPrefix(suffix, "metrics/")
 		if !ValidPartName(part) {

@@ -118,7 +118,10 @@ func NewBudget(burst int, every time.Duration) *Budget {
 
 // Take uses one request of key. If none is left, it uses nothing and returns
 // how long to wait for the next one.
-func (b *Budget) Take(key string, now time.Time) time.Duration {
+func (b *Budget) Take(key string, now time.Time) time.Duration { return b.TakeN(key, 1, now) }
+
+// TakeN is Take for n requests: all of them or none.
+func (b *Budget) TakeN(key string, n int, now time.Time) time.Duration {
 	if len(b.full) >= pruneAt {
 		for k, t := range b.full {
 			if !t.After(now) {
@@ -130,7 +133,7 @@ func (b *Budget) Take(key string, now time.Time) time.Duration {
 	if full.Before(now) {
 		full = now
 	}
-	full = full.Add(b.every)
+	full = full.Add(time.Duration(n) * b.every)
 	if wait := full.Sub(now) - time.Duration(b.burst)*b.every; wait > 0 {
 		return wait
 	}

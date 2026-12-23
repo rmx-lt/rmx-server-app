@@ -36,7 +36,7 @@ func (a *autopilot) condStatus(now time.Time) map[string]any {
 	return map[string]any{
 		"uptime": int(a.uptime()), "reset": a.bootReason, "clock": a.clockSet,
 		"temperature": a.value("system.temperature"), "load": []any{a.value("system.core0"), a.value("system.core1")},
-		"gateway": "rmx-mower-gateway,1.0.0,0000000", "log_level": a.logLevelAt(now), "crash_report": false,
+		"gateway": "rmx-mower-gateway,1.0.0,0000000", "log_level": a.logLevelAt(now), "crash_report": a.st.Crash != nil,
 		"parts": map[string]bool{"motors": true, "gnss": true, "gateway": true, "modem": true, "wifi": true},
 	}
 }
@@ -103,6 +103,7 @@ func (a *autopilot) cmdLogLevel(env cmdEnv, now time.Time) (func(), string) {
 		if seconds != nil {
 			a.logUntil = now.Add(time.Duration(*seconds) * time.Second)
 		}
+		a.logf("info", "log", "log level %s", level)
 		a.recv.done(env, map[string]any{"level": level, "seconds": seconds})
 	}, ""
 }

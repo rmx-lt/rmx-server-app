@@ -344,7 +344,7 @@ func (s *Service) transmit(p *pending) {
 
 // tick looks at the open commands: one with no ack after 5 s is sent again
 // with the same id, up to 3 times; after the last resend and another 5 s its
-// outcome is unknown. It also runs the monitor keep-alives.
+// outcome is unknown. It also runs the monitor keep-alives and the crash report downloads.
 func (s *Service) tick(ctx context.Context, now time.Time) {
 	var resend, lost, restarted []*pending
 	s.cmds.mu.Lock()
@@ -395,6 +395,7 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 		s.failRestarted(ctx, p.id, now)
 	}
 	s.monitorTick(ctx, now)
+	s.crashTick(ctx, now)
 }
 
 func (s *Service) finishLost(ctx context.Context, p *pending, now time.Time) {

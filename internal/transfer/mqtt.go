@@ -3,8 +3,6 @@ package transfer
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
@@ -43,101 +42,8 @@ func (s Set) Chunk() string { return string(s) + "/chunk" }
 // Response is the suffix of the topic errors go out on.
 func (s Set) Response() string { return string(s) + "/res" }
 
-const (
-	// Magic is the first four bytes of every chunk frame ("RMFW").
-	Magic = "RMFW"
-	// HeaderVersion is the only header version this server writes.
-	HeaderVersion byte = 1
-	// HeaderSize is the fixed header length, in bytes. The chunk starts here.
-	HeaderSize = 64
-	// FlagSHA256 means bytes 32:64 of the header are the whole-file SHA-256.
-	FlagSHA256 byte = 1
-	// MaxRequestBytes bounds a request: a JSON message is at most 4096 bytes (§4).
-	MaxRequestBytes = 4096
-)
-
-// RequestIDHash is the first 8 bytes of SHA-256 over the raw UTF-8 request id.
-// The chunk header echoes it, so a mower can match a chunk to its request.
-func RequestIDHash(requestID string) [8]byte {
-	sum := sha256.Sum256([]byte(requestID))
-	var out [8]byte
-	copy(out[:], sum[:8])
-	return out
-}
-
-// Frame is the fixed header in front of one chunk's raw bytes.
-type Frame struct {
-	ChunkIndex uint32
-	ChunkCount uint32
-	FileSize   uint32
-	RequestID  string
-	// IDHash is filled by ParseFrame: the 8-byte request id hash from the header.
-	IDHash  [8]byte
-	SHA256  [32]byte
-	Payload []byte
-}
-
-// EncodeFrame writes the version-1 header and the chunk (§12.2). A chunk
-// longer than the uint16 length field holds is refused.
-func EncodeFrame(f Frame) ([]byte, error) {
-	if len(f.Payload) > HeaderMaxChunk {
-		return nil, fmt.Errorf("chunk is %d bytes, the header holds at most %d", len(f.Payload), HeaderMaxChunk)
-	}
-	buf := make([]byte, HeaderSize+len(f.Payload))
-	copy(buf[0:4], Magic)
-	buf[4] = HeaderVersion
-	buf[5] = FlagSHA256
-	binary.LittleEndian.PutUint16(buf[6:8], HeaderSize)
-	binary.LittleEndian.PutUint32(buf[8:12], f.ChunkIndex)
-	binary.LittleEndian.PutUint32(buf[12:16], f.ChunkCount)
-	binary.LittleEndian.PutUint32(buf[16:20], f.FileSize)
-	binary.LittleEndian.PutUint16(buf[20:22], uint16(len(f.Payload)))
-	// buf[22:24] stays 0 (reserved).
-	hash := RequestIDHash(f.RequestID)
-	copy(buf[24:32], hash[:])
-	copy(buf[32:64], f.SHA256[:])
-	copy(buf[HeaderSize:], f.Payload)
-	return buf, nil
-}
-
-// ParseFrame reads a frame this server would write, the way a mower does: it
-// drops a frame whose fixed fields are wrong or whose length does not fit.
-func ParseFrame(b []byte) (Frame, error) {
-	if len(b) < HeaderSize {
-		return Frame{}, errors.New("frame is shorter than the header")
-	}
-	if string(b[0:4]) != Magic {
-		return Frame{}, errors.New("frame magic is not RMFW")
-	}
-	if b[4] != HeaderVersion {
-		return Frame{}, fmt.Errorf("frame version %d is not %d", b[4], HeaderVersion)
-	}
-	if b[5] != FlagSHA256 {
-		return Frame{}, errors.New("frame flags are not the SHA-256 flag")
-	}
-	if binary.LittleEndian.Uint16(b[6:8]) != HeaderSize {
-		return Frame{}, errors.New("frame header length is not 64")
-	}
-	n := binary.LittleEndian.Uint16(b[20:22])
-	if len(b) != HeaderSize+int(n) {
-		return Frame{}, errors.New("frame length does not match the chunk length")
-	}
-	if binary.LittleEndian.Uint16(b[22:24]) != 0 {
-		return Frame{}, errors.New("frame reserved field is not 0")
-	}
-	var sum [32]byte
-	copy(sum[:], b[32:64])
-	var idHash [8]byte
-	copy(idHash[:], b[24:32])
-	return Frame{
-		ChunkIndex: binary.LittleEndian.Uint32(b[8:12]),
-		ChunkCount: binary.LittleEndian.Uint32(b[12:16]),
-		FileSize:   binary.LittleEndian.Uint32(b[16:20]),
-		IDHash:     idHash,
-		SHA256:     sum,
-		Payload:    append([]byte(nil), b[HeaderSize:]...),
-	}, nil
-}
+// MaxRequestBytes bounds a request: a JSON message is at most 4096 bytes (§4).
+const MaxRequestBytes = 4096
 
 // Request is a request after it has been checked (§12.1).
 type Request struct {
@@ -200,15 +106,6 @@ func parseChunk(v json.RawMessage) (uint32, string) {
 		return 0, "chunk must be an integer from 0"
 	}
 	return uint32(i), ""
-}
-
-// ErrorMessage is the JSON answer published on a set's res topic (§12.3).
-type ErrorMessage struct {
-	RequestID string `json:"request_id"`
-	Error     struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
 }
 
 // ---- The service ---------------------------------------------------------------
@@ -359,7 +256,7 @@ func (h *mqttHandler) handle(ctx context.Context, set Set, device core.DeviceID,
 		h.publishFailure(ctx, set, device, req.RequestID, err)
 		return
 	}
-	frame, err := EncodeFrame(Frame{
+	frame, err := chunk.Encode(chunk.Frame{
 		ChunkIndex: req.Chunk, ChunkCount: meta.Chunks, FileSize: uint32(meta.Size),
 		RequestID: req.RequestID, SHA256: meta.Sum, Payload: data,
 	})
@@ -391,7 +288,7 @@ func (h *mqttHandler) publishFailure(ctx context.Context, set Set, device core.D
 }
 
 func (h *mqttHandler) publishError(ctx context.Context, set Set, device core.DeviceID, requestID string, code api.ErrorCode, message string) {
-	var body ErrorMessage
+	var body chunk.ErrorMessage
 	body.RequestID = requestID
 	body.Error.Code = string(code)
 	body.Error.Message = message
