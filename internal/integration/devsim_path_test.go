@@ -37,6 +37,18 @@ func startDevsim(t *testing.T, app *testApp) string {
 	return name
 }
 
+func buildDevsim(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "devsim")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/rmx-lt/rmx-server-app/cmd/devsim").CombinedOutput(); err != nil {
+		t.Fatalf("building devsim: %v\n%s", err, out)
+	}
+	return bin
+}
+
 // startDevsimSwitches is startDevsim with a function that flips a switch of the simulated mower.
 func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name string, set func(name, value string)) {
 	name = "it-" + randomHex(4)
@@ -47,13 +59,7 @@ func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name strin
 // startDevsimNamed returns the address of the control endpoint.
 func startDevsimNamed(t *testing.T, app *testApp, name string, sets ...string) (control string) {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "devsim")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/rmx-lt/rmx-server-app/cmd/devsim").CombinedOutput(); err != nil {
-		t.Fatalf("building devsim: %v\n%s", err, out)
-	}
+	bin := buildDevsim(t)
 	ctx, stop := context.WithCancel(context.Background())
 	args := []string{"-name", name, "-state", "-", "-control", "127.0.0.1:0", "-usage-period", "2s"}
 	for _, s := range sets {

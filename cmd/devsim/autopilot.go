@@ -179,6 +179,7 @@ func newAutopilot(cfg simConfig, sw *switches, sv *store, out sink) *autopilot {
 	a.pathDL = newDownloader(func(p []byte) { a.out("path/req", 1, false, p) })
 	a.fwDL = newDownloader(func(p []byte) { a.out("fw/req", 1, false, p) })
 	a.pathDL.timeout, a.fwDL.timeout = cfg.dlTimeout, cfg.dlTimeout
+	a.fwDL.delay = func() time.Duration { return sw.downloadDelay }
 	a.confirm = a.st.PendingOTA
 	a.startUp(cfg.clock(), "power_on")
 	return a

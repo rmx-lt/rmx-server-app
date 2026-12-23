@@ -606,3 +606,9 @@ func (s *Service) Events(ctx context.Context, name string, limit int) (api.Devic
 	}
 	return api.DeviceEventList{Events: events}, nil
 }
+
+// FirmwareInUse lists the firmware versions that a mower runs or updates to:
+// the server must not delete them.
+func (s *Service) FirmwareInUse(ctx context.Context) ([]string, error) {
+	return firmwareInUse(ctx, s.pool)
+}

@@ -60,7 +60,9 @@ type switches struct {
 	fault       string // a fault cause the mower detects until it is cleared
 	signal      int    // dBm
 	otaRollback bool
-	oldFirmware bool // the commands of oldFirmwareLacks are unknown
+	// downloadDelay is how long the mower waits before it asks for the next part of an image.
+	downloadDelay time.Duration
+	oldFirmware   bool // the commands of oldFirmwareLacks are unknown
 
 	// How many of the next messages go wrong (§19).
 	dropLogs, dropChunks, repeatChunks, damageChunks, cutChunks int
@@ -127,6 +129,7 @@ func (m *mower) setMQTT(up bool) {
 //	battery <pct>       set the battery level
 //	signal <dBm>        the modem's signal; below -105 an ota is refused with low_signal
 //	ota-rollback on|off the next update does not confirm and is rolled back
+//	download-delay <ms> the wait between two parts of an image; 370 is about the speed of LTE
 //	old-firmware on|off the newer commands (geometry, status, …) get unknown_cmd
 //	log <text>          the mower writes a log line with the level warning
 //	log-flood N         N full log messages at once, against the limits
@@ -240,6 +243,12 @@ func (m *mower) set(name, value string) error {
 			return err
 		}
 		m.sw.otaRollback = on
+	case "download-delay":
+		var ms int
+		if err := count(&ms); err != nil {
+			return err
+		}
+		m.sw.downloadDelay = time.Duration(ms) * time.Millisecond
 	case "old-firmware":
 		on, err := onOff()
 		if err != nil {
@@ -262,5 +271,5 @@ func (m *mower) now() map[string]any {
 }
 
 // switchNames lists them for the help text.
-const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback old-firmware " +
+const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback download-delay old-firmware " +
 	"log log-flood drop-logs crash drop-chunks repeat-chunks cut-chunks damage-chunks"

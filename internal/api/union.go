@@ -140,6 +140,8 @@ var Structs = []reflect.Type{
 	reflect.TypeFor[MowerLog](),
 	reflect.TypeFor[CrashReport](),
 	reflect.TypeFor[CrashReportList](),
+	reflect.TypeFor[FirmwareVersion](),
+	reflect.TypeFor[FirmwareList](),
 	reflect.TypeFor[MetricValue](),
 	reflect.TypeFor[CommandRequest](),
 	reflect.TypeFor[Command](),

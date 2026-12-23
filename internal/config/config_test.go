@@ -32,7 +32,7 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.BindAddr != "0.0.0.0:8080" || c.MQTT.Port != 1883 || c.MQTT.ClientID != "rmx-server" ||
 		c.MQTT.TopicPrefix != "mower" || c.DBMaxConnections != 5 || c.StaticDir != "" ||
-		c.FirmwareDir != "" || c.DirectCertDir != "" || c.NTRIP.Configured() ||
+		c.FirmwareKey != nil || c.DirectCertDir != "" || c.NTRIP.Configured() ||
 		!slices.Equal(c.AllowedOrigins, []string{"https://app.rmx.lt"}) {
 		t.Fatalf("%+v", c)
 	}
@@ -109,15 +109,19 @@ func TestInvalidValues(t *testing.T) {
 	}
 }
 
-func TestTransferDirectories(t *testing.T) {
+func TestFirmwareKey(t *testing.T) {
 	vars := base()
-	vars["FIRMWARE_DIR"] = "  /firmware  "
+	vars["FIRMWARE_DIR"] = "/not/there" // an old setting: it does nothing
+	vars["FIRMWARE_KEY_SHA256"] = " " + strings.Repeat("aB", 32) + " "
 	c, err := load(vars)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || c.FirmwareKey == nil || c.FirmwareKey[31] != 0xAB {
+		t.Fatalf("%+v %v", c, err)
 	}
-	if c.FirmwareDir != "/firmware" {
-		t.Fatalf("%+v", c)
+	for _, bad := range []string{"ab", strings.Repeat("ab", 33), strings.Repeat("xy", 32)} {
+		vars["FIRMWARE_KEY_SHA256"] = bad
+		if _, err := load(vars); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }
 

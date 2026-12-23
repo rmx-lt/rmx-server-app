@@ -36,6 +36,7 @@ func (a *app) router() *httpx.Router {
 	a.auth.Routes(r)
 	a.planning.Routes(r)
 	a.mower.Routes(r)
+	a.files.Routes(r, a.auth.RequireUploadToken)
 	// The handshake is a normal GET with the cookie, checked before the
 	// upgrade. That's what fixes iPhones: WebKit sends cookies on WebSocket
 	// handshakes (but not basic-auth credentials).

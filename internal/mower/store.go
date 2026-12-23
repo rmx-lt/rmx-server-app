@@ -257,6 +257,19 @@ func listDevices(ctx context.Context, q db.DBTX) ([]deviceRow, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (deviceRow, error) { return scanDevice(row) })
 }
 
+// firmwareInUse lists the versions that the mowers report, and those of the open updates.
+func firmwareInUse(ctx context.Context, q db.DBTX) ([]string, error) {
+	rows, err := q.Query(ctx,
+		`SELECT v FROM (
+		   SELECT state->>'firmware' AS v FROM devices
+		   UNION SELECT params->>'version' FROM commands WHERE cmd = 'ota' AND state IN ('sent', 'accepted')
+		 ) x WHERE v IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 func getDevice(ctx context.Context, q db.DBTX, device core.DeviceID) (deviceRow, error) {
 	d, err := scanDevice(q.QueryRow(ctx, deviceSelect+` WHERE name = $1`, string(device)))
 	if errors.Is(err, pgx.ErrNoRows) {

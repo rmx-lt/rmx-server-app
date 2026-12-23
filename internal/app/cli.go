@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,8 +32,11 @@ const usage = `usage:
   rmx-server create-user <name>   add a login; the password is read from stdin
   rmx-server set-password <name>  new password from stdin; logs the user out everywhere
   rmx-server delete-user <name>   remove a login and all its sessions
+  rmx-server create-upload-token <name>  print a new token that can only upload firmware;
+                                         an older one of that name ends
+  rmx-server delete-upload-token <name>  end a token
 
-The user commands need only DATABASE_URL. On the VPS, for example:
+The user and token commands need only DATABASE_URL. On the VPS, for example:
   docker compose exec -T app /app/rmx-server create-user admin < password-file
 On a terminal the password is asked twice and not shown.`
 
@@ -49,7 +53,7 @@ func Main(args []string) int {
 	// For the Docker HEALTHCHECK, since the runtime image has no shell or curl.
 	case len(args) == 1 && args[0] == "healthcheck":
 		return healthcheck()
-	case len(args) == 2 && (args[0] == "create-user" || args[0] == "set-password" || args[0] == "delete-user"):
+	case len(args) == 2 && slices.Contains([]string{"create-user", "set-password", "delete-user", "create-upload-token", "delete-upload-token"}, args[0]):
 		return userCommand(args[0], args[1])
 	case len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h"):
 		fmt.Fprintln(os.Stderr, usage)
@@ -94,14 +98,14 @@ func runServer() int {
 	return 0
 }
 
-// userCommand runs create-user, set-password and delete-user: there is no
+// userCommand runs the user and token commands: there is no
 // sign-up page, so logins are managed here, on the server, by whoever can run
 // commands in the container. The password comes from stdin, never from the
 // command line (which would end up in the shell history and the process list).
 func userCommand(cmd, name string) int {
 	err := func() error {
 		password := ""
-		if cmd != "delete-user" {
+		if cmd == "create-user" || cmd == "set-password" {
 			var err error
 			if password, err = readNewPassword(); err != nil {
 				return err
@@ -127,6 +131,14 @@ func userCommand(cmd, name string) int {
 			return auth.CreateUser(ctx, pool, name, password)
 		case "set-password":
 			return auth.SetPassword(ctx, pool, name, password)
+		case "create-upload-token":
+			token, err := auth.CreateUploadToken(ctx, pool, name)
+			if err == nil {
+				fmt.Println(string(token)) // the only time it is shown
+			}
+			return err
+		case "delete-upload-token":
+			return auth.DeleteUploadToken(ctx, pool, name)
 		default:
 			return auth.DeleteUser(ctx, pool, name)
 		}

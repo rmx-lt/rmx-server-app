@@ -36,7 +36,7 @@ type contract struct {
 // contracts holds every domain, by its name below internal/.
 var contracts = map[string]contract{
 	"auth": {
-		tables: []string{"users", "sessions"},
+		tables: []string{"users", "sessions", "upload_tokens"},
 		api:    []string{"auth.go"},
 	},
 	"planning": {
@@ -50,7 +50,8 @@ var contracts = map[string]contract{
 		mqttOut: []string{"cmd", "drive", "crash/req", "crash/done"},
 	},
 	"transfer": {
-		tables:  []string{"paths"},
+		tables:  []string{"paths", "firmware_images"},
+		api:     []string{"firmware.go"},
 		mqttIn:  []string{"fw/req", "path/req"},
 		mqttOut: []string{"fw/chunk", "fw/res", "path/chunk", "path/res"},
 	},

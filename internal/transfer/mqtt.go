@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,56 +107,35 @@ func parseChunk(v json.RawMessage) (uint32, string) {
 
 // ---- The service ---------------------------------------------------------------
 
-// Service serves the two sets of files. Without a firmware directory every
-// firmware request is not_found. The path set is read from the paths table.
+// Service serves the two sets of files and keeps the firmware versions.
 type Service struct {
-	firmware *Dir // nil: no firmware is served
+	pool *db.Pool
+	// key is the SHA-256 of the public key of the images; nil refuses every upload.
+	key *[32]byte
+	// inUse lists the versions that must stay: a mower runs them or updates to them.
+	inUse     func(context.Context) ([]string, error)
+	uploading sync.Mutex
+
 	// path returns the stored file of a path id and its SHA-256, or ErrNotFound.
 	path func(ctx context.Context, id string) ([]byte, [32]byte, error)
+	// firmware returns one chunk of a version, or ErrNotFound.
+	firmware func(ctx context.Context, version string, index uint32) (Meta, []byte, error)
 }
 
-// Config names the firmware directory: FIRMWARE_DIR holds the images in the
-// subdirectory "autopilot". Empty means that no firmware is served.
-type Config struct {
-	FirmwareDir string
-}
-
-// Open opens the firmware directory. A missing subdirectory is logged and no
-// firmware is served; FIRMWARE_DIR itself must exist. Paths are read through
-// paths.
-func Open(cfg Config, paths db.DBTX) (*Service, error) {
-	s := &Service{path: func(ctx context.Context, id string) ([]byte, [32]byte, error) {
-		return getPath(ctx, paths, id)
-	}}
-	if cfg.FirmwareDir == "" {
-		return s, nil
-	}
-	if _, err := os.Stat(cfg.FirmwareDir); err != nil {
-		return nil, fmt.Errorf("FIRMWARE_DIR: %w", err)
-	}
-	path := filepath.Join(cfg.FirmwareDir, "autopilot")
-	d, err := OpenDir(path, MaxFirmwareBytes)
-	switch {
-	case err == nil:
-		s.firmware = d
-		slog.Info("firmware directory ready", "dir", path)
-	case errors.Is(err, os.ErrNotExist):
-		slog.Warn("firmware directory is missing; no firmware is served", "dir", path)
-	default:
-		return nil, fmt.Errorf("firmware directory: %w", err)
-	}
-	return s, nil
-}
-
-// Close closes the firmware directory.
-func (s *Service) Close() {
-	if s.firmware != nil {
-		_ = s.firmware.Close()
+// New returns a Service on the pool. key is the SHA-256 of the public key of
+// the images, or nil; inUse lists the versions that must not be deleted.
+func New(pool *db.Pool, key *[32]byte, inUse func(context.Context) ([]string, error)) *Service {
+	return &Service{
+		pool: pool, key: key, inUse: inUse,
+		path: func(ctx context.Context, id string) ([]byte, [32]byte, error) { return getPath(ctx, pool, id) },
+		firmware: func(ctx context.Context, version string, index uint32) (Meta, []byte, error) {
+			return firmwareChunk(ctx, pool, version, index)
+		},
 	}
 }
 
 // ReadChunk returns chunk index of file in set, and the file's description.
-// A path file is "<path id>.json" in the paths table.
+// A path file is "<path id>.json", a firmware image "<version>.bin".
 func (s *Service) ReadChunk(ctx context.Context, set Set, file string, index uint32) (Meta, []byte, error) {
 	if !ValidFileName(file) {
 		return Meta{}, nil, ErrBadName
@@ -175,10 +151,11 @@ func (s *Service) ReadChunk(ctx context.Context, set Set, file string, index uin
 		}
 		return sliceChunk(file, doc, sum, index)
 	}
-	if s.firmware == nil {
+	version, ok := strings.CutSuffix(file, ".bin")
+	if !ok {
 		return Meta{}, nil, ErrNotFound
 	}
-	return s.firmware.ReadChunk(file, index)
+	return s.firmware(ctx, version, index)
 }
 
 // ---- The request handler --------------------------------------------------------
@@ -211,41 +188,55 @@ type gateKey struct {
 	set    Set
 }
 
-// gate allows one request per device and topic set at a time (§12.4: a mower
-// has one request open per set). A second request that arrives before the
-// first answer is published is ignored; the mower asks again after its timeout.
+// gate answers one request per device and topic set at a time (§12.4: a mower
+// has one request open per set). The mower can ask for the next chunk before
+// the broker confirmed the last one to us, so one request waits. A newer one
+// replaces it: the mower gave the older one up.
 type gate struct {
 	mu   sync.Mutex
-	busy map[gateKey]struct{}
+	busy map[gateKey][]byte // the waiting request, or nil
 }
 
-func (g *gate) acquire(id core.DeviceID, set Set) bool {
+// acquire reports whether the caller handles payload now. If not, payload waits
+// for the one who does.
+func (g *gate) acquire(k gateKey, payload []byte) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.busy == nil {
-		g.busy = map[gateKey]struct{}{}
+		g.busy = map[gateKey][]byte{}
 	}
-	k := gateKey{id, set}
 	if _, ok := g.busy[k]; ok {
+		g.busy[k] = payload
 		return false
 	}
-	g.busy[k] = struct{}{}
+	g.busy[k] = nil
 	return true
 }
 
-func (g *gate) release(id core.DeviceID, set Set) {
+// next returns the request that waits. Without one it ends the turn of the caller.
+func (g *gate) next(k gateKey) ([]byte, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.busy, gateKey{id, set})
+	payload := g.busy[k]
+	if payload == nil {
+		delete(g.busy, k)
+		return nil, false
+	}
+	g.busy[k] = nil
+	return payload, true
 }
 
 func (h *mqttHandler) handle(ctx context.Context, set Set, device core.DeviceID, payload []byte) {
-	if !h.gate.acquire(device, set) {
-		slog.Debug("ignoring a request while one is in flight", "device", string(device), "set", string(set))
+	k := gateKey{device, set}
+	if !h.gate.acquire(k, payload) {
 		return
 	}
-	defer h.gate.release(device, set)
+	for more := true; more; payload, more = h.gate.next(k) {
+		h.answer(ctx, set, device, payload)
+	}
+}
 
+func (h *mqttHandler) answer(ctx context.Context, set Set, device core.DeviceID, payload []byte) {
 	req, msg := ParseRequest(payload)
 	if msg != "" {
 		h.publishError(ctx, set, device, req.RequestID, api.CodeBadRequest, msg)
@@ -279,8 +270,6 @@ func (h *mqttHandler) publishFailure(ctx context.Context, set Set, device core.D
 		code, msg = api.CodeNotFound, "no such file"
 	case errors.Is(err, ErrBadIndex):
 		code, msg = api.CodeBadRequest, "chunk is past the end of the file"
-	case errors.Is(err, ErrTooLarge):
-		code, msg = api.CodeInternal, "file is too large"
 	default:
 		slog.Error("transfer request failed", "set", string(set), "error", err, "device", string(device))
 	}

@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +23,15 @@ func (f fakePaths) get(_ context.Context, id string) ([]byte, [32]byte, error) {
 		return nil, [32]byte{}, ErrNotFound
 	}
 	return doc, sha256.Sum256(doc), nil
+}
+
+// chunk makes the same map the firmware table: version -> image.
+func (f fakePaths) chunk(ctx context.Context, version string, index uint32) (Meta, []byte, error) {
+	doc, sum, err := f.get(ctx, version)
+	if err != nil {
+		return Meta{}, nil, err
+	}
+	return sliceChunk(version, doc, sum, index)
 }
 
 func TestValidFileName(t *testing.T) {
@@ -79,109 +86,6 @@ func TestParseRequest(t *testing.T) {
 	}
 }
 
-func TestChunkingResumeAndLastPartial(t *testing.T) {
-	dir := t.TempDir()
-	// 10_000 bytes, 4096-byte chunks: 4096 + 4096 + 1808.
-	body := bytes.Repeat([]byte{0x5a}, 10000)
-	if err := os.WriteFile(filepath.Join(dir, "mower.bin"), body, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-
-	if n := chunk.Count(int64(len(body))); n != 3 {
-		t.Fatalf("chunks %d", n)
-	}
-	var assembled []byte
-	var first Meta
-	// Resume from the middle, then the tail, then the start.
-	for _, index := range []uint32{1, 2, 0} {
-		meta, part, err := d.ReadChunk("mower.bin", index)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if index == 1 {
-			first = meta
-			if len(part) != chunk.Bytes {
-				t.Fatalf("middle part %d", len(part))
-			}
-		}
-		if meta.Sum != first.Sum || meta.Size != int64(len(body)) || meta.Chunks != 3 {
-			t.Fatalf("%+v", meta)
-		}
-		if index == 2 && len(part) != 10000-2*chunk.Bytes {
-			t.Fatalf("last part %d", len(part))
-		}
-		off := int(index) * chunk.Bytes
-		if end := off + len(part); end > len(assembled) {
-			assembled = append(assembled, make([]byte, end-len(assembled))...)
-		}
-		copy(assembled[off:], part)
-	}
-	if !bytes.Equal(assembled, body) || sha256.Sum256(assembled) != first.Sum {
-		t.Fatal("assembled file differs")
-	}
-
-	if _, _, err := d.ReadChunk("mower.bin", 3); err != ErrBadIndex {
-		t.Fatalf("part 3: %v", err)
-	}
-	if _, err := d.Stat("missing.bin"); err != ErrNotFound {
-		t.Fatalf("missing: %v", err)
-	}
-	if _, err := d.Stat("../mower.bin"); err != ErrBadName {
-		t.Fatalf("traversal: %v", err)
-	}
-	if _, _, err := d.ReadChunk(`dir\mower.bin`, 0); err != ErrBadName {
-		t.Fatalf("backslash: %v", err)
-	}
-}
-
-func TestEmptyFileIsOneChunk(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "empty.bin"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	meta, chunk, err := d.ReadChunk("empty.bin", 0)
-	if err != nil || len(chunk) != 0 || meta.Chunks != 1 || meta.Size != 0 || meta.Sum != sha256.Sum256(nil) {
-		t.Fatalf("%+v %d %v", meta, len(chunk), err)
-	}
-	if _, _, err := d.ReadChunk("empty.bin", 1); err != ErrBadIndex {
-		t.Fatal(err)
-	}
-}
-
-func TestSizeLimitAndNonFiles(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "nested.bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "big.json"), make([]byte, 101), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if _, err := d.Stat("nested.bin"); err != ErrNotFound {
-		t.Fatalf("directory: %v", err)
-	}
-	if _, err := d.Stat("big.json"); err != ErrTooLarge {
-		t.Fatalf("over the limit: %v", err)
-	}
-	if _, err := OpenDir(filepath.Join(dir, "missing"), 100); err == nil {
-		t.Fatal("missing directory opened")
-	}
-}
-
 // ---- The handler ---------------------------------------------------------------
 
 type sent struct {
@@ -225,16 +129,8 @@ func setup(t *testing.T, pub *fakePub) (*mqttHandler, map[Set][]byte) {
 		Firmware: bytes.Repeat([]byte("g"), 5000),
 		Path:     []byte(`{"path":"j-1"}`),
 	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "x.bin"), files[Firmware], 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-	return &mqttHandler{pub: pub, svc: &Service{firmware: d, path: fakePaths{"x": files[Path]}.get}}, files
+	images := fakePaths{"x": files[Firmware]}
+	return &mqttHandler{pub: pub, svc: &Service{firmware: images.chunk, path: fakePaths{"x": files[Path]}.get}}, files
 }
 
 func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
@@ -307,15 +203,16 @@ func TestHandlerErrors(t *testing.T) {
 	if e := ask(Path, `{"request_id":"e5","file":"x.json","chunk":1}`); e.Error.Code != "bad_request" {
 		t.Errorf("path chunk past the end: %+v", e)
 	}
-	// Without a firmware directory there are no images.
-	h.svc.firmware = nil
-	if e := ask(Firmware, `{"request_id":"e6","file":"x.bin","chunk":0}`); e.Error.Code != "not_found" {
-		t.Errorf("unconfigured set: %+v", e)
+	// A firmware file is "<version>.bin" only.
+	for _, file := range []string{"x", "x.json"} {
+		if e := ask(Firmware, `{"request_id":"e6","file":"`+file+`","chunk":0}`); e.Error.Code != "not_found" {
+			t.Errorf("firmware file %s: %+v", file, e)
+		}
 	}
 }
 
-// One request is open per topic set: a second one on the same set is ignored
-// while the first is being answered, and another set is answered side by side.
+// One request is open per topic set: while the first is being answered, the
+// newest one on the same set waits, and another set is answered side by side.
 func TestOneRequestPerTopicSet(t *testing.T) {
 	pub := &fakePub{hold: make(chan struct{}), seen: make(chan struct{}, 8)}
 	h, _ := setup(t, pub)
@@ -336,8 +233,10 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 			t.Fatal("the two sets were not answered side by side")
 		}
 	}
-	// A second request on a busy set is dropped without an answer.
-	h.handle(ctx, Path, "m1", body)
+	// More requests on a busy set wait. The newest one replaces the others.
+	for _, id := range []string{"old", "newest"} {
+		h.handle(ctx, Path, "m1", []byte(`{"request_id":"`+id+`","file":"x.json","chunk":0}`))
+	}
 	select {
 	case <-pub.seen:
 		t.Fatal("a second request on the same set was answered")
@@ -354,65 +253,25 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 	close(pub.hold)
 	wg.Wait()
 	<-run2
+	var chunks []chunk.Frame
+	for _, m := range pub.sent() {
+		if m.device == "m1" && m.suffix == Path.Chunk() {
+			f, err := chunk.Parse(m.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunks = append(chunks, f)
+		}
+	}
+	if len(chunks) != 1 || chunks[0].IDHash != chunk.RequestIDHash("newest") {
+		t.Fatalf("the request that waited: %d answers", len(chunks))
+	}
 	// Once answered, the set takes the next request.
 	pub.hold = nil
 	before := len(pub.sent())
 	h.handle(ctx, Path, "m1", body)
 	if len(pub.sent()) != before+1 {
 		t.Fatal("the set did not take a request after the first was answered")
-	}
-}
-
-func TestGate(t *testing.T) {
-	var g gate
-	if !g.acquire("m1", Path) || g.acquire("m1", Path) {
-		t.Fatal("one acquire per device and set")
-	}
-	if !g.acquire("m1", Firmware) || !g.acquire("m2", Path) {
-		t.Fatal("another set or device was blocked")
-	}
-	g.release("m1", Path)
-	if !g.acquire("m1", Path) {
-		t.Fatal("acquire after release")
-	}
-	g.release("m9", Firmware) // a spare release must not panic
-}
-
-func TestOpenDirectories(t *testing.T) {
-	fw := t.TempDir()
-	if err := os.Mkdir(filepath.Join(fw, "autopilot"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fw, "autopilot", "1.0.0.bin"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	svc, err := Open(Config{FirmwareDir: fw}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer svc.Close()
-	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != nil {
-		t.Fatal(err)
-	}
-	// The same name in another set does not leak across.
-	if _, _, err := svc.ReadChunk(ctx, Path, "1.0.0.bin", 0); err != ErrNotFound {
-		t.Fatalf("path set: %v", err)
-	}
-	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.json", 0); err != ErrNotFound {
-		t.Fatalf("a path in a firmware set: %v", err)
-	}
-	if _, err := Open(Config{FirmwareDir: filepath.Join(fw, "nope")}, nil); err == nil {
-		t.Fatal("a missing FIRMWARE_DIR opened")
-	}
-	// Without the subdirectory no firmware is served, which is not an error.
-	empty, err := Open(Config{FirmwareDir: t.TempDir()}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer empty.Close()
-	if _, _, err := empty.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != ErrNotFound {
-		t.Fatalf("no subdirectory: %v", err)
 	}
 }
 
