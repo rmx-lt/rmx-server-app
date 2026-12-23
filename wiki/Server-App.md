@@ -1488,6 +1488,9 @@ covers the canvas. On a laptop it is a card over the top of the canvas.
   screen, the app stops the mower.
 - The buttons act when the finger goes down, because a phone makes no click for
   a second finger while the first one holds the joystick.
+  The click that comes after a lift does nothing, because the button can be another one by then.
+- **The joystick keeps the hand.** Chrome ends the capture of a mouse when the page changes under it before
+  its first move. The next move with the button down takes it again.
 - **Condition** opens a window with what the mower answers to `status`, `network`,
   `memory`, `tasks` and `geometry` (§8, §8.1), over both connections. It also restarts
   the mower, in `idle` and `fault`. The window covers the stop button, so the app
