@@ -644,7 +644,9 @@ else with them.
 
 A command gets an id (`c-` and 12 hex characters), is written to the `commands`
 table in state `sent`, and is published on `<prefix>/<name>/cmd` with
-QoS 1. The API answers at once; the outcome follows.
+QoS 1. The API answers at once; the outcome follows. `stop` and `manual_stop`
+go out first, before the table and before the checks of the mower
+([A slow database](#a-slow-database)).
 
 - **Acks.** The mower's ack on `cmd/ack` moves the command: `accepted`
   (a long-running command is running; the resends stop), then `done` or `failed`
@@ -667,6 +669,10 @@ QoS 1. The API answers at once; the outcome follows.
   The app shows "The firmware of the mower is too old for this."
 - **Server restart.** Commands that were open when the server stopped are
   `unknown` with the error `server_restarted` when it starts.
+- **A stop came after it.** A `manual_start`, `blade`, `follow`, `record_start`,
+  `path_start` or `resume` that arrived before the last `stop` or `manual_stop` of the
+  mower, from any person, does not go out. The answer is a 409. If its entry exists
+  already, the command is `failed` with the error `stopped`.
 - **Refused before sending.** The device must exist (404). The mower must not be
   offline (its retained status `offline`: 409). A mower that reports a protocol
   this server does not support gets nothing but `ota` (409). The mower itself
@@ -745,7 +751,7 @@ reason, the mower stops by itself after 0.4 s (§9):
 | The tab is closed, the page is frozen | Nothing arrives, so nothing goes out |
 | The network of the browser stalls, and the setpoints arrive later in one burst | It drops a setpoint that needed over 0.4 s longer than the fastest one, by `at` |
 | The broker is gone | The setpoint is answered with an error, and the driving is over. It does not go on when the broker is back |
-| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time`, and those whose age it does not know (§9) |
+| The way to the broker stalls | One setpoint waits there, and behind it only the newest one. The mower drops those of more than 1 s ago by `time`, and those whose age it does not know (§9) |
 | The server restarts | It does not know a driver any more, and drops setpoints until the next Start |
 
 `internal/integration/devsim_drive_test.go` measures each case with the
@@ -760,10 +766,33 @@ mower. `mower_link` tells every browser the id of the command that began the
 driving, so a screen knows if it is its own.
 
 **Commands on the WebSocket.** `command` does the same as the POST. The commands of one
-socket reach the mower in their order. After a newer `stop`, the server does not send an
-older `manual_start`, `blade`, `follow`, `record_start`, `path_start` or `resume`
+socket reach the mower in their order, except a stop, which goes first. After a newer `stop` or
+`manual_stop`, the server does not send an older `manual_start`, `blade`, `follow`, `record_start`, `path_start` or `resume`
 again, and after a newer `blade` no older one. Otherwise, a resend could start what
 the user stopped.
+
+#### A slow database
+
+The database can stand still for a second. The driving does not wait for it:
+
+- The reader of a socket never waits for a request. Each setpoint goes past the
+  requests that wait. The others keep their order, and 64 of them can wait. One more
+  closes the socket with "try again later", and then the mower stops by itself.
+- `stop` and `manual_stop` go out at once. When one arrives, the setpoints end, and then
+  it goes to the broker. The server looks for the mower in the database after that. This
+  decides only the answer (404 and 409 as for the other commands) and the entry. The ack can come before the entry, and
+  then the server adds it as soon as the entry exists. If the database does not answer
+  in 10 s, the answer is an error, and the log says "a stop was sent, but it cannot be stored".
+- Each request has a number from its arrival. So the server knows which start
+  commands came before a stop, whatever they wait for. The last look is directly before
+  the publish. Setpoints, start commands and stops of one mower go to the broker one
+  after another, so none of the first two follows a stop. A stop waits at most 0.3 s for
+  a command before it whose receipt the broker does not send.
+- A stop over HTTP still waits for the check of the session, which needs a free connection to
+  the database (`DB_MAX_CONNECTIONS`). The app stops over its open socket, which has no such check.
+
+`internal/integration/slow_database_test.go` locks the tables: a stop is on the broker in
+less than 0.1 s.
 
 ### Monitor streams
 
@@ -2071,7 +2100,7 @@ sends every command that a user may send from the API to the simulator, and
 checks the answers and the errors: a wrong mode, the direct link in control,
 paths and updates that fail, older firmware, and what the API refuses.
 `devsim_drive_test.go` measures how fast the mower stops ([Live driving](#live-driving)),
-and lets two browsers drive.
+and lets two browsers drive. `slow_database_test.go` drives and stops while the tables are locked.
 `firmware_test.go` covers the versions: who can upload, every kind of file that is
 refused, an upload that breaks off, uploads at the same time, the versions that
 stay, and an update of the simulated mower to an uploaded version. The unit test

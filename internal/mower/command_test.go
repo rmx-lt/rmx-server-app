@@ -28,12 +28,17 @@ type fakePub struct {
 	out []published
 	// down makes every setpoint fail, as without the broker.
 	down bool
+	// silent keeps every blade command without the receipt of the broker, until it is closed.
+	silent chan struct{}
 }
 
 func (p *fakePub) Publish(_ context.Context, d core.DeviceID, suffix string, payload []byte) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.out = append(p.out, published{d, suffix, payload, false})
+	p.mu.Unlock()
+	if p.silent != nil && strings.Contains(string(payload), `"cmd":"blade"`) {
+		<-p.silent
+	}
 	return nil
 }
 

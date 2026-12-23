@@ -22,12 +22,25 @@ func RegisterWS(s *ws.Server, svc *Service) {
 		return svc.History(ctx, req)
 	})
 	ws.Handle(s, func(ctx context.Context, user core.CurrentUser, req api.RequestCommand) (any, error) {
-		c, err := svc.SendCommand(ctx, user, req.Device, api.CommandRequest{Cmd: req.Cmd, Params: req.Params})
-		return api.RpcCommand{Command: c}, err
+		c, then, err := svc.sendCommand(ctx, user, req.Device, api.CommandRequest{Cmd: req.Cmd, Params: req.Params})
+		// The page learns the id from the answer, so the outcome comes after it.
+		return ws.Then{Data: api.RpcCommand{Command: c}, Do: then}, err
 	})
 	ws.Handle(s, func(ctx context.Context, _ core.CurrentUser, req api.RequestMowerLink) (any, error) {
 		return svc.Link(ctx, req.Device)
 	})
+	// A stop goes before all other requests, and from here on no setpoint goes out.
+	ws.Sort(s, func(ctx context.Context, req api.RequestCommand) ws.Lane {
+		if !isStop(req.Cmd) {
+			return ws.InOrder
+		}
+		if id, ok := core.ParseDeviceID(req.Device); ok {
+			svc.drv.stop(id, core.Arrival(ctx))
+		}
+		return ws.Now
+	})
+	// A setpoint does not wait for a request that waits for the database.
+	ws.Sort(s, func(context.Context, api.RequestDrive) ws.Lane { return ws.Newest })
 	// A setpoint is not answered unless it failed: at 10 Hz, an answer to each is noise.
 	ws.Handle(s, func(ctx context.Context, _ core.CurrentUser, req api.RequestDrive) (any, error) {
 		return ws.NoResponse, svc.Drive(ctx, req)
