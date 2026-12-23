@@ -43,8 +43,8 @@ type driver struct {
 	// stopped is the arrival of the last stop: no start from before it counts.
 	stopped int64
 	// wire is held while a setpoint, a start or a stop goes to the broker, so
-	// that nothing that moves the mower goes out after a stop.
-	wire sync.Mutex
+	// that nothing that moves the mower goes out after a stop. It has room for one.
+	wire chan struct{}
 
 	// base is the smallest difference between our clock and the browser's.
 	base   time.Duration
@@ -61,7 +61,7 @@ func (d *driving) init() { d.devs = map[core.DeviceID]*driver{} }
 func (d *driving) of(device core.DeviceID) *driver {
 	st := d.devs[device]
 	if st == nil {
-		st = &driver{}
+		st = &driver{wire: make(chan struct{}, 1)}
 		d.devs[device] = st
 	}
 	return st
@@ -98,13 +98,23 @@ func (d *driving) stoppedAfter(device core.DeviceID, arrival int64) bool {
 	return arrival < d.of(device).stopped
 }
 
-// lockWire holds the way of device to the broker; the caller unlocks it.
-func (d *driving) lockWire(device core.DeviceID) *sync.Mutex {
+// lockWire holds the way of device to the broker until the caller calls the
+// func. A stop goes on after orderWait: what holds the way is with the broker by
+// then, or waits for a connection that is gone.
+func (d *driving) lockWire(device core.DeviceID, stop bool) (unlock func()) {
 	d.mu.Lock()
-	st := d.of(device)
+	wire := d.of(device).wire
 	d.mu.Unlock()
-	st.wire.Lock()
-	return &st.wire
+	var enough <-chan time.Time
+	if stop {
+		enough = time.After(orderWait)
+	}
+	select {
+	case wire <- struct{}{}:
+		return func() { <-wire }
+	case <-enough:
+		return func() {}
+	}
 }
 
 // release takes the setpoints away from socket; the mower stays in its mode.
@@ -176,7 +186,7 @@ func (s *Service) Drive(ctx context.Context, req api.RequestDrive) error {
 		return apperr.Internal(errors.New("driving is not connected to MQTT"))
 	}
 	socket := core.SocketFrom(ctx)
-	defer s.drv.lockWire(device).Unlock()
+	defer s.drv.lockWire(device, false)()
 	sp, ok := s.drv.setpoint(device, socket, req, s.now())
 	if !ok {
 		return nil

@@ -58,3 +58,18 @@ func TestALateStartDoesNotGiveTheSetpointsBack(t *testing.T) {
 		t.Fatal("the newer start does not drive")
 	}
 }
+
+// The broker does not confirm a start: the stop does not wait for that.
+func TestAStopWithoutAnswersOfTheBroker(t *testing.T) {
+	r := newRig(t)
+	r.pub.silent = make(chan struct{})
+	defer close(r.pub.silent)
+	r.send(t, "blade", nil)
+	r.pub.waitFor(t, CommandTopic, 1)
+	began := time.Now()
+	r.send(t, "stop", nil)
+	r.pub.waitFor(t, CommandTopic, 2)
+	if took := time.Since(began); took > orderWait+200*time.Millisecond {
+		t.Fatalf("the stop went out after %v", took)
+	}
+}

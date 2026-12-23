@@ -786,7 +786,8 @@ The database can stand still for a second. The driving does not wait for it:
 - Each request has a number from its arrival. So the server knows which start
   commands came before a stop, whatever they wait for. The last look is directly before
   the publish. Setpoints, start commands and stops of one mower go to the broker one
-  after another, so none of the first two follows a stop.
+  after another, so none of the first two follows a stop. A stop waits at most 0.3 s for
+  a command before it whose receipt the broker does not send.
 - A stop over HTTP still waits for the check of the session, which needs a free connection to
   the database (`DB_MAX_CONNECTIONS`). The app stops over its open socket, which has no such check.
 

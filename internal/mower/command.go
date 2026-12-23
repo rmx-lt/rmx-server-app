@@ -516,7 +516,7 @@ func outdates(cmd, older string) bool {
 // for a start that a stop overtook: that one does not go out.
 func (s *Service) transmit(p *pending) bool {
 	if outdates("stop", p.cmd) || isStop(p.cmd) {
-		defer s.drv.lockWire(p.device).Unlock()
+		defer s.drv.lockWire(p.device, isStop(p.cmd))()
 		if s.overtaken(p) {
 			return false
 		}
