@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rmx-lt/rmx-server-app/internal/auth"
+	"github.com/rmx-lt/rmx-server-app/internal/buildinfo"
 	"github.com/rmx-lt/rmx-server-app/internal/config"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 	"github.com/rmx-lt/rmx-server-app/internal/deviceca"
@@ -68,7 +69,7 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	authSvc.OnSessionEnd(sockets.EndSessions)
 	mowerSvc := mower.New(pool, sockets)
 	mower.RegisterWS(sockets, mowerSvc)
-	files := transfer.New(pool, cfg.FirmwareKey, mowerSvc.FirmwareInUse)
+	files := transfer.New(pool, mowerSvc)
 	mq := mqtt.New(cfg.MQTT)
 	transfer.RegisterMQTT(mq, files)
 	mower.Register(mq, mowerSvc)
@@ -91,6 +92,13 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	a := &app{cfg: cfg, pool: pool, auth: authSvc, planning: planning.New(pool), mower: mowerSvc, files: files, mqtt: mq, ws: sockets, static: static}
 
 	var background sync.WaitGroup
+	if buildinfo.Version != "dev" { // tests and development do not use GitHub
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			files.FollowReleases(ctx)
+		}()
+	}
 	background.Add(2)
 	go func() {
 		defer background.Done()

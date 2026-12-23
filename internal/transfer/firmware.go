@@ -23,7 +23,8 @@ import (
 // The stored firmware versions: upload, list and delete.
 
 const (
-	// keepVersions is how many of the newest versions stay.
+	// keepVersions is how many of the newest releases stay, and how many of the
+	// newest builds of a developer.
 	keepVersions = 10
 	// uploadTime is how long one upload may take.
 	uploadTime = 5 * time.Minute
@@ -32,7 +33,7 @@ const (
 )
 
 // Routes registers the firmware routes. requireToken lets a script in with an
-// upload token, on its one route.
+// upload token.
 func (s *Service) Routes(r *httpx.Router, requireToken func(http.Handler) http.Handler) {
 	p := r.Protected()
 	p.HandleFunc("GET /api/firmware", s.handleList)
@@ -40,6 +41,8 @@ func (s *Service) Routes(r *httpx.Router, requireToken func(http.Handler) http.H
 	p.HandleFunc("POST /api/firmware", s.handleUpload)
 	p.HandleFunc("DELETE /api/firmware/{version}", s.handleDelete)
 	r.Public().Handle("POST /api/firmware/upload", requireToken(http.HandlerFunc(s.handleUpload)))
+	r.Public().Handle("POST /api/firmware/update", requireToken(http.HandlerFunc(s.handleStartUpdate)))
+	r.Public().Handle("GET /api/firmware/update/{mower}", requireToken(http.HandlerFunc(s.handleUpdate)))
 }
 
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
@@ -80,9 +83,6 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) upload(w http.ResponseWriter, r *http.Request) (api.FirmwareVersion, error) {
 	var none api.FirmwareVersion
-	if s.key == nil {
-		return none, apperr.Conflict("this server has no key to check firmware with (FIRMWARE_KEY_SHA256)")
-	}
 	notes := strings.TrimSpace(r.URL.Query().Get("notes"))
 	if !utf8.ValidString(notes) || strings.ContainsRune(notes, 0) || utf8.RuneCountInString(notes) > maxNotes {
 		return none, apperr.BadRequest("notes must be a text of at most %d characters", maxNotes)
@@ -109,25 +109,31 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request) (api.FirmwareVe
 		return none, apperr.BadRequest("the upload broke off")
 	}
 	image := buf.Bytes()
-	version, err := checkImage(image, *s.key)
+	version, err := checkImage(image)
 	if err != nil {
 		return none, apperr.BadRequest("%v", err)
 	}
-
 	user, _ := core.UserFrom(r.Context())
+	return s.store(r.Context(), version, image, notes, user.Username)
+}
+
+// store keeps a checked image, and deletes the versions that are too many. The
+// caller holds s.uploading.
+func (s *Service) store(ctx context.Context, version string, image []byte, notes, by string) (api.FirmwareVersion, error) {
+	var none api.FirmwareVersion
 	sum := sha256.Sum256(image)
 	v := api.FirmwareVersion{
-		Version: version, Size: int64(len(image)), SHA256: hex.EncodeToString(sum[:]), Notes: notes, UploadedBy: user.Username,
+		Version: version, Size: int64(len(image)), SHA256: hex.EncodeToString(sum[:]), Notes: notes, UploadedBy: by,
 	}
-	used, err := s.inUse(r.Context())
+	used, err := s.mowers.FirmwareInUse(ctx)
 	if err != nil {
 		return none, apperr.DB(err)
 	}
-	err = db.InTx(r.Context(), s.pool, func(tx db.DBTX) error {
-		if err := insertFirmware(r.Context(), tx, &v, image, sum); err != nil {
+	err = db.InTx(ctx, s.pool, func(tx db.DBTX) error {
+		if err := insertFirmware(ctx, tx, &v, image, sum); err != nil {
 			return err
 		}
-		return pruneFirmware(r.Context(), tx, keepVersions, used)
+		return pruneFirmware(ctx, tx, keepVersions, used)
 	})
 	if errors.Is(err, errVersionExists) {
 		return none, apperr.Conflict("the version %s exists already", version)
@@ -151,7 +157,7 @@ func (s *Service) handleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) delete(ctx context.Context, version string) error {
-	used, err := s.inUse(ctx)
+	used, err := s.mowers.FirmwareInUse(ctx)
 	if err != nil {
 		return apperr.DB(err)
 	}

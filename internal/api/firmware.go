@@ -13,7 +13,7 @@ type FirmwareVersion struct {
 	Notes  string `json:"notes"`
 
 	UploadedAt time.Time `json:"uploaded_at"`
-	// The user, or "<name> (token)" for a script.
+	// The user, "<name> (token)" for a script, or "GitHub" for a release.
 	UploadedBy string `json:"uploaded_by"`
 }
 
@@ -35,4 +35,33 @@ type FirmwareDownload struct {
 	SentAt time.Time `json:"sent_at"`
 	// Seconds since then, on the clock of the server.
 	Idle int64 `json:"idle"`
+}
+
+// FirmwareUpdateRequest is the body of POST /api/firmware/update.
+type FirmwareUpdateRequest struct {
+	Mower   string `json:"mower"`
+	Version string `json:"version"`
+}
+
+// MowerUpdate is what a mower runs and its newest update, for a script: the
+// answer to GET /api/firmware/update/{mower} and to POST /api/firmware/update.
+type MowerUpdate struct {
+	Online bool `json:"online"`
+	// The version in the last state of the mower.
+	Running *string `json:"running"`
+	// The newest command ota; null if there was none.
+	Update *FirmwareUpdate `json:"update"`
+}
+
+// FirmwareUpdate is an update as a script sees it.
+type FirmwareUpdate struct {
+	Version string `json:"version"`
+	// "waiting" (the download did not start), "downloading", "restarting" (all
+	// parts are sent), "done" (the new version runs) or "failed".
+	State string `json:"state"`
+	// Of the download, 0 to 100.
+	Percent int64 `json:"percent"`
+	// Of the mower or the server, for example "rolled_back"; with a text for people.
+	Error   *string `json:"error"`
+	Message *string `json:"message"`
 }

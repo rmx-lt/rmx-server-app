@@ -1,7 +1,7 @@
 // Package transfer serves files to the mowers as MQTT chunks (wiki
-// Mower-Protocol §12): signed firmware images and path files.
+// Mower-Protocol §12): firmware images and path files.
 //
-// The mower checks the image signature and the path file itself. This domain
+// The mower checks the image and the path file itself. This domain
 // only reads a file, splits it into 4096-byte chunks and builds the binary
 // frame. The firmware set (fw) is the firmware_images table, the path set
 // (path) the paths table; a request on one set can only reach that set's files.
@@ -10,7 +10,8 @@
 //
 // Files: service.go (names and chunks), store.go (all SQL), mqtt.go (the device
 // payloads, the topic sets and the request handler), firmware.go (upload, list
-// and delete of the versions), image.go (what an image must be).
+// and delete of the versions), image.go (what an image must be), releases.go
+// (the releases on GitHub), update.go (a script updates a mower).
 package transfer
 
 import (

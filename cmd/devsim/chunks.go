@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -236,18 +235,4 @@ func (d *downloader) onChunk(payload []byte, now time.Time) {
 	} else if !d.paused {
 		d.request(now)
 	}
-}
-
-// appVersion reads the version from an ESP-IDF app image (esp_app_desc_t at
-// 0x20, version at 0x30). Other files, such as a test file, have none; the
-// simulator accepts them.
-func appVersion(image []byte) (string, bool) {
-	if len(image) < 0x50 || image[0] != 0xE9 || binary.LittleEndian.Uint32(image[0x20:0x24]) != 0xABCD5432 {
-		return "", false
-	}
-	v := image[0x30:0x50]
-	if i := bytes.IndexByte(v, 0); i >= 0 {
-		v = v[:i]
-	}
-	return string(v), true
 }

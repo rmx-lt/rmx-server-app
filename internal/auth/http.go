@@ -124,8 +124,8 @@ func (s *Service) RequireSession(next http.Handler) http.Handler {
 	})
 }
 
-// RequireUploadToken is the middleware for the route a script uploads firmware
-// with: 401 without a valid "Authorization: Bearer <token>". The "user" of the
+// RequireUploadToken is the middleware for the routes of a script that uploads
+// firmware and updates a mower: 401 without a valid "Authorization: Bearer <token>". The "user" of the
 // request is then the name of the token; it is no login.
 func (s *Service) RequireUploadToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +140,7 @@ func (s *Service) RequireUploadToken(next http.Handler) http.Handler {
 			}
 		}
 		if name == "" {
-			slog.Warn("upload without a valid token", "ip", clientip.Of(r))
+			slog.Warn("firmware request without a valid token", "ip", clientip.Of(r))
 			httpx.WriteError(w, &apperr.Error{Code: api.CodeUnauthorized, Message: "a valid upload token is required"})
 			return
 		}

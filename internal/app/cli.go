@@ -32,7 +32,8 @@ const usage = `usage:
   rmx-server create-user <name>   add a login; the password is read from stdin
   rmx-server set-password <name>  new password from stdin; logs the user out everywhere
   rmx-server delete-user <name>   remove a login and all its sessions
-  rmx-server create-upload-token <name>  print a new token that can only upload firmware;
+  rmx-server create-upload-token <name>  print a new token that can only upload firmware and
+                                         update a mower;
                                          an older one of that name ends
   rmx-server delete-upload-token <name>  end a token
 
