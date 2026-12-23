@@ -151,3 +151,37 @@ func TestAFullQueueClosesTheSocket(t *testing.T) {
 	l.waitFor(t, "devices", "stop")
 	noGoroutines(t)
 }
+
+// The end of a session counts at once, also while a request runs and the client
+// does not answer the close frame. Only a stop from before it still runs.
+func TestTheEndOfASession(t *testing.T) {
+	s, l, c := laned(t)
+	ask(t, c, slow)
+	l.waitFor(t, "devices")
+	ask(t, c, blade)
+	ask(t, c, drive(1))
+	l.waitFor(t, "devices", "drive1")
+	ask(t, c, drive(2)) // waits
+	ask(t, c, `"command","device":"m1","cmd":"blade","params":{}`)
+	time.Sleep(50 * time.Millisecond)
+	s.EndSessions(func(core.CurrentUser) bool { return false })
+	l.drive <- struct{}{}
+	l.waitFor(t, "devices", "drive1", "drive2")
+
+	began := time.Now()
+	s.EndSessions(func(core.CurrentUser) bool { return true })
+	s.EndSessions(func(core.CurrentUser) bool { return true })
+	if took := time.Since(began); took > 100*time.Millisecond {
+		t.Fatalf("it waited %v", took)
+	}
+	ask(t, c, drive(3))
+	ask(t, c, halt)
+	close(l.drive)
+	close(l.open)
+	time.Sleep(100 * time.Millisecond)
+	l.waitFor(t, "devices", "drive1", "drive2")
+	if err := <-readAll(c, func([]byte) {}); websocket.CloseStatus(err) != StatusSessionEnded {
+		t.Fatal(err)
+	}
+	noGoroutines(t)
+}

@@ -33,8 +33,15 @@ func UserFrom(ctx context.Context) (CurrentUser, bool) {
 	return u, ok
 }
 
-// Socket is one open WebSocket; only its identity matters.
-type Socket struct{ _ byte }
+// Socket is one open WebSocket: its identity, and whether the server ended it.
+type Socket struct{ ended atomic.Bool }
+
+// End is for when the server closes the socket: the client can need a while to
+// notice, and what it sends until then does not count.
+func (s *Socket) End() { s.ended.Store(true) }
+
+// Ended reports whether End was called.
+func (s *Socket) Ended() bool { return s.ended.Load() }
 
 type socketKey struct{}
 
