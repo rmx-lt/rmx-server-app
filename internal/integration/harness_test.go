@@ -138,6 +138,8 @@ type testApp struct {
 	cookie string
 	// anon sends no cookie and no Origin.
 	anon *http.Client
+	// onPing, if set, runs in the WebSocket client for each ping, which is answered if it is true.
+	onPing func() bool
 	stop context.CancelFunc
 	done chan error
 }
@@ -329,7 +331,11 @@ func (a *testApp) wsWith(cookieHeader, originHeader string) (*ws, int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	c, res, err := websocket.Dial(ctx, strings.Replace(a.url("/ws"), "http", "ws", 1), &websocket.DialOptions{HTTPHeader: h})
+	opts := &websocket.DialOptions{HTTPHeader: h}
+	if a.onPing != nil {
+		opts.OnPingReceived = func(context.Context, []byte) bool { return a.onPing() }
+	}
+	c, res, err := websocket.Dial(ctx, strings.Replace(a.url("/ws"), "http", "ws", 1), opts)
 	if err != nil {
 		if res != nil {
 			return nil, res.StatusCode

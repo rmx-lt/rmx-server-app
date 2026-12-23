@@ -348,6 +348,44 @@ func TestTheMowerStopsWhenTheBrowserDoes(t *testing.T) {
 	c.freeze()
 }
 
+// pinging is the app for a browser that calls onPing for each ping of the server.
+func (a *testApp) pinging(onPing func() bool) *testApp {
+	c := *a
+	c.onPing = onPing
+	return &c
+}
+
+// The ping of the server comes 30 s after the page opens. A late answer must
+// not stop the mower; without an answer the server closes the page 10 s later.
+func TestThePingOfTheServerWhileDriving(t *testing.T) {
+	t.Parallel()
+	app := startApp(t, newDatabase(t))
+	slow, mute := "it-"+randomHex(4), "it-"+randomHex(4)
+	slowSim, muteSim := drivenSim{t, startDevsimNamed(t, app, slow)}, drivenSim{t, startDevsimNamed(t, app, mute)}
+	pings := make(chan struct{}, 8)
+	a := openBrowser(t, app.pinging(func() bool { time.Sleep(200 * time.Millisecond); pings <- struct{}{}; return true }), slow)
+	b := openBrowser(t, app.pinging(func() bool { return false }), mute)
+	slowSim.startsDriving(a)
+	muteSim.startsDriving(b)
+
+	closed := func(b *browser) bool { b.mu.Lock(); defer b.mu.Unlock(); return b.closed }
+	for end := time.Now().Add(50 * time.Second); !closed(b); time.Sleep(20 * time.Millisecond) {
+		if n := slowSim.now(); n.Left < 0.2 || n.Right < 0.2 {
+			t.Fatalf("the mower stopped during the drive: %+v", n)
+		}
+		if time.Now().After(end) {
+			t.Fatal("the page that does not answer the ping is still open")
+		}
+	}
+	muteSim.standsAfter("the page does not answer the ping", b.freeze())
+	muteSim.staysStill("the page is closed")
+	if len(pings) != 1 || closed(a) {
+		t.Fatalf("%d pings, closed: %v", len(pings), closed(a))
+	}
+	slowSim.forward()
+	a.freeze()
+}
+
 func TestTheMowerStopsWithoutTheBroker(t *testing.T) {
 	t.Parallel()
 	p := newProxy(t, net.JoinHostPort(os.Getenv("MQTT_HOST"), os.Getenv("MQTT_PORT")))
