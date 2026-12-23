@@ -121,7 +121,6 @@ var Structs = []reflect.Type{
 	reflect.TypeFor[MowerCodeStatus](),
 	reflect.TypeFor[MowerNameOption](),
 	reflect.TypeFor[MowerCodeApproval](),
-	reflect.TypeFor[DeviceCACertificate](),
 	reflect.TypeFor[CatalogueMetric](),
 	reflect.TypeFor[CataloguePart](),
 	reflect.TypeFor[Catalogue](),

@@ -87,7 +87,7 @@ describe("driving and the blade", () => {
         expect(client.cmd({ cmd: "blade", on: false }).state).toBe("done");
     });
 
-    test("0.5 s without a setpoint stops everything once, and the mode stays", async () => {
+    test("0.4 s without a setpoint stops everything once, and the mode stays", async () => {
         client.cmd({ cmd: "manual_start" });
         client.drive(5);
         client.cmd({ cmd: "blade", on: true, rpm: 1000 });
@@ -157,7 +157,7 @@ describe("who is in control", () => {
     }, 8000);
 });
 
-test("the server's side: its own command ids and acks, no certificate, and no old setpoints", () => {
+test("the server's side: its own command ids and acks, no certificate, and no setpoints of an unknown age", () => {
     const frames: Frame[] = [];
     const server: SimSocket = { send: (text) => frames.push(JSON.parse(text) as Frame), ping() {}, close() {}, terminate() {} };
     const send = (type: string, data: Record<string, unknown>) => mower.received(server, JSON.stringify({ type, data }));
@@ -175,7 +175,7 @@ test("the server's side: its own command ids and acks, no certificate, and no ol
     expect(acks().at(-1)).toMatchObject({ error: "unknown_cmd" });
 
     const now = Date.now() / 1000;
-    send("drive", { seq: 1, time: now - 1.5, v: 0.5, w: 0 });
+    for (const time of [now - 1.5, now + 1.5, null, undefined]) send("drive", { seq: 1, time, v: 0.5, w: 0 });
     expect(mower.setpoints).toBe(0);
     send("drive", { seq: 1, time: now, v: 0.5, w: 0 });
     expect(mower.setpoints).toBe(1);

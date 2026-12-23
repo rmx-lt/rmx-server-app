@@ -29,15 +29,13 @@ func TestCAMakesWhatTheServerNeeds(t *testing.T) {
 		}
 		return p
 	}
-	root, issuing := pair("root.pem", "root.key"), pair("device-ca/issuing.pem", "device-ca/issuing.key.pem")
+	root := pair("root.pem", "root.key")
 	link := pair("direct-certs/mower-01/fullchain.pem", "direct-certs/mower-01/privkey.pem")
-	for _, c := range []*x509.Certificate{issuing.cert, link.cert} {
-		if err := c.CheckSignatureFrom(root.cert); err != nil {
-			t.Error(err)
-		}
+	if err := link.cert.CheckSignatureFrom(root.cert); err != nil {
+		t.Error(err)
 	}
-	if s := issuing.cert.Subject.String(); s != "CN=RMX Server Issuing CA" || !issuing.cert.MaxPathLenZero {
-		t.Errorf("signing certificate %q", s)
+	if made, err := os.ReadDir(filepath.Join(dir, "device-ca")); err != nil || len(made) != 0 {
+		t.Error("the folder for the CA of the server:", made, err)
 	}
 	if err := link.cert.VerifyHostname("mower-01.direct.rmx.lt"); err != nil {
 		t.Error(err)
@@ -82,14 +80,14 @@ func newFakeServer(t *testing.T) *fakeServer {
 		_, _ = io.WriteString(w, `{"device_code":"secret","user_code":"WDJB-MJHT","link":"http://app/approve#WDJB-MJHT","expires_in":900,"interval":5}`)
 	})
 	mux.HandleFunc("POST /api/mower-codes/collect", func(w http.ResponseWriter, _ *http.Request) {
-		issuing, err := readPair(filepath.Join(f.dir, "device-ca/issuing.pem"), filepath.Join(f.dir, "device-ca/issuing.key.pem"))
+		root, err := readPair(filepath.Join(f.dir, "root.pem"), filepath.Join(f.dir, "root.key"))
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		tmpl := certTemplate(f.loginName.Load().(string))
 		tmpl.NotAfter = time.Now().Add(time.Hour)
-		der, _ := x509.CreateCertificate(rand.Reader, tmpl, issuing.cert, f.csr.PublicKey, issuing.key)
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, root.cert, f.csr.PublicKey, root.key)
 		chain, _ := os.ReadFile(filepath.Join(f.dir, "direct-certs/mower-01/fullchain.pem"))
 		key, _ := os.ReadFile(filepath.Join(f.dir, "direct-certs/mower-01/privkey.pem"))
 		_ = json.NewEncoder(w).Encode(map[string]string{"name": "mower-01", "login_cert": pemText("CERTIFICATE", der), "link_cert": string(chain) + string(key)})

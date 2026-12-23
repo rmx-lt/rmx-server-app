@@ -44,9 +44,6 @@ type Config struct {
 	// signing certificate and its revocation list (wiki Server-Infra). Empty
 	// means the app signs no mower certificates.
 	DeviceCADir string
-	// DeviceRootCert is DEVICE_ROOT_CERT: the root certificate of the mowers'
-	// certificates. Set together with DeviceCADir.
-	DeviceRootCert string
 	// NTRIP is the correction caster the mowers use (NTRIP_* variables).
 	// The zero value means none is configured.
 	NTRIP NTRIP
@@ -149,13 +146,9 @@ func FromLookup(lookup func(string) (string, bool)) (*Config, error) {
 			ClientID:    "rmx-server",
 			TopicPrefix: "mower",
 		},
-		StaticDir:      get("STATIC_DIR"),
-		DirectCertDir:  strings.TrimSpace(get("DIRECT_CERT_DIR")),
-		DeviceCADir:    strings.TrimSpace(get("DEVICE_CA_DIR")),
-		DeviceRootCert: strings.TrimSpace(get("DEVICE_ROOT_CERT")),
-	}
-	if c.DeviceCADir != "" && c.DeviceRootCert == "" {
-		errs = append(errs, errors.New("DEVICE_ROOT_CERT is not set (DEVICE_CA_DIR needs it)"))
+		StaticDir:     get("STATIC_DIR"),
+		DirectCertDir: strings.TrimSpace(get("DIRECT_CERT_DIR")),
+		DeviceCADir:   strings.TrimSpace(get("DEVICE_CA_DIR")),
 	}
 	if v := strings.TrimSpace(get("FIRMWARE_KEY_SHA256")); v != "" {
 		if b, err := hex.DecodeString(v); err != nil || len(b) != 32 {

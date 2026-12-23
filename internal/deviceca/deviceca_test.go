@@ -11,8 +11,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"math/big"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -33,88 +34,39 @@ func toPEM(kind string, der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der})
 }
 
-// testRoot is a root CA like the one on the PC (wiki Device-CA).
-type testRoot struct {
-	t    *testing.T
-	key  *ecdsa.PrivateKey
-	cert *x509.Certificate
-	file string
-}
-
-func newRoot(t *testing.T) *testRoot {
-	key := newKey(t, elliptic.P256())
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test Root"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(20, 0, 0),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, _ := x509.ParseCertificate(der)
-	r := &testRoot{t, key, cert, filepath.Join(t.TempDir(), "root.pem")}
-	if err := os.WriteFile(r.file, toPEM("CERTIFICATE", der), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return r
-}
-
-// sign answers a request as the PC tool does; change edits the certificate first.
-func (r *testRoot) sign(request []byte, change func(*x509.Certificate)) []byte {
-	r.t.Helper()
-	block, _ := pem.Decode(request)
-	req, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2), Subject: req.Subject,
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().AddDate(15, 0, 0),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		SubjectKeyId: []byte{1, 2, 3, 4},
-		PublicKey:    req.PublicKey,
-	}
-	if change != nil {
-		change(tmpl)
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, r.cert, tmpl.PublicKey, r.key)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return toPEM("CERTIFICATE", der)
-}
-
-func open(t *testing.T, dir string, r *testRoot) *CA {
+func open(t *testing.T, dir string) *CA {
 	t.Helper()
-	c, err := Open(dir, r.file)
+	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
 
-func request(t *testing.T, c *CA) []byte {
-	t.Helper()
-	text, err := c.Request()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return text
-}
-
 // ready is a CA that can sign.
-func ready(t *testing.T) (*CA, *testRoot) {
+func ready(t *testing.T) *CA {
 	t.Helper()
-	r := newRoot(t)
-	c := open(t, t.TempDir(), r)
-	if _, err := c.SetCertificate(r.sign(request(t, c), nil)); err != nil {
-		t.Fatal(err)
-	}
+	c := open(t, t.TempDir())
 	if err := c.WriteList(nil); err != nil {
 		t.Fatal(err)
 	}
-	return c, r
+	return c
+}
+
+func readFile(t *testing.T, c *CA, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(c.path(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func writeFile(t *testing.T, c *CA, name, text string) {
+	t.Helper()
+	if err := os.WriteFile(c.path(name), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func readCRL(t *testing.T, c *CA) *x509.RevocationList {
@@ -126,75 +78,223 @@ func readCRL(t *testing.T, c *CA) *x509.RevocationList {
 	return list
 }
 
-func TestKeyAndRequest(t *testing.T) {
-	r, dir := newRoot(t), t.TempDir()
-	c := open(t, dir, r)
-	block, rest := pem.Decode(request(t, c))
-	req, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil || len(rest) != 0 || req.CheckSignature() != nil {
+func TestFirstStartMakesTheCA(t *testing.T) {
+	c := ready(t)
+	text := readFile(t, c, certFile)
+	block, rest := pem.Decode([]byte(text))
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || len(rest) != 0 {
 		t.Fatal(err)
 	}
-	if req.Subject.String() != "CN=RMX Server Issuing CA" || req.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(req.Extensions) != 0 {
-		t.Fatalf("%s %s %v", req.Subject, req.SignatureAlgorithm, req.Extensions)
+	if cert.Subject.String() != "CN=RMX Server Issuing CA" || cert.Issuer.String() != cert.Subject.String() || cert.CheckSignatureFrom(cert) != nil ||
+		!cert.IsCA || cert.MaxPathLen != 0 || !cert.MaxPathLenZero || cert.KeyUsage != x509.KeyUsageCertSign|x509.KeyUsageCRLSign ||
+		len(cert.SubjectKeyId) != 20 || cert.SignatureAlgorithm != x509.ECDSAWithSHA256 || !c.key.PublicKey.Equal(cert.PublicKey) ||
+		cert.NotBefore.After(time.Now()) || cert.NotAfter.Before(time.Now().AddDate(19, 11, 0)) || cert.NotAfter.After(time.Now().AddDate(20, 0, 1)) {
+		t.Fatalf("%+v", cert)
 	}
-	// The key stays over a restart, and only its owner can read it.
-	if !open(t, dir, r).key.Equal(c.key) {
-		t.Fatal("another key after a restart")
-	}
-	info, err := os.Stat(filepath.Join(dir, keyFile))
+	info, err := os.Stat(c.path(keyFile))
 	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Fatal(info.Mode(), err)
 	}
-	// A key file that is not usable is never replaced, and is in no error.
-	if err := os.WriteFile(filepath.Join(dir, keyFile), []byte("SECRET"), 0o600); err != nil {
+
+	// A second start changes nothing.
+	key, list := readFile(t, c, keyFile), readFile(t, c, listFile)
+	again := open(t, c.dir)
+	if err := again.WriteList(nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(dir, r.file); err == nil || strings.Contains(err.Error(), "SECRET") {
+	if readFile(t, c, keyFile) != key || readFile(t, c, certFile) != text || readFile(t, c, listFile) != list {
+		t.Fatal("the second start changed a file")
+	}
+
+	// Without the files, a start makes a new CA (wiki Device-CA).
+	for _, name := range []string{keyFile, certFile, listFile} {
+		if err := os.Remove(c.path(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := open(t, c.dir)
+	if err := fresh.WriteList(nil); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, keyFile)); string(b) != "SECRET" {
-		t.Fatal("the key file was replaced")
+	if fresh.key.Equal(c.key) || readFile(t, c, certFile) == text || readCRL(t, fresh).CheckSignatureFrom(cert) == nil {
+		t.Fatal("the old CA is still there")
 	}
 }
 
-func TestSetCertificateRefuses(t *testing.T) {
-	r := newRoot(t)
-	c := open(t, t.TempDir(), r)
-	req := request(t, c)
-	stranger := newRoot(t)
-	for name, text := range map[string][]byte{
-		"not PEM":          []byte("hello"),
-		"a request":        req,
-		"two certificates": append(r.sign(req, nil), r.sign(req, nil)...),
-		"another root":     stranger.sign(req, nil),
-		"another key": r.sign(req, func(c *x509.Certificate) {
-			c.PublicKey = &newKey(t, elliptic.P256()).PublicKey
-		}),
-		"name of the PC CA": r.sign(req, func(c *x509.Certificate) { c.Subject.CommonName = "RMX Device Issuing CA" }),
-		"an extra name":     r.sign(req, func(c *x509.Certificate) { c.Subject.Organization = []string{"x"} }),
-		"not a CA": r.sign(req, func(c *x509.Certificate) {
-			c.IsCA, c.MaxPathLenZero, c.KeyUsage = false, false, x509.KeyUsageDigitalSignature
-		}),
-		"no path length":    r.sign(req, func(c *x509.Certificate) { c.MaxPathLenZero, c.MaxPathLen = false, -1 }),
-		"no cRLSign":        r.sign(req, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageCertSign }),
-		"ended":             r.sign(req, func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Second) }),
-		"starts in a month": r.sign(req, func(c *x509.Certificate) { c.NotBefore = time.Now().AddDate(0, 1, 0) }),
-	} {
-		var rejected Rejected
-		if _, err := c.SetCertificate(text); !errors.As(err, &rejected) {
-			t.Errorf("%s: %v", name, err)
+// The live server has a key and no certificate.
+func TestStartWithOnlyAKey(t *testing.T) {
+	old := ready(t)
+	key := readFile(t, old, keyFile)
+	for _, name := range []string{certFile, listFile} {
+		if err := os.Remove(old.path(name)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if _, err := os.Stat(c.path(certFile)); err == nil {
-		t.Fatal("a refused certificate was stored")
+	c := open(t, old.dir)
+	if readFile(t, c, keyFile) != key || !c.key.PublicKey.Equal(c.cert.PublicKey) || !bytes.Equal(c.cert.SubjectKeyId, old.cert.SubjectKeyId) {
+		t.Fatal("the certificate is not for the key that was there")
 	}
-	if err := c.Ready(); !errors.Is(err, ErrNoCertificate) {
+}
+
+func TestAKeyThatIsNotReadableStays(t *testing.T) {
+	c := ready(t)
+	cert := readFile(t, c, certFile)
+	writeFile(t, c, keyFile, "SECRET")
+	if _, err := Open(c.dir); err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Fatal(err)
+	}
+	if readFile(t, c, keyFile) != "SECRET" || readFile(t, c, certFile) != cert {
+		t.Fatal("a file was replaced")
+	}
+}
+
+func TestACertificateThatIsNotUsableIsReplaced(t *testing.T) {
+	c := ready(t)
+	mower := newKey(t, elliptic.P256())
+	login, err := c.Sign("mower-01", &mower.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteList([]Revoked{{"4a01", time.Now(), time.Now().AddDate(5, 0, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+	// made is a certificate of parent with one thing changed.
+	made := func(parent *x509.Certificate, signer *ecdsa.PrivateKey, change func(*x509.Certificate)) string {
+		tmpl := *c.cert
+		tmpl.PublicKey = nil
+		change(&tmpl)
+		pub := any(&c.key.PublicKey)
+		if tmpl.PublicKey != nil {
+			pub = tmpl.PublicKey
+		}
+		if parent == nil {
+			parent = &tmpl
+		}
+		der, err := x509.CreateCertificate(rand.Reader, &tmpl, parent, pub, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(toPEM("CERTIFICATE", der))
+	}
+	same := func(*x509.Certificate) {}
+	other := ready(t)
+	oldRoot := *other.cert
+	oldRoot.Subject, oldRoot.RawSubject = pkix.Name{CommonName: "RMX Device Root CA"}, nil
+	for name, text := range map[string]string{
+		"empty":             "",
+		"damaged":           "hello",
+		"cut off":           readFile(t, c, certFile)[:200],
+		"not readable":      string(toPEM("CERTIFICATE", []byte("x"))),
+		"for another key":   readFile(t, other, certFile),
+		"ended":             made(nil, c.key, func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Second) }),
+		"from the old root": made(&oldRoot, other.key, same),
+		"not a CA": made(nil, c.key, func(c *x509.Certificate) {
+			c.IsCA, c.MaxPathLen, c.MaxPathLenZero, c.KeyUsage = false, 0, false, x509.KeyUsageDigitalSignature
+		}),
+	} {
+		writeFile(t, c, certFile, text)
+		var log bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+		again, err := Open(c.dir)
+		slog.SetDefault(old)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !strings.Contains(log.String(), "the signing certificate is not usable; making a new one") {
+			t.Errorf("%s: log %q", name, log.String())
+		}
+		if readFile(t, c, certFile) == text || !again.key.Equal(c.key) || again.cert.NotAfter.Before(time.Now().AddDate(19, 0, 0)) {
+			t.Errorf("%s: not replaced", name)
+		}
+		// What was signed and revoked before is still so.
+		block, _ := pem.Decode([]byte(login.PEM))
+		cert, _ := x509.ParseCertificate(block.Bytes)
+		if err := cert.CheckSignatureFrom(again.cert); err != nil || !bytes.Equal(cert.AuthorityKeyId, again.cert.SubjectKeyId) {
+			t.Errorf("%s: the login certificate is not valid any more: %v", name, err)
+		}
+		before := readCRL(t, again).Number
+		if err := again.WriteList(nil); err != nil || len(readCRL(t, again).RevokedCertificateEntries) != 1 {
+			t.Errorf("%s: the revocation list lost an entry: %v", name, err)
+		}
+		// The host looks only at the list, so a new certificate needs a new list, once.
+		if err := again.WriteList(nil); err != nil || readCRL(t, again).Number.Int64() != before.Int64()+1 {
+			t.Errorf("%s: list %s after %s: %v", name, readCRL(t, again).Number, before, err)
+		}
+	}
+}
+
+// The broker uses OpenSSL, with the signing certificate as its only CA.
+func TestOpenSSLAcceptsALoginCertificate(t *testing.T) {
+	openssl, err := exec.LookPath("openssl")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("no openssl")
+	}
+	c := ready(t)
+	verify := func(name string, s Signed) (string, error) {
+		writeFile(t, c, name, s.PEM)
+		out, err := exec.Command(openssl, "verify", "-x509_strict", "-purpose", "sslclient", "-crl_check", "-crl_check_all",
+			"-CAfile", c.path(certFile), "-CRLfile", c.path(listFile),
+			"-untrusted", c.path(name), // the mower sends both certificates
+			c.path(name)).CombinedOutput()
+		return string(out), err
+	}
+	sign := func() Signed {
+		s, err := c.Sign("mower-01", &newKey(t, elliptic.P256()).PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	one, two := sign(), sign()
+	for _, s := range []Signed{one, two} {
+		if out, err := verify("login.pem", s); err != nil {
+			t.Fatal(out)
+		}
+	}
+	if err := c.WriteList([]Revoked{{one.Serial, time.Now(), one.NotAfter}}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := verify("login.pem", one); err == nil || !strings.Contains(out, "revoked") {
+		t.Fatal("the revoked certificate is accepted: ", out)
+	}
+	if out, err := verify("login.pem", two); err != nil {
+		t.Fatal(out)
+	}
+
+	// A new certificate for the same key keeps the mowers' certificates valid (wiki Device-CA).
+	before := readFile(t, c, certFile)
+	writeFile(t, c, certFile, "damaged")
+	c = open(t, c.dir)
+	if err := c.WriteList(nil); err != nil {
+		t.Fatal(err)
+	}
+	if readFile(t, c, certFile) == before {
+		t.Fatal("no new certificate")
+	}
+	if out, err := verify("login.pem", two); err != nil {
+		t.Fatal(out)
+	}
+	if out, err := verify("login.pem", one); err == nil || !strings.Contains(out, "revoked") {
+		t.Fatal("the revoked certificate is accepted after the change: ", out)
+	}
+
+	stranger, err := ready(t).Sign("mower-01", &newKey(t, elliptic.P256()).PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := verify("login.pem", stranger); err == nil {
+		t.Fatal("a certificate of another CA with the same name is accepted: ", out)
 	}
 }
 
 func TestSign(t *testing.T) {
-	c, r := ready(t)
+	c := ready(t)
 	key := newKey(t, elliptic.P256())
 	s, err := c.Sign("mower-01", &key.PublicKey)
 	if err != nil {
@@ -215,43 +315,27 @@ func TestSign(t *testing.T) {
 		!cert.NotBefore.Equal(s.NotBefore) || !cert.NotAfter.Equal(s.NotAfter) {
 		t.Fatalf("%+v", cert)
 	}
-	roots, middle := x509.NewCertPool(), x509.NewCertPool()
-	roots.AddCert(r.cert)
-	middle.AddCert(c.cert)
-	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: middle, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	roots := x509.NewCertPool()
+	roots.AddCert(c.cert)
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: middle, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err == nil {
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err == nil {
 		t.Fatal("the certificate is good for a server")
 	}
-	// It ends before a signing certificate that ends soon.
-	if _, err := c.SetCertificate(r.sign(request(t, c), func(c *x509.Certificate) { c.NotAfter = time.Now().AddDate(1, 0, 0) })); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Sign("mower-01", &key.PublicKey); err == nil {
-		t.Fatal("signed before the list was written")
-	}
-	if err := c.WriteList(nil); err != nil {
-		t.Fatal(err)
-	}
+	// It ends before the signing certificate, and nothing is signed after that.
+	c.now = func() time.Time { return time.Now().AddDate(15, 0, 0) }
 	if s, err = c.Sign("mower-01", &key.PublicKey); err != nil || !s.NotAfter.Before(c.cert.NotAfter) {
 		t.Fatal(err, s.NotAfter)
 	}
-	c.now = func() time.Time { return time.Now().AddDate(2, 0, 0) }
-	if _, err := c.Sign("mower-01", &key.PublicKey); !errors.Is(err, ErrNoCertificate) {
+	c.now = func() time.Time { return time.Now().AddDate(20, 0, 0) }
+	if _, err := c.Sign("mower-01", &key.PublicKey); !errors.Is(err, errEnded) {
 		t.Fatal(err)
-	}
-}
-
-func TestAnotherKeyIdentifierIsRefused(t *testing.T) {
-	c, r := ready(t)
-	if _, err := c.SetCertificate(r.sign(request(t, c), func(c *x509.Certificate) { c.SubjectKeyId = []byte{9} })); err == nil {
-		t.Fatal("accepted")
 	}
 }
 
 func TestRevocationList(t *testing.T) {
-	c, r := ready(t)
+	c := ready(t)
 	now := time.Now()
 	first := readCRL(t, c)
 	if first.Number.Int64() != 1 || len(first.RevokedCertificateEntries) != 0 || !bytes.Equal(first.AuthorityKeyId, c.cert.SubjectKeyId) ||
@@ -283,13 +367,13 @@ func TestRevocationList(t *testing.T) {
 	number(3, 2) // a lost database brings nothing back
 
 	// The same after a restart.
-	c = open(t, c.dir, r)
-	if err := c.Ready(); err == nil {
+	c = open(t, c.dir)
+	if _, err := c.ready(); err == nil {
 		t.Fatal("ready before the list was looked at")
 	}
 	write(a, b)
 	number(3, 2)
-	if err := c.Ready(); err != nil {
+	if _, err := c.ready(); err != nil {
 		t.Fatal(err)
 	}
 	c.now = func() time.Time { return now.Add(29 * 24 * time.Hour) }
@@ -308,7 +392,7 @@ func TestRevocationList(t *testing.T) {
 	}
 	write(a, b)
 	number(1, 1)
-	other, _ := ready(t)
+	other := ready(t)
 	text, _ := os.ReadFile(other.path(listFile))
 	if err := os.WriteFile(c.path(listFile), text, 0o600); err != nil {
 		t.Fatal(err)

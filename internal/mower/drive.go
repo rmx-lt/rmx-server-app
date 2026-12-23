@@ -17,14 +17,15 @@ import (
 // the WebSocket about 10 times per second. The server publishes each one once,
 // when it arrives (QoS 0, no acks), with a counter and its own clock. It never
 // repeats or keeps one: when they stop, for whatever reason, the mower stops
-// the motors 0.5 s later by itself.
+// the motors 0.4 s later by itself.
 //
 // To the mower, every browser is "the server". So the server decides which
 // one drives: the socket whose manual_start (or record_start) the mower did.
 
 const (
 	// maxLag is how much later than the fastest one a setpoint may arrive. After
-	// a stalled network, the old ones arrive in one burst.
+	// a stalled network, the old ones arrive in one burst. It is as long as the
+	// mower waits (§9): a normal drive has no gap like that, or the mower stops.
 	maxLag = 400 * time.Millisecond
 	// lagLeak lets the fastest one be forgotten, per second: the clock of the
 	// browser runs a little differently, and a network can become slower.

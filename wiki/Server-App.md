@@ -738,18 +738,19 @@ mower), `time` is the server's clock. The server does not clamp `v` and `w`: it
 holds no constants about the hardware, and the mower clamps.
 
 **The server never repeats or keeps a setpoint.** So when they stop, for whatever
-reason, the mower stops by itself after 0.5 s (§9):
+reason, the mower stops by itself after 0.4 s (§9):
 
 | What happens | What the server does |
 |---|---|
 | The tab is closed, the page is frozen | Nothing arrives, so nothing goes out |
 | The network of the browser stalls, and the setpoints arrive later in one burst | It drops a setpoint that needed over 0.4 s longer than the fastest one, by `at` |
 | The broker is gone | The setpoint is answered with an error, and the driving is over. It does not go on when the broker is back |
-| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time` (§9) |
+| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time`, and those whose age it does not know (§9) |
 | The server restarts | It does not know a driver any more, and drops setpoints until the next Start |
 
 `internal/integration/devsim_drive_test.go` measures each case with the
-simulated mower. The wheels stand 0.45 to 0.51 s after the setpoints stop.
+simulated mower. The wheels stand 0.40 to 0.45 s after the last setpoint left the
+browser, and the test fails at 0.5 s, the goal of §9.
 
 **One browser drives.** To the mower, every browser is "the server". So the server
 lets only one WebSocket drive: the one whose `manual_start` (or `record_start`)
@@ -803,7 +804,10 @@ The server decides when to send from the mower's retained state, which arrives
 whenever the mower's link to the server comes up. It sends `ntrip_set` when it
 has no fingerprint of acknowledged settings for the mower, or when the stored one
 differs from the current settings (any field, the password included). At most
-once per 30 s per mower. The state does not say whether the mower still has the
+once per 30 s per mower. After a try that did not succeed (`failed`, no answer,
+or skipped because of the 30 s), the server tries again by itself 30 s after the
+last try, for as long as the mower is online and its settings are different. An
+offline mower gets the settings when it comes back. The state does not say whether the mower still has the
 settings, so the server does not see it when a mower loses them. In that case,
 delete the row of the mower in `ntrip_sent`.
 The fingerprint (table `ntrip_sent`) is stored when the mower acks `done`; it is
@@ -921,38 +925,32 @@ signing key and revocation list". This section has the rest.
 Code: `internal/deviceca/` (key, signature, revocation list) and
 `internal/mower/enroll.go` (codes, approval, revocation).
 
-### Set up the signing key
+### The CA of the server
 
-The root key stays on the PC. The server has its own signing key, and the root
-signs it one time.
+The server is its own CA ([Device-CA](Device-CA)). Nobody signs anything by hand. If
+`DEVICE_CA_DIR` is set, each start makes what is missing in this folder:
 
-1. Set `DEVICE_CA_DIR` and `DEVICE_ROOT_CERT`, then start the server. It makes
-   `issuing.key.pem`. It never replaces a key file that exists.
-2. Log in to the app. Then open `https://app.rmx.lt/api/device-ca/request` in the
-   same browser. It downloads `rmx-server-issuing.csr.pem`. The file has only the public key.
-3. Sign the request with the root key ([Device-CA](Device-CA)). The table below has the rules.
-4. Upload the certificate with
-   `PUT /api/device-ca/certificate`. The body is the PEM text. The request needs the
-   session cookie and the header `Origin: https://app.rmx.lt`.
-5. The answer has `subject` and `until`. From then on, a code can be approved.
+1. `issuing.key.pem`: the signing key. The server never replaces a key file that
+   exists. If it cannot read the key, it writes an error to its log and starts without
+   signing. Everything else works.
+2. `issuing.pem`: the signing certificate, self-signed. The server keeps it while it is usable.
+   If the certificate ended, is damaged or does not fit the key, the server makes a
+   new one and writes the reason to its log.
+3. `crl.pem`: the revocation list, also an empty one. No code can be approved before the list is there.
+   The server writes the list last, and again after each new certificate, because the host
+   copies both files to the broker when the list changes.
 
-| Part | Request of the server | Certificate that the server accepts |
-|---|---|---|
-| Format | PKCS#10, PEM (`CERTIFICATE REQUEST`) | X.509, PEM, one certificate, at most 16 KiB |
-| Subject | `CN=RMX Server Issuing CA`, no other part | the same |
-| Key | ECDSA P-256 | the same key |
-| Signature | ECDSA with SHA-256 | from the root in `DEVICE_ROOT_CERT` |
-| Extensions | none | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` |
-| Dates | none | valid now |
+| Part of `issuing.pem` | Value |
+|---|---|
+| Subject | `CN=RMX Server Issuing CA` |
+| Key, signature | ECDSA P-256, SHA-256, signed by its own key |
+| Extensions | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` from the key |
+| Dates | valid for 20 years |
 
-A new certificate for the same key can replace the old one at any time. It needs
-the same `subjectKeyIdentifier`, because the login certificates name it. OpenSSL makes
-the same one with `subjectKeyIdentifier=hash`.
-
-If a file in the folder is not usable, the server writes an error to its log and
-starts without signing. Everything else works. If the key is lost, the server makes
-a new key and needs a new certificate. The broker then refuses every login
-certificate from the old key.
+The subject and the `subjectKeyIdentifier` depend only on the key. So the login
+certificates of the mowers and the revocation list stay valid with a new signing
+certificate. If the key is lost, the server makes a new key, and the broker then refuses
+every login certificate from the old key.
 
 ### The page for the code
 
@@ -1415,7 +1413,7 @@ stand reports nothing for 5 s.
 
 - Setpoints go out only after the user pressed Start and while the mower
   reports `manual` under the control of this connection. The app sends 10 per second,
-  also zeros, because the blade stops after 0.5 s without one. The app sends no new
+  also zeros, because the blade stops after 0.4 s without one. The app sends no new
   setpoint while an older one waits in the socket.
 - A lost link, a hidden page, `stop`, a fault and another mode end the driving.
   The user presses Start again.
@@ -1745,8 +1743,8 @@ renames the login). The script:
 - makes signed test images in `.dev/firmware/` (`1.1.0.bin`, `1.2.0.bin`) with
   `devsim firmware`, and sets `FIRMWARE_KEY_SHA256` to the fingerprint of the test key, when it is
   not set;
-- makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`,
-  `DEVICE_ROOT_CERT` and `DIRECT_CERT_DIR` to them, when none of the three is set.
+- makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`
+  and `DIRECT_CERT_DIR`, when neither of the two is set.
 
 
 **Simulated mower** (`cmd/devsim`). One device on the local broker, written from
@@ -1778,7 +1776,7 @@ bridge link between the boards (§14) is not simulated.
   mode, `wrong_mode` otherwise), retained state, telemetry at the periods of its
   catalogue (at least 10 s in `idle`) with every key of §16.4 linked, events
   with `boot` and `seq`, live driving on `drive` (the setpoint rules
-  and the 0.5 s timeout of §9), border recording in batches (§10), `follow`
+  and the 0.4 s timeout of §9), border recording in batches (§10), `follow`
   (`reverse`, `type`; `transit` when it is absent, `bad_request` for an unknown
   type), and paths: `path_start` downloads `<path>.json` over
   `path/…`, checks size and SHA-256, drives to the start with the
@@ -1876,9 +1874,9 @@ a new mower. The local broker has no TLS, so the login to the broker still uses
 `devsim firmware 1.3.0 1.4.0` makes more signed test images in `.dev/firmware/`, in the
 format of the real ones. Upload them in the app. `-size` sets their size.
 
-`devsim ca` makes the files that the server needs: a test root, the signing key with
-its certificate, and the link certificates of `mower-test-1` and `mower-test-2`
-(`-names` changes them). Do not use the name of a real mower here. The app brings a
+`devsim ca` makes what the server needs: the link certificates of `mower-test-1` and
+`mower-test-2` (`-names` changes them) from a test root, and an empty folder where the
+server makes [its own CA](#the-ca-of-the-server). Do not use the name of a real mower here. The app brings a
 newer link certificate to the mower, and a test certificate breaks its direct link.
 
 The server stores what the mower reports ([Mower ingest](#mower-ingest)),
@@ -2015,7 +2013,7 @@ database, the broker and `devsim enroll`, so it needs Go and the compose stack. 
 makes its own database, topic prefix and test certificates. It does a first setup, a new
 setup after the certificates ended, and a setup with the keyboard only. It also
 tests wrong, used and old codes, a name without a link certificate, a server
-without a signing certificate, and too many wrong codes. It takes about one
+without a CA, and too many wrong codes. It takes about one
 minute. CI runs it in the job **integration**.
 
 `bun run e2e:update` tests [the update page](#the-update-page) the same way, with the
@@ -2055,7 +2053,7 @@ dropped, and the topics of the time before protocol 0.5, which do nothing.
 The simulated mower has its own tests in `cmd/devsim`. The unit tests run the
 mower on a fake clock and play the server over the same topics: the state
 machine of [Mower-Protocol](Mower-Protocol) §8 (every command in every mode),
-the command id memory and lost acks, who is in control, the blade speed, live driving and its 0.5 s timeout,
+the command id memory and lost acks, who is in control, the blade speed, live driving and its 0.4 s timeout,
 recording, paths with chunk download and retry, pauses and faults, monitor
 streams and their budget, and the catalogue checked against §16.4 and §16.5.
 `e2e_integration_test.go` (in the integration run) starts devsim against the
@@ -2146,8 +2144,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
 | `FIRMWARE_KEY_SHA256` | no | 64 hex characters | the fingerprint of the key that signs the firmware, not a secret. Unset: the app takes no new firmware. See [Firmware versions](#firmware-versions). The older `FIRMWARE_DIR` is ignored |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
-| `DEVICE_CA_DIR` | no | `/device-ca` | the signing key of the mower certificates, the signing certificate and the revocation list. The app makes the files. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
-| `DEVICE_ROOT_CERT` | with `DEVICE_CA_DIR` | `/device-root/root.pem` | the public root certificate that must sign the key of the app |
+| `DEVICE_CA_DIR` | no | `/device-ca` | the CA of the mower certificates: its key, its certificate and the revocation list. The app makes the files, the folder must exist. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the mowers to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`
@@ -2168,7 +2165,7 @@ needs no `basic_auth` in front of it:
 | `/api/firmware/upload` | upload token | a script uploads a firmware version |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
-| `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
+| `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve` | session | REST |
 | other `/api/…` | public | 404 |
 | `/ws` | session | WebSocket (Caddy proxies upgrades by default) |
 
