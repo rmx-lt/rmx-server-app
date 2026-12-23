@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 )
@@ -26,17 +28,18 @@ import (
 const stopsBroker = 100 * time.Millisecond
 
 // lockTables holds up every request that needs a device or a command, and every
-// logout: a session can be read, but not deleted.
+// logout: a session can be read, but not deleted. It has its own connection, so
+// all connections of the app stay free for the app.
 func lockTables(t *testing.T, pool *db.Pool) (release func()) {
 	t.Helper()
 	ctx := context.Background()
-	tx, err := pool.Begin(ctx)
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	release = func() { _ = tx.Rollback(ctx) }
+	release = func() { _ = conn.Close(ctx) }
 	t.Cleanup(release)
-	if _, err := tx.Exec(ctx, "LOCK TABLE devices, commands IN ACCESS EXCLUSIVE MODE; LOCK TABLE sessions IN SHARE MODE"); err != nil {
+	if _, err := conn.Exec(ctx, "BEGIN; LOCK TABLE devices, commands IN ACCESS EXCLUSIVE MODE; LOCK TABLE sessions IN SHARE MODE"); err != nil {
 		t.Fatal(err)
 	}
 	return release
@@ -110,6 +113,10 @@ func TestAStopOvertakesTheDatabase(t *testing.T) {
 					}
 				}
 				start()
+				// The app asked for the geometry too. Behind the lock, storing it takes one more connection.
+				eventually(t, "the geometry", func() bool {
+					return app.status(app.http, "GET", "/api/devices/"+name+"/geometry", nil) == 200
+				})
 
 				release := lockTables(t, pool)
 				b.write("waits", api.RequestMowerLink{Device: name})
