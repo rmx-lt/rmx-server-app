@@ -78,6 +78,8 @@ type Client struct {
 	handlers map[string]Handler
 	// orderedHandlers is keyed by suffix as registered ("state", "metrics/#").
 	orderedHandlers map[string]OrderedHandler
+	// arrivals is keyed like handlers; see OnArrival.
+	arrivals map[string]func(device core.DeviceID, payload []byte)
 	// ordered carries the messages for the ordered handlers to their one worker.
 	ordered chan func(context.Context)
 	cm      *autopaho.ConnectionManager
@@ -92,7 +94,7 @@ type Client struct {
 
 // New returns a client that is not connected yet: register handlers, then Start.
 func New(cfg config.MQTT) *Client {
-	c := &Client{cfg: cfg, handlers: map[string]Handler{}, orderedHandlers: map[string]OrderedHandler{}, ordered: make(chan func(context.Context), orderedQueue)}
+	c := &Client{cfg: cfg, handlers: map[string]Handler{}, arrivals: map[string]func(core.DeviceID, []byte){}, orderedHandlers: map[string]OrderedHandler{}, ordered: make(chan func(context.Context), orderedQueue)}
 	c.workersCtx, c.stopWorkers = context.WithCancel(context.Background())
 	return c
 }
@@ -113,6 +115,14 @@ func (c *Client) Handle(suffix string, h Handler) {
 func (c *Client) HandleOrdered(suffix string, h OrderedHandler) {
 	c.claim(suffix)
 	c.orderedHandlers[suffix] = h
+}
+
+// OnArrival calls fn for each message of an ordered suffix at once, before it
+// waits for the ones ahead of it. The handler still gets it. fn holds up every
+// other message, so it must not wait for anything, and it must not keep payload.
+// Call it before Start.
+func (c *Client) OnArrival(suffix string, fn func(device core.DeviceID, payload []byte)) {
+	c.arrivals[suffix] = fn
 }
 
 // claim panics when the client runs already or suffix has a handler.
@@ -255,6 +265,9 @@ func (c *Client) receive(topic string, payload []byte, retained bool) {
 		ok = ok && below // "<level>/#" also matches "<level>" on the broker, but no topic is meant by it
 	}
 	if ok {
+		if fn := c.arrivals[suffix]; fn != nil {
+			fn(device, payload)
+		}
 		payload = slices.Clone(payload)
 		select {
 		case c.ordered <- func(ctx context.Context) { oh(WithRetained(ctx, retained), device, suffix, payload) }:

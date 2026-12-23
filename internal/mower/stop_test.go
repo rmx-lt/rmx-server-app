@@ -73,3 +73,27 @@ func TestAStopWithoutAnswersOfTheBroker(t *testing.T) {
 		t.Fatalf("the stop went out after %v", took)
 	}
 }
+
+// An ack is seen twice: when it arrives, and in its turn. Somebody else can
+// become the driver between the two.
+func TestAnAckChangesTheDriverOnce(t *testing.T) {
+	r := newRig(t)
+	took := 0
+	c, err := r.dispatch(context.Background(), outgoing{device: "m1", cmd: "manual_start", persist: true, take: func(string) { took++ }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := func(state string) string {
+		return `{"id":"` + c.ID + `","cmd":"manual_start","ok":true,"state":"` + state + `","time":1}`
+	}
+	r.ackArrived("m1", []byte(ack("accepted")))
+	r.ackArrived("m2", []byte(ack("done")))
+	if took != 0 {
+		t.Fatal("not done by this mower")
+	}
+	r.ackArrived("m1", []byte(ack("done")))
+	r.ack(t, "m1", ack("done"))
+	if took != 1 {
+		t.Fatalf("%d changes", took)
+	}
+}
