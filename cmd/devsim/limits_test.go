@@ -99,7 +99,7 @@ func TestSpeedLimitsLimitLiveDriving(t *testing.T) {
 	}
 	// Backwards is limited the same; max limits below manual; a change applies at once.
 	r.setLimits("s2", `{"max":0.1}`)
-	r.advance(300 * time.Millisecond) // inside the 0.5 s drive timeout
+	r.advance(200 * time.Millisecond) // inside the 0.4 s drive timeout
 	if v := r.m.ap.speed; math.Abs(v-0.1) > 0.01 {
 		t.Fatalf("speed %v after max 0.1, without a new setpoint", v)
 	}

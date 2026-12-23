@@ -27,9 +27,9 @@ import (
 )
 
 const (
-	// stopsWithin is the 0.5 s of §9, plus the steps of the simulator (20 ms)
-	// and of this test on a busy computer.
-	stopsWithin = 500*time.Millisecond + 150*time.Millisecond
+	// stopsWithin is the goal of §9: the mower waits 0.4 s, and the rest is for
+	// the way to it, the steps of the simulator (20 ms) and this test.
+	stopsWithin = 500 * time.Millisecond
 	ownDriving  = "drive"
 )
 

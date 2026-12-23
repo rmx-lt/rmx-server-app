@@ -368,7 +368,7 @@ func TestMowerOverMQTT(t *testing.T) {
 		}
 	})
 
-	t.Run("live driving moves the mower and stops within 0.5 s", func(t *testing.T) {
+	t.Run("live driving moves the mower and stops after 0.4 s", func(t *testing.T) {
 		seq := 0
 		s.driveFor(&seq, 2500*time.Millisecond, 0.4, 0)
 		s.waitFor("telemetry with speed", 3*time.Second, func() bool {
@@ -392,8 +392,8 @@ func TestMowerOverMQTT(t *testing.T) {
 			}
 		}
 		s.mu.Unlock()
-		if d := at.Sub(lastSetpoint); d > 700*time.Millisecond {
-			t.Fatalf("drive_timeout %v after the last setpoint, the contract says 0.5 s", d)
+		if d := at.Sub(lastSetpoint); d > 500*time.Millisecond {
+			t.Fatalf("drive_timeout %v after the last setpoint, the contract says 0.4 s", d)
 		}
 		s.waitFor("speed 0 in telemetry", 3*time.Second, func() bool {
 			v, ok := s.metric("position.speed")

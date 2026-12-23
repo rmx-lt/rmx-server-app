@@ -49,9 +49,9 @@ type apState struct {
 }
 
 const (
-	driveTimeout = 500 * time.Millisecond
-	driveMaxAge  = time.Second
-	pathBladeRPM = 2900 // on a path the firmware selects the speed (§7.1)
+	driveTimeout = 400 * time.Millisecond
+	driveMaxAge  = time.Second // and as much in the future
+	pathBladeRPM = 2900        // on a path the firmware selects the speed (§7.1)
 	maxBladeRPM  = 3000
 )
 
@@ -241,7 +241,8 @@ func (a *autopilot) beginRestart(now time.Time, reason string) {
 	slog.Info("restarting (simulated)", "reason", reason)
 }
 
-// onDrive applies a setpoint (§9).
+// onDrive applies a setpoint of the server (§9). One whose age is not known is
+// dropped: no time in it, a time in the future, or no clock here.
 func (a *autopilot) onDrive(payload []byte, now time.Time) {
 	if a.mode != "manual" && a.mode != "recording" {
 		return
@@ -259,7 +260,7 @@ func (a *autopilot) onDrive(payload []byte, now time.Time) {
 	if a.haveSeq && *sp.Seq <= a.lastSeq {
 		return
 	}
-	if a.clockSet && sp.Time != nil && tf(now)-*sp.Time > driveMaxAge.Seconds() {
+	if !a.clockSet || sp.Time == nil || math.Abs(tf(now)-*sp.Time) > driveMaxAge.Seconds() {
 		return
 	}
 	a.haveSeq, a.lastSeq = true, *sp.Seq

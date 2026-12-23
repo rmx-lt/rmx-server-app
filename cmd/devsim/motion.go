@@ -111,7 +111,7 @@ func (a *autopilot) step(now time.Time) {
 	a.stepBattery(dt)
 	a.stepNTRIP(dt)
 
-	// Live driving: no valid setpoint for 0.5 s stops the machine (§9).
+	// Live driving: no valid setpoint for 0.4 s stops the machine (§9).
 	if a.driving && now.Sub(a.lastDriveAt) >= driveTimeout {
 		a.tgtV, a.tgtW, a.speed, a.omega = 0, 0, 0, 0
 		a.blade, a.driving, a.haveSeq = false, false, false
