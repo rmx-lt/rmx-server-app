@@ -16,7 +16,7 @@ const FIRST = `e2e-${rig.run}-1`;
 const SECOND = `e2e-${rig.run}-2`;
 
 let site: Site;
-/** The same server without a signing certificate. */
+/** The same server without a CA. */
 let unsigned: Site;
 
 /** A simulated mower. Its page is open all the time, as in front of a person. */
@@ -63,10 +63,10 @@ class Mower {
 }
 
 beforeAll(async () => {
-    await rig.open((dir) => ({ DIRECT_CERT_DIR: join(dir, "ca/direct-certs"), DEVICE_CA_DIR: "", DEVICE_ROOT_CERT: "" }));
+    await rig.open((dir) => ({ DIRECT_CERT_DIR: join(dir, "ca/direct-certs"), DEVICE_CA_DIR: "" }));
     await rig.finish([rig.program("devsim"), "ca", "-dir", join(rig.dir, "ca"), "-names", `${FIRST},${SECOND}`]);
     [site, unsigned] = await Promise.all([
-        rig.startSite("localhost", { DEVICE_CA_DIR: join(rig.dir, "ca/device-ca"), DEVICE_ROOT_CERT: join(rig.dir, "ca/root.pem") }),
+        rig.startSite("localhost", { DEVICE_CA_DIR: join(rig.dir, "ca/device-ca") }),
         rig.startSite("127.0.0.1", {}),
     ]);
 }, 180_000);
@@ -259,7 +259,7 @@ for (const size of SIZES) {
             expect(await approved(code)).toBe(false);
         });
 
-        test("a server without a signing certificate", async () => {
+        test("a server without a CA", async () => {
             const { code, link } = await (await newMower(unsigned)).shows();
             await open(link);
             await press("Continue");
@@ -269,7 +269,7 @@ for (const size of SIZES) {
             await press("I see this code on the page of my mower");
             await press((await page.find("Give access")) ? "Give access" : "Replace the access");
             await says("The server cannot give access to a mower now");
-            await shot("no-signing-certificate");
+            await shot("no-ca");
             expect(await approved(code)).toBe(false);
         });
     });

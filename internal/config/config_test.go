@@ -38,24 +38,6 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-func TestDeviceCANeedsTheRoot(t *testing.T) {
-	vars := base()
-	vars["DEVICE_CA_DIR"] = "/device-ca"
-	if _, err := load(vars); err == nil {
-		t.Fatal("DEVICE_CA_DIR without DEVICE_ROOT_CERT is accepted")
-	}
-	vars["DEVICE_ROOT_CERT"] = "/device-root/root.pem"
-	c, err := load(vars)
-	if err != nil || c.DeviceCADir != "/device-ca" || c.DeviceRootCert != "/device-root/root.pem" {
-		t.Fatal(c, err)
-	}
-	// Only the root: Compose can set it before the folder.
-	delete(vars, "DEVICE_CA_DIR")
-	if _, err := load(vars); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestAllowedOrigins(t *testing.T) {
 	vars := base()
 	vars["ALLOWED_ORIGINS"] = " HTTP://localhost:3000 , https://a.example,"

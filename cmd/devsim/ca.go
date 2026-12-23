@@ -18,10 +18,11 @@ import (
 )
 
 // devsim ca: what the VPS has for the certificates of the mowers, made up for
-// local development. A test root plays the root key on the PC and the public
-// authority of the link certificates. The server must run with
+// local development: link certificates from a test root, which plays the public
+// authority, and an empty folder where the server makes its own CA. The server
+// must run with
 //
-//	DEVICE_CA_DIR=<dir>/device-ca DEVICE_ROOT_CERT=<dir>/root.pem DIRECT_CERT_DIR=<dir>/direct-certs
+//	DEVICE_CA_DIR=<dir>/device-ca DIRECT_CERT_DIR=<dir>/direct-certs
 
 // The names are never those of a real mower: the app brings a newer link
 // certificate to the mower, and one from this root would break it.
@@ -47,24 +48,14 @@ func ca(args []string) int {
 // makeCA makes the files that are missing.
 func makeCA(dir string, names []string) error {
 	root, err := loadPair(filepath.Join(dir, "root.pem"), filepath.Join(dir, "root.key"), func(key *ecdsa.PrivateKey) ([]byte, error) {
-		tmpl := caTemplate("Test Root", 20)
-		tmpl.MaxPathLen = 1
+		tmpl := certTemplate("Test Root")
+		tmpl.IsCA, tmpl.KeyUsage, tmpl.NotAfter = true, x509.KeyUsageCertSign, time.Now().AddDate(20, 0, 0)
 		return x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	})
 	if err != nil {
 		return err
 	}
-	signed := func(tmpl *x509.Certificate) func(*ecdsa.PrivateKey) ([]byte, error) {
-		return func(key *ecdsa.PrivateKey) ([]byte, error) {
-			return x509.CreateCertificate(rand.Reader, tmpl, root.cert, &key.PublicKey, root.key)
-		}
-	}
-	// As if the server made its key and the root signed its request (wiki
-	// Server-App, "Set up the signing key").
-	issuing := caTemplate("RMX Server Issuing CA", 10)
-	issuing.MaxPathLenZero = true
-	own := filepath.Join(dir, "device-ca")
-	if _, err := loadPair(filepath.Join(own, "issuing.pem"), filepath.Join(own, "issuing.key.pem"), signed(issuing)); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "device-ca"), 0o700); err != nil {
 		return err
 	}
 	for _, name := range names {
@@ -72,7 +63,9 @@ func makeCA(dir string, names []string) error {
 		host := name + ".direct.rmx.lt"
 		tmpl := certTemplate(host)
 		tmpl.DNSNames, tmpl.NotAfter = []string{host}, time.Now().AddDate(0, 0, linkCertDays)
-		if _, err := loadPair(filepath.Join(link, "fullchain.pem"), filepath.Join(link, "privkey.pem"), signed(tmpl)); err != nil {
+		if _, err := loadPair(filepath.Join(link, "fullchain.pem"), filepath.Join(link, "privkey.pem"), func(key *ecdsa.PrivateKey) ([]byte, error) {
+			return x509.CreateCertificate(rand.Reader, tmpl, root.cert, &key.PublicKey, root.key)
+		}); err != nil {
 			return err
 		}
 	}
@@ -82,12 +75,6 @@ func makeCA(dir string, names []string) error {
 func certTemplate(cn string) *x509.Certificate {
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 100))
 	return &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: cn}, NotBefore: time.Now().Add(-time.Minute), BasicConstraintsValid: true}
-}
-
-func caTemplate(cn string, years int) *x509.Certificate {
-	t := certTemplate(cn)
-	t.IsCA, t.KeyUsage, t.NotAfter = true, x509.KeyUsageCertSign|x509.KeyUsageCRLSign, time.Now().AddDate(years, 0, 0)
-	return t
 }
 
 type keyPair struct {

@@ -85,12 +85,11 @@ if (-not (Build)) { throw 'go build failed' }
 
 # Test certificates, so the server can approve the code of a simulated mower
 # (`go run ./cmd/devsim enroll`). Not when .env has its own.
-$caVars = 'DEVICE_CA_DIR', 'DEVICE_ROOT_CERT', 'DIRECT_CERT_DIR'
+$caVars = 'DEVICE_CA_DIR', 'DIRECT_CERT_DIR'
 if (-not ($caVars | Where-Object { $dotenv[$_] -or [Environment]::GetEnvironmentVariable($_) })) {
     & $sim ca -dir .dev/ca
     if ($LASTEXITCODE -ne 0) { throw 'devsim ca failed' }
     $env:DEVICE_CA_DIR = '.dev/ca/device-ca'
-    $env:DEVICE_ROOT_CERT = '.dev/ca/root.pem'
     $env:DIRECT_CERT_DIR = '.dev/ca/direct-certs'
 }
 

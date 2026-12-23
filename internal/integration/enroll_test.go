@@ -38,14 +38,14 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 )
 
-// testCA is the root on the PC, and the folders that the infra stack gives the app.
+// testCA plays the public authority, for the broker and the link certificates,
+// and has the folders that the infra stack gives the app.
 type testCA struct {
 	t      *testing.T
 	key    *ecdsa.PrivateKey
 	cert   *x509.Certificate
 	dir    string // DEVICE_CA_DIR
 	links  string // DIRECT_CERT_DIR
-	root   string // DEVICE_ROOT_CERT
 	serial int64
 }
 
@@ -74,18 +74,17 @@ func writeFile(t *testing.T, path, text string) {
 
 func newTestCA(t *testing.T) *testCA {
 	t.Helper()
-	c := &testCA{t: t, key: ecKey(t), dir: t.TempDir(), links: t.TempDir(), root: filepath.Join(t.TempDir(), "root.pem"), serial: 1}
+	c := &testCA{t: t, key: ecKey(t), dir: t.TempDir(), links: t.TempDir(), serial: 1}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test Root"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(20, 0, 0),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &c.key.PublicKey, c.key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.cert, _ = x509.ParseCertificate(der)
-	writeFile(t, c.root, pemText("CERTIFICATE", der))
 	return c
 }
 
@@ -111,44 +110,17 @@ func (c *testCA) link(name string, until time.Time) {
 }
 
 func (c *testCA) env(more map[string]string) appOptions {
-	env := map[string]string{"DEVICE_CA_DIR": c.dir, "DEVICE_ROOT_CERT": c.root, "DIRECT_CERT_DIR": c.links}
+	env := map[string]string{"DEVICE_CA_DIR": c.dir, "DIRECT_CERT_DIR": c.links}
 	for k, v := range more {
 		env[k] = v
 	}
 	return appOptions{env: env}
 }
 
-// setup downloads the request of the server, signs it and uploads the certificate.
-func (c *testCA) setup(a *testApp) {
+// waitList waits until the server can sign: it wrote its revocation list.
+func (c *testCA) waitList() {
 	c.t.Helper()
-	status, _, text := a.req(a.http, "GET", "/api/device-ca/request", nil)
-	eq(c.t, status, 200)
-	block, _ := pem.Decode(text)
-	req, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	der := c.sign(&x509.Certificate{
-		Subject: req.Subject, NotAfter: time.Now().AddDate(15, 0, 0), IsCA: true, MaxPathLenZero: true,
-		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}, req.PublicKey)
-	status, body := a.putPEM(pemText("CERTIFICATE", der))
-	if status != 200 || decode[api.DeviceCACertificate](c.t, body).Subject != "CN=RMX Server Issuing CA" {
-		c.t.Fatalf("%d %s", status, body)
-	}
-}
-
-func (a *testApp) putPEM(text string) (int, []byte) {
-	a.t.Helper()
-	req, _ := http.NewRequest("PUT", a.url("/api/device-ca/certificate"), strings.NewReader(text))
-	res, err := a.http.Do(req)
-	if err != nil {
-		a.t.Fatal(err)
-	}
-	defer res.Body.Close()
-	var b bytes.Buffer
-	_, _ = b.ReadFrom(res.Body)
-	return res.StatusCode, b.Bytes()
+	eventually(c.t, "the revocation list", func() bool { _, err := os.Stat(filepath.Join(c.dir, "crl.pem")); return err == nil })
 }
 
 // newMower is a mower without certificates: no login, but the Origin of the server.
@@ -251,11 +223,14 @@ func startTLSBroker(t *testing.T, ca *testCA) *tlsBroker {
 	key := ecKey(t)
 	der := ca.sign(&x509.Certificate{DNSNames: []string{"mqtt.test"}, NotAfter: time.Now().AddDate(1, 0, 0)}, &key.PublicKey)
 	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
-	root, _ := os.ReadFile(ca.root)
+	issuing, err := os.ReadFile(filepath.Join(ca.dir, "issuing.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, text := range map[string]string{
 		"server.pem": pemText("CERTIFICATE", der),
 		"server.key": pemText("PRIVATE KEY", keyDER),
-		"root.pem":   string(root),
+		"ca.pem":     string(issuing), // the only CA for the mowers
 		"acl":        "user app\ntopic readwrite mower/#\npattern readwrite mower/%u/#\npattern read mower/status/server\n",
 		"mosquitto.conf": `allow_anonymous false
 password_file /tmp/passwd
@@ -265,7 +240,7 @@ listener 1883
 listener 8884
 certfile /b/server.pem
 keyfile /b/server.key
-cafile /b/root.pem
+cafile /b/ca.pem
 crlfile /b/crl.pem
 require_certificate true
 use_identity_as_username true
@@ -382,9 +357,9 @@ func TestMowerGetsCertificatesThatTheBrokerAccepts(t *testing.T) {
 	ca.link("mower-01", linkEnd)
 	pool := newDatabase(t)
 
-	// The first server makes the key and the list; the broker needs the list to start.
+	// The first server makes its CA and the list; the broker needs them to start.
 	first := startAppOptions(t, pool, ca.env(nil))
-	ca.setup(first)
+	ca.waitList()
 	broker := startTLSBroker(t, ca)
 	host, port, _ := net.SplitHostPort(broker.plain)
 	first.shutdown()
@@ -549,8 +524,6 @@ func TestMowerCodesThatAreRefused(t *testing.T) {
 	for _, p := range []string{"lookup", "approve"} {
 		eq(t, a.status(other, "POST", "/api/mower-codes/"+p, map[string]string{"code": "x"}), 401)
 	}
-	eq(t, a.status(other, "GET", "/api/device-ca/request", nil), 401)
-	eq(t, a.status(other, "PUT", "/api/device-ca/certificate", "x"), 401)
 	eq(t, a.status(a.anon, "POST", "/api/mower-codes", map[string]string{"csr": m.csr()}), 403)
 
 	// Requests that are not usable.
@@ -564,14 +537,8 @@ func TestMowerCodesThatAreRefused(t *testing.T) {
 	status, _ := m.collect(mowerCode{DeviceCode: strings.Repeat("A", 43)})
 	eq(t, status, 404)
 
-	// Before the root signed the key: the person sees why, and the code stays valid.
 	code := m.ask()
-	status, _, e := a.approve(code.UserCode, "mower-01")
-	if status != 409 || !strings.Contains(e.Message, "signing certificate") {
-		t.Fatal(status, e)
-	}
-	ca.setup(a)
-
+	ca.waitList()
 	for name, want := range map[string]int{"": 400, "Mower-01": 400, "app": 400, "events": 400, "status": 400, "../x": 400, "mower-02": 409, "ended": 409} {
 		status, _, e := a.approve(code.UserCode, name)
 		if status != want {
@@ -657,7 +624,7 @@ func TestStoredOnlineIsNoLogin(t *testing.T) {
 	pool := newDatabase(t)
 	url := pool.Config().ConnString()
 	a := startAppOptions(t, pool, opts)
-	ca.setup(a)
+	ca.waitList()
 	m := a.newMower()
 	code := m.ask()
 	status, _, _ := a.approve(code.UserCode, "mower-01")
@@ -699,7 +666,6 @@ func TestStoredOnlineIsNoLogin(t *testing.T) {
 func TestWithoutASigningKeyNothingIsApproved(t *testing.T) {
 	t.Parallel()
 	a := startApp(t, newDatabase(t))
-	eq(t, a.status(a.http, "GET", "/api/device-ca/request", nil), 409)
 	code := a.newMower().ask()
 	status, _, e := a.approve(code.UserCode, "mower-01")
 	if status != 409 || !strings.Contains(e.Message, "DEVICE_CA_DIR") {
