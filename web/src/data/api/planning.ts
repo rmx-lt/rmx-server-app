@@ -49,13 +49,14 @@ export function isConflict(err: unknown): boolean {
     return err instanceof ApiRequestError && err.code === "conflict";
 }
 
+/** The body goes out as JSON, or as it is when it is a file. */
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     let res: Response;
     try {
         res = await fetch(`/api${path}`, {
             method,
-            headers: body === undefined ? undefined : { "content-type": "application/json" },
-            body: body === undefined ? undefined : JSON.stringify(body),
+            headers: body === undefined || body instanceof Blob ? undefined : { "content-type": "application/json" },
+            body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
             cache: "no-store",
         });
     } catch {

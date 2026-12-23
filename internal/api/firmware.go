@@ -22,3 +22,17 @@ type FirmwareList struct {
 	// Newest upload first.
 	Versions []FirmwareVersion `json:"versions"`
 }
+
+// FirmwareDownload is how far a mower is with a firmware file: the answer to
+// GET /api/firmware/downloads/{name}. The protocol has no message for it, so it
+// is the last part that the server sent.
+type FirmwareDownload struct {
+	Version string `json:"version"`
+	// The end of the last part, in bytes. A mower that starts again begins at 0.
+	Sent int64 `json:"sent"`
+	Size int64 `json:"size"`
+	// When the server sent it. Before the command ota: it belongs to an earlier update.
+	SentAt time.Time `json:"sent_at"`
+	// Seconds since then, on the clock of the server.
+	Idle int64 `json:"idle"`
+}

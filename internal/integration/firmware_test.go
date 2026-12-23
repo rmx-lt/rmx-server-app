@@ -128,8 +128,19 @@ func TestAScriptUploadsAndTheMowerUpdates(t *testing.T) {
 		t.Fatal("the downloaded image differs")
 	}
 	m := newSimMower(t, app)
+	progress := "/api/firmware/downloads/" + m.name
+	eq(t, app.status(app.http, "GET", progress, nil), 204)
 	if r := m.done("ota", params{"version": "1.4.0", "size": len(image)}); r["version"] != "1.4.0" || r["previous"] != "0.0.0-sim" {
 		t.Fatalf("%v", r)
+	}
+	_, _, body2 := app.req(app.http, "GET", progress, nil)
+	if d := decode[api.FirmwareDownload](t, body2); d.Version != "1.4.0" || d.Sent != v.Size || d.Size != v.Size || d.SentAt.IsZero() || d.Idle > 60 {
+		t.Fatalf("%+v", d)
+	}
+	m.done("status", nil)
+	_, _, body2 = app.req(app.http, "GET", "/api/devices/"+m.name+"/commands?cmd=ota", nil)
+	if l := decode[api.CommandList](t, body2).Commands; len(l) != 1 || l[0].Cmd != "ota" {
+		t.Fatalf("%+v", l)
 	}
 	m.waitFor("the new version", func() bool { return m.state().Firmware == "1.4.0" })
 	// It runs there, so it stays.

@@ -1,8 +1,13 @@
 import { CircleAlert, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
-import type { Problem } from "@/features/approve/utils/approveMessages";
 
-/** One step: its heading takes the focus, so a screen reader and the Tab key start here. */
+/** What went wrong, in plain words, with the text of the server for the person who runs it. */
+export interface Problem {
+    text: string;
+    detail?: string;
+}
+
+/** A page of one column, or one step of it: its heading takes the focus, so a screen reader and the Tab key start here. */
 export function Step({ title, children }: { title: string; children: ReactNode }) {
     const heading = useRef<HTMLHeadingElement>(null);
     useEffect(() => {

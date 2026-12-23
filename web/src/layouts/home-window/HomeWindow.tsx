@@ -1,4 +1,4 @@
-import { ArrowLeft, KeyRound, Map, Plus, SquarePen } from "lucide-react";
+import { ArrowLeft, CircleArrowUp, KeyRound, Map, Plus, SquarePen } from "lucide-react";
 import ConfirmationModal from "@/components/modals/confirmation-modal/ConfirmationModal";
 import Tooltip from "@/components/tooltip/Tooltip";
 import AppHeaderLogoBox from "@/components/app-header/AppHeaderLogoBox";
@@ -45,6 +45,9 @@ function HomeSidePanel() {
             </Tooltip>
             <button type="button" onClick={() => setPage("approve")} className={`${panelRow} text-fg hover:bg-hover`}>
                 <KeyRound size={16} strokeWidth={1.75} aria-hidden /> Connect a mower
+            </button>
+            <button type="button" onClick={() => setPage("update")} className={`${panelRow} text-fg hover:bg-hover`}>
+                <CircleArrowUp size={16} strokeWidth={1.75} aria-hidden /> Update a mower
             </button>
 
             <div className="min-h-0 flex-1 max-md:hidden" />

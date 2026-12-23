@@ -313,6 +313,7 @@ USB (§6).
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/firmware` | a logged-in person | `FirmwareList`: version, size, SHA-256, notes, time and who uploaded it, newest first |
+| `GET /api/firmware/downloads/{name}` | a logged-in person | `FirmwareDownload`: how far this mower is with a file; 204 if it fetched none. See [the update page](#the-update-page) |
 | `POST /api/firmware?notes=…` | a logged-in person | 201 and the version. The body is the file |
 | `POST /api/firmware/upload?notes=…` | a script with an upload token | the same |
 | `DELETE /api/firmware/{version}` | a logged-in person | 204; 409 while a mower runs the version or updates to it |
@@ -364,6 +365,24 @@ curl --fail-with-body --retry 5 -X POST \
   --url-query "notes=What is new" \
   https://app.rmx.lt/api/firmware/upload
 ```
+
+### The update page
+
+A person updates a mower on the page "Update a mower". It opens from the side panel of
+Home. Code: `web/src/features/update/` and `web/src/layouts/update-window/`.
+
+The page shows the version that the mower runs, its newest update, all versions on the
+server, the earlier updates, and a form to upload a file. The button "Update" asks
+first, and then sends the command `ota` with the version and the size
+([Mower commands](#mower-commands)). The button is off while an update runs, while the
+mower is not connected, and in every mode but `idle`. The battery is never a reason.
+
+- **Progress.** The protocol has no message for it. The server remembers the last part of
+  a firmware file that it sent to each mower, and the page reads it every 2 s. It is only
+  in memory. After a restart of the server, the next part brings it back.
+- **After the last part,** the page says that the mower installs the version. The
+  final ack ends the update: `done`, or `failed` with a reason, for example `rolled_back`.
+- **The person can close the page.** The update goes on, and the page shows it again later.
 
 ## Mower ingest
 
@@ -660,7 +679,7 @@ All routes need a session (and an allowed `Origin` for the POST).
 | Route | Answer |
 |---|---|
 | `POST /api/devices/{name}/commands` | body `CommandRequest`: `cmd`, `params` (an object or null), `expires_in` (seconds, 1 to 3600, or null; the mower refuses the command with `expired` after that). 202 with the `Command` in state `sent`; 400, 404, 409 as above |
-| `GET /api/devices/{name}/commands?limit=` | `CommandList`, newest first (default 100, at most 1000) |
+| `GET /api/devices/{name}/commands?limit=&cmd=` | `CommandList`, newest first (default 100, at most 1000). With `cmd`, only the commands with this name |
 | `GET /api/devices/{name}/commands/{id}` | one `Command` |
 | `GET /api/devices/{name}/monitor` | `MonitorStreams`: the streams the server keeps alive for the device |
 | `GET /api/ntrip` | `NtripSettings`: whether a caster is set, host, port, mount point and user, and `password_set`; never the password |
@@ -1645,14 +1664,14 @@ web/                    React 19 + TS on Bun (same toolchain as blade-terminal)
   scripts/build.ts      production build → dist/
   src/
     app/                main, App, login gate, WebSocket keep-alive
-    layouts/            the shell: home-window/, approve-window/ (the code of a mower), workbench-window/ (side-panel, top-bar, canvas, right-panel, settings), bottom-bar/, account/; composes features
+    layouts/            the shell: home-window/, PageWindow (a page of one column), approve-window/ (the code of a mower), update-window/, workbench-window/ (side-panel, top-bar, canvas, right-panel, settings), bottom-bar/, account/; composes features
     features/<name>/    {components,hooks,stores,data,utils,types}; auth + the blade-terminal features
-    model/              state several features share (the open map, the map list, the page: Home, workbench or the code of a mower, the connection)
+    model/              state several features share (the open map, the map list, the page: Home, workbench, the code or the update of a mower, the connection)
     data/               the functions features call
       api/              http + WebSocket clients; generated/ (cmd/gen-ts output, committed)
       planning/         maps (load, save, conversion to the wire format), settings
       mower/            the driving controls and the channels to the mower
-    components/         generic widgets only (ui/ Button and Modal, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
+    components/         generic widgets only (ui/ Button, Modal and Step, tooltip/, tool-strip/, settings-panel/ rows, inspector-panel/ rows and tabs, confirmation modal)
     hooks/ utils/ config/ styles/ assets/
     testing/            simMower.ts and simServer.ts, the simulated mower of the driving screen and a server in front of it (dev server and tests only)
 ```
@@ -1990,6 +2009,12 @@ setup after the certificates ended, and a setup with the keyboard only. It also
 tests wrong, used and old codes, a name without a link certificate, a server
 without a signing certificate, and too many wrong codes. It takes about one
 minute. CI runs it in the job **integration**.
+
+`bun run e2e:update` tests [the update page](#the-update-page) the same way, with the
+simulated mower and its signed test images. It uploads files, updates the mower, closes
+the page during the download, and then lets an update roll back. It also tests a weak
+signal, an empty battery and a fault. It takes about 90 seconds. The two tests share
+`web/e2e/site.ts`, which starts the real server. CI runs it in the job **integration**.
 
 `go test ./...` includes the import rules (`internal/arch`) and the public-route
 allow-list (`internal/app`).

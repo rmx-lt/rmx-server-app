@@ -36,6 +36,7 @@ const (
 func (s *Service) Routes(r *httpx.Router, requireToken func(http.Handler) http.Handler) {
 	p := r.Protected()
 	p.HandleFunc("GET /api/firmware", s.handleList)
+	p.HandleFunc("GET /api/firmware/downloads/{name}", s.handleDownload)
 	p.HandleFunc("POST /api/firmware", s.handleUpload)
 	p.HandleFunc("DELETE /api/firmware/{version}", s.handleDelete)
 	r.Public().Handle("POST /api/firmware/upload", requireToken(http.HandlerFunc(s.handleUpload)))
@@ -48,6 +49,21 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, api.FirmwareList{Versions: list})
+}
+
+// handleDownload says how far a mower is with a firmware file; 204 if it fetched none.
+func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
+	device, ok := core.ParseDeviceID(r.PathValue("name"))
+	if !ok {
+		httpx.WriteError(w, apperr.NotFound("device not found"))
+		return
+	}
+	d, ok := s.downloads.get(device)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, d)
 }
 
 // handleUpload stores the image in the body, with the notes in ?notes=.

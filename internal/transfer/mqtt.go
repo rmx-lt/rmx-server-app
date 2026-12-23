@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/chunk"
@@ -115,6 +116,7 @@ type Service struct {
 	// inUse lists the versions that must stay: a mower runs them or updates to them.
 	inUse     func(context.Context) ([]string, error)
 	uploading sync.Mutex
+	downloads downloads
 
 	// path returns the stored file of a path id and its SHA-256, or ErrNotFound.
 	path func(ctx context.Context, id string) ([]byte, [32]byte, error)
@@ -197,6 +199,30 @@ type gate struct {
 	busy map[gateKey][]byte // the waiting request, or nil
 }
 
+// downloads has the last firmware part that went to each mower. It is only in
+// memory: after a restart of the server, the next part brings it back.
+type downloads struct {
+	mu   sync.Mutex
+	last map[core.DeviceID]api.FirmwareDownload
+}
+
+func (d *downloads) sent(device core.DeviceID, part api.FirmwareDownload) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.last == nil {
+		d.last = map[core.DeviceID]api.FirmwareDownload{}
+	}
+	d.last[device] = part
+}
+
+func (d *downloads) get(device core.DeviceID) (api.FirmwareDownload, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	part, ok := d.last[device]
+	part.Idle = int64(time.Since(part.SentAt).Seconds())
+	return part, ok
+}
+
 // acquire reports whether the caller handles payload now. If not, payload waits
 // for the one who does.
 func (g *gate) acquire(k gateKey, payload []byte) bool {
@@ -258,6 +284,13 @@ func (h *mqttHandler) answer(ctx context.Context, set Set, device core.DeviceID,
 	}
 	if err := h.pub.Publish(ctx, device, set.Chunk(), frame); err != nil {
 		slog.Warn("chunk publish failed", "set", string(set), "error", err)
+		return
+	}
+	if set == Firmware {
+		h.svc.downloads.sent(device, api.FirmwareDownload{
+			Version: strings.TrimSuffix(req.File, ".bin"),
+			Sent:    int64(req.Chunk)*chunk.Bytes + int64(len(data)), Size: meta.Size, SentAt: time.Now(),
+		})
 	}
 }
 

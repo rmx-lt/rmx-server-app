@@ -195,7 +195,7 @@ func (s *Service) handleCommands(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	list, err := s.Commands(r.Context(), r.PathValue("name"), limit)
+	list, err := s.Commands(r.Context(), r.PathValue("name"), r.URL.Query().Get("cmd"), limit)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
