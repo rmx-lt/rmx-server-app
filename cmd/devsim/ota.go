@@ -38,14 +38,16 @@ func parseOTA(env cmdEnv) (p otaParams, bad string) {
 	return p, ""
 }
 
-// verifyImage is what the mower checks after the download. The simulator has
-// no signature check; an ESP-IDF image carries its version, any other test
-// file is accepted.
+// verifyImage is what the mower checks after the download.
 func verifyImage(p otaParams, image []byte) (code, msg string) {
 	if p.hasSize && int64(len(image)) != p.size {
 		return "bad_size", fmt.Sprintf("the image is %d bytes, the command says %d", len(image), p.size)
 	}
-	if v, ok := appVersion(image); ok && v != p.version {
+	v, err := readImage(image)
+	if err != nil {
+		return "bad_image", err.Error()
+	}
+	if v != p.version {
 		return "bad_image", "the image has version " + v + ", the command says " + p.version
 	}
 	return "", ""

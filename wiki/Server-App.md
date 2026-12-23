@@ -189,7 +189,7 @@ The server answers only on the topics of the name it got the request on.
 The mower downloads a firmware image or a path file as binary chunks on the same
 MQTT connection it already uses: **chunk transfer**, wiki
 [Mower-Protocol](Mower-Protocol) §12 (the contract; this section says how the
-server does it). The files stay signed or checked by the mower; the transport
+server does it). The mower checks the files itself; the transport
 adds the SHA-256 of the whole file to every chunk, so a download can start or
 continue at any chunk. Code: `internal/transfer/`.
 
@@ -313,10 +313,10 @@ default: the mower's request is a small JSON publish.
 
 ### Firmware versions
 
-The server keeps signed images of the autopilot in the table `firmware_images`.
-Code: `internal/transfer/firmware.go` (upload, list, delete) and `image.go` (what
-an image must be). Images of the gateway board are not here: it is flashed over
-USB (§6).
+The server keeps images of the autopilot in the table `firmware_images`.
+Code: `internal/transfer/firmware.go` (upload, list, delete), `image.go` (what
+an image must be), `releases.go` (GitHub) and `update.go` (update from a script).
+Images of the gateway board are not here: it is flashed over USB (§6).
 
 | Request | Who | Answer |
 |---|---|---|
@@ -324,6 +324,7 @@ USB (§6).
 | `GET /api/firmware/downloads/{name}` | a logged-in person | `FirmwareDownload`: how far this mower is with a file; 204 if it fetched none. See [the update page](#the-update-page) |
 | `POST /api/firmware?notes=…` | a logged-in person | 201 and the version. The body is the file |
 | `POST /api/firmware/upload?notes=…` | a script with an upload token | the same |
+| `POST /api/firmware/update`, `GET /api/firmware/update/{mower}` | a script with an upload token | see [Update from a script](#update-from-a-script) |
 | `DELETE /api/firmware/{version}` | a logged-in person | 204; 409 while a mower runs the version or updates to it |
 
 **What is taken.** The server reads the version from the image, and refuses with `400`
@@ -333,30 +334,39 @@ and a clear text:
 2. a file that is not an ESP-IDF image, or is for another chip than the ESP32-P4,
 3. an image of another project than `rmx_mower_autopilot`,
 4. a version that is not 1 to 31 characters of `[A-Za-z0-9._-]`,
-5. an image without a valid signature of our key: Secure Boot V2 with RSA-3072, in
-   the first signature block, the only one that the mower looks at. A damaged file fails here too.
+5. a damaged file. The server computes the SHA-256 that ESP-IDF appends to every image.
+
+Images have no signature, because who controls the server can drive the mower anyway
+(wiki [Mower-Protocol](Mower-Protocol) §6). Older images have a signature after the
+SHA-256. They stay valid, and nothing reads the signature.
 
 A version that is there already gets `409`. Nothing is stored before the whole file
 is there and checked, so an upload that breaks off leaves nothing. The server takes
 one upload at a time, because the container has 64 MB of memory. A second one gets
 `429` with `Retry-After`. An upload can take 5 minutes.
 
-**What stays.** After each upload, the server deletes every version that is not one of the newest 10.
+**What stays.** There are two kinds of versions: builds of a developer, whose version starts
+with `dev-`, and all others. After each upload, the server keeps the newest 10 of each kind
+and deletes the rest. So builds never push a release out.
 It never deletes a version that a mower reports in its state, or that an open command `ota` names.
 
-**The key.** `FIRMWARE_KEY_SHA256` is the fingerprint of the public key. It is not a
-secret. Without it, the server refuses every upload with `409`, and everything
-else works. The private key signs the images in the CI of the autopilot and never comes to the
-server. To make the fingerprint from the private or the public key:
+**Releases.** The server looks at the newest release of
+[rmx-mower-autopilot](https://github.com/rmx-lt/rmx-mower-autopilot/releases) when it starts
+and every 10 minutes. If the version is not in the list, the server downloads it, checks it like
+an upload and stores it, with the text of the release as notes and `GitHub` as the uploader.
 
-```bash
-espsecure digest-sbv2-public-key --keyfile key.pem --output digest.bin
-od -An -tx1 -v digest.bin | tr -d ' \n'
-```
+- The release has the tag `v<version>` and the file `rmx_mower_autopilot-<version>.bin`. The
+  image must have the same version.
+- The repository is public, so the server needs no token.
+- A failure is only a line in the log, and the server tries again after 10 minutes. It does
+  not download a file again that is damaged, too large or of another version.
+- If you delete the newest release from the list, it comes back.
+- Only the released build of the server does this. `bun run dev` and the tests do not use GitHub.
 
 **A token for a script.** Make it on the server. The command prints the token one time, and
 the database keeps only its SHA-256. The same command with the same name replaces the
-token, and `delete-upload-token` ends it. A token opens only `POST /api/firmware/upload`.
+token, and `delete-upload-token` ends it. A token opens only `POST /api/firmware/upload`
+and the two routes of `/api/firmware/update`.
 
 ```bash
 docker compose exec -T app /app/rmx-server create-upload-token autopilot-ci
@@ -373,6 +383,41 @@ curl --fail-with-body --retry 5 -X POST \
   --url-query "notes=What is new" \
   https://app.rmx.lt/api/firmware/upload
 ```
+
+### Update from a script
+
+The flash tool of the autopilot sends a build from a PC to a mower, with only an upload
+token. Every request has the token, and each `POST` also has the `Origin` of the app.
+
+`POST /api/firmware/update` starts the command `ota`, like the button of
+[the update page](#the-update-page):
+
+```json
+{ "mower": "mower-01", "version": "dev-1a2b3c4-20261223-203000" }
+```
+
+| Status | When |
+|---|---|
+| 200 | The command is sent. The body is the same as for the `GET` |
+| 404 | The server does not know the mower or the version |
+| 409 | The mower is not connected, is not in the mode `idle` or runs this version already, or an update runs |
+
+`GET /api/firmware/update/{mower}` says how the newest update stands:
+
+```json
+{ "online": true, "running": "0.1.0",
+  "update": { "version": "dev-1a2b3c4-20261223-203000", "state": "downloading", "percent": 40, "error": null, "message": null } }
+```
+
+- `running` is the version in the last state of the mower, or null. `update` is null if
+  the mower never had an update.
+- `state` is `waiting` (the download did not start), `downloading`, `restarting` (all parts
+  are sent), `done` (the new version runs) or `failed`.
+- `percent` is 0 to 100, and counts the parts that the server sent.
+- `error` is the code of the mower (`rolled_back`, `low_signal`, `download_failed`) or of the
+  server (`no_ack`, `server_restarted`, `mower_restarted`). `message` is its text for a person.
+- After `no_ack` and `server_restarted`, the server does not know the end. If the mower
+  answers later, `state` changes to `done` or to the real error.
 
 ### The update page
 
@@ -1777,9 +1822,8 @@ renames the login). The script:
   one terminal. On every saved `*.go`, `migrations/*.sql`, `go.mod`, `go.sum` or
   `.env` it rebuilds and restarts the server and the mower; a build error
   waits for the next save. Ctrl+C stops all three;
-- makes signed test images in `.dev/firmware/` (`1.1.0.bin`, `1.2.0.bin`) with
-  `devsim firmware`, and sets `FIRMWARE_KEY_SHA256` to the fingerprint of the test key, when it is
-  not set;
+- makes test images in `.dev/firmware/` (`1.1.0.bin`, `1.2.0.bin`) with
+  `devsim firmware`;
 - makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`
   and `DIRECT_CERT_DIR`, when neither of the two is set.
 
@@ -1804,8 +1848,7 @@ bridge link between the boards (§14) is not simulated.
   only that there are some.
 - **Firmware update** (§6): `ota` pulls `<version>.bin` over `fw/…` in 4096-byte
   chunks (one request open, a new one after 10 s, five retries), checks size,
-  SHA-256 and the version of an ESP-IDF image (it does not check the signature,
-  the server did that at the upload), restarts into it and sends the final ack when the new
+  SHA-256, project, chip and version of the image, restarts into it and sends the final ack when the new
   image has reached the server.
 - **Acks** (§5): the error codes and the 2-minute memory of command ids. Reliable
   messages are held while the connection is down (60 s, 64 KB).
@@ -1851,7 +1894,7 @@ bridge link between the boards (§14) is not simulated.
   delete the file to start from boot 1.
 - **Not simulated:** the direct link itself (the switch `direct-link` has its effect
   on the server's side), the NTRIP connection itself (its byte counts are), the fix following the corrections (it follows
-  the `fix` switch, default `rtk_fixed`), signatures of firmware images.
+  the `fix` switch, default `rtk_fixed`).
 
 **Switches** provoke the edge cases. Set them at start with `-set name=value`
 (`bun run dev -SimSet`), or on the running mower with
@@ -1908,7 +1951,7 @@ It keeps the certificates in `.dev/devsim-certs.json`. Delete the file to start 
 a new mower. The local broker has no TLS, so the login to the broker still uses
 `test-device`.
 
-`devsim firmware 1.3.0 1.4.0` makes more signed test images in `.dev/firmware/`, in the
+`devsim firmware 1.3.0 1.4.0` makes more test images in `.dev/firmware/`, in the
 format of the real ones. Upload them in the app. `-size` sets their size.
 
 `devsim ca` makes what the server needs: the link certificates of `mower-test-1` and
@@ -2054,7 +2097,7 @@ without a CA, and too many wrong codes. It takes about one
 minute. CI runs it in the job **integration**.
 
 `bun run e2e:update` tests [the update page](#the-update-page) the same way, with the
-simulated mower and its signed test images. It uploads files, updates the mower, closes
+simulated mower and its test images. It uploads files, updates the mower, closes
 the page during the download, and then lets an update roll back. It also tests a weak
 signal, an empty battery and a fault. It takes about 90 seconds. The two tests share
 `web/e2e/site.ts`, which starts the real server. CI runs it in the job **integration**.
@@ -2108,8 +2151,9 @@ paths and updates that fail, older firmware, and what the API refuses.
 and lets two browsers drive. `slow_database_test.go` drives and stops while the tables are locked.
 `firmware_test.go` covers the versions: who can upload, every kind of file that is
 refused, an upload that breaks off, uploads at the same time, the versions that
-stay, and an update of the simulated mower to an uploaded version. The unit test
-of the signature uses an image that `espsecure` signed.
+stay, and an update of the simulated mower to an uploaded version. A script updates the
+simulated mower with a token only: a version that works, one that rolls back and a damaged one.
+A local web server plays GitHub. The unit test of the image check uses a file from `esptool`.
 
 **Queries** are plain SQL strings checked at run time by the integration tests,
 so after changing one, run them.
@@ -2179,7 +2223,6 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `MQTT_TOPIC_PREFIX` | no | `mower` | |
 | `DB_MAX_CONNECTIONS` | no | `5` | |
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
-| `FIRMWARE_KEY_SHA256` | no | 64 hex characters | the fingerprint of the key that signs the firmware, not a secret. Unset: the app takes no new firmware. See [Firmware versions](#firmware-versions). The older `FIRMWARE_DIR` is ignored |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 | `DEVICE_CA_DIR` | no | `/device-ca` | the CA of the mower certificates: its key, its certificate and the revocation list. The app makes the files, the folder must exist. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the mowers to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
@@ -2199,7 +2242,7 @@ needs no `basic_auth` in front of it:
 | `/` and every path not listed below | public | the client (static files, `index.html` fallback); it shows the login form |
 | `/api/auth/login`, `/api/auth/logout` | public | login, logout |
 | `/api/mower-codes`, `/api/mower-codes/collect` | public | a mower without certificates asks for a code and collects |
-| `/api/firmware/upload` | upload token | a script uploads a firmware version |
+| `/api/firmware/upload`, `/api/firmware/update`, `/api/firmware/update/{mower}` | upload token | a script uploads a firmware version and updates a mower |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
 | `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve` | session | REST |

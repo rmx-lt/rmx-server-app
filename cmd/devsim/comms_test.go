@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -367,17 +366,9 @@ func TestHoldLimits(t *testing.T) {
 
 // ---- firmware update (§6) --------------------------------------------------------------
 
-func fwImage(version string, size int) []byte {
-	b := bytes.Repeat([]byte{0x5A}, size)
-	b[0] = 0xE9
-	binary.LittleEndian.PutUint32(b[0x20:], 0xABCD5432)
-	copy(b[0x30:], append([]byte(version), 0))
-	return b
-}
-
 func TestOTA(t *testing.T) {
 	r := newRig(t).online()
-	img := fwImage("0.4.0", 100000) // 25 chunks
+	img := testImage("0.4.0", 100000) // 25 chunks
 	r.files["fw/0.4.0.bin"] = img
 	r.cmd("o1", "ota", `"version":"0.4.0"`, `"size":100000`)
 	a := r.wantAck("o1", "accepted", "")
@@ -450,9 +441,9 @@ func TestOTAErrors(t *testing.T) {
 		"bad size type": {[]string{`"version":"1","size":"big"`}, nil, 0, "", "bad_request"},
 		"low signal":    {[]string{`"version":"1"`}, nil, 0, "-110", "low_signal"},
 		"not found":     {[]string{`"version":"1"`}, nil, 0, "", "download_failed"},
-		"no answers":    {[]string{`"version":"1"`}, map[string][]byte{"fw/1.bin": fwImage("1", 5000)}, 100, "", "download_failed"},
-		"bad size":      {[]string{`"version":"1","size":4999`}, map[string][]byte{"fw/1.bin": fwImage("1", 5000)}, 0, "", "bad_size"},
-		"other version": {[]string{`"version":"2"`, `"file":"1.bin"`}, map[string][]byte{"fw/1.bin": fwImage("1", 5000)}, 0, "", "bad_image"},
+		"no answers":    {[]string{`"version":"1"`}, map[string][]byte{"fw/1.bin": testImage("1", 5000)}, 100, "", "download_failed"},
+		"bad size":      {[]string{`"version":"1","size":4999`}, map[string][]byte{"fw/1.bin": testImage("1", 5000)}, 0, "", "bad_size"},
+		"other version": {[]string{`"version":"2"`, `"file":"1.bin"`}, map[string][]byte{"fw/1.bin": testImage("1", 5000)}, 0, "", "bad_image"},
 		"custom file":   {[]string{`"version":"3","file":"build-7.bin"`}, nil, 0, "", "download_failed"},
 	}
 	for name, tc := range cases {
@@ -483,7 +474,7 @@ func TestOTAErrors(t *testing.T) {
 
 func TestOTARolledBack(t *testing.T) {
 	r := newRig(t).online()
-	r.files["fw/0.5.0.bin"] = fwImage("0.5.0", 5000)
+	r.files["fw/0.5.0.bin"] = testImage("0.5.0", 5000)
 	_ = r.m.set("ota-rollback", "on")
 	r.cmd("o", "ota", `"version":"0.5.0"`)
 	r.advance(25 * time.Second)
@@ -499,7 +490,7 @@ func TestOTARolledBack(t *testing.T) {
 // stop cancels an update before the restart.
 func TestStopCancelsOTA(t *testing.T) {
 	r := newRig(t).online()
-	r.files["fw/0.3.0.bin"] = fwImage("0.3.0", 9000)
+	r.files["fw/0.3.0.bin"] = testImage("0.3.0", 9000)
 	r.drop["fw"] = 1
 	r.cmd("o2", "ota", `"version":"0.3.0"`)
 	r.advance(time.Second)
@@ -535,7 +526,7 @@ func TestBootCounterSurvivesRestarts(t *testing.T) {
 
 func TestDownloadDelay(t *testing.T) {
 	r := newRig(t).online()
-	r.files["fw/0.4.0.bin"] = fwImage("0.4.0", 3*chunkSize)
+	r.files["fw/0.4.0.bin"] = testImage("0.4.0", 3*chunkSize)
 	if err := r.m.set("download-delay", "2000"); err != nil {
 		t.Fatal(err)
 	}

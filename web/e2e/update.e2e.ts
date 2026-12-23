@@ -18,10 +18,10 @@ const image = (name: string) => join(rig.dir, "firmware", name);
 beforeAll(async () => {
     await rig.open();
     const devsim = rig.program("devsim");
-    const key = await rig.finish([devsim, "firmware", "-dir", join(rig.dir, "firmware"), "1.1.0", "1.2.0", "2.1.0", "2.2.0"]);
+    await rig.finish([devsim, "firmware", "-dir", join(rig.dir, "firmware"), "1.1.0", "1.2.0", "2.1.0", "2.2.0"]);
     await Bun.write(image("bad.bin"), "this is not firmware");
     await Bun.write(image("large.bin"), new Uint8Array(0x3f0001));
-    site = await rig.startSite("localhost", { FIRMWARE_KEY_SHA256: key });
+    site = await rig.startSite("localhost");
 }, 180_000);
 
 afterAll(() => rig.close(), 60_000);

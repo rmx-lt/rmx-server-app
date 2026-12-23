@@ -95,13 +95,26 @@ func insertFirmware(ctx context.Context, q db.DBTX, v *api.FirmwareVersion, imag
 	return err
 }
 
-// pruneFirmware deletes every version that is neither one of the keep newest nor in used.
+// pruneFirmware deletes every version that is neither one of the keep newest of
+// its kind (builds of a developer, "dev-…", or releases) nor in used.
 func pruneFirmware(ctx context.Context, q db.DBTX, keep int, used []string) error {
 	_, err := q.Exec(ctx,
 		`DELETE FROM firmware_images
-		 WHERE version NOT IN (SELECT version FROM firmware_images ORDER BY uploaded_at DESC, version LIMIT $1)
+		 WHERE version NOT IN (
+		       SELECT version FROM (
+		           SELECT version, row_number() OVER (PARTITION BY version LIKE 'dev-%' ORDER BY uploaded_at DESC, version) AS n FROM firmware_images
+		       ) x WHERE n <= $1)
 		   AND version <> ALL(COALESCE($2::text[], '{}'))`, keep, used)
 	return err
+}
+
+// firmwareSize is the size of a version, or ErrNotFound.
+func firmwareSize(ctx context.Context, q db.DBTX, version string) (size int64, err error) {
+	err = q.QueryRow(ctx, `SELECT size FROM firmware_images WHERE version = $1`, version).Scan(&size)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return size, err
 }
 
 func deleteFirmware(ctx context.Context, q db.DBTX, version string) (bool, error) {

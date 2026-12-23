@@ -612,3 +612,67 @@ func (s *Service) Events(ctx context.Context, name string, limit int) (api.Devic
 func (s *Service) FirmwareInUse(ctx context.Context) ([]string, error) {
 	return firmwareInUse(ctx, s.pool)
 }
+
+// NewestUpdate is what a mower runs, and its newest update; nil for none.
+func (s *Service) NewestUpdate(ctx context.Context, name string) (online bool, running *string, newest *core.Update, err error) {
+	online, st, newest, err := s.newestUpdate(ctx, name)
+	if st.Firmware != "" {
+		running = &st.Firmware
+	}
+	return online, running, newest, err
+}
+
+func (s *Service) newestUpdate(ctx context.Context, name string) (online bool, st State, newest *core.Update, err error) {
+	id, ok := core.ParseDeviceID(name)
+	if !ok {
+		return false, st, nil, apperr.NotFound("device not found")
+	}
+	row, err := getDevice(ctx, s.pool, id)
+	if errors.Is(err, errNoDevice) {
+		return false, st, nil, apperr.NotFound("device not found")
+	}
+	if err != nil {
+		return false, st, nil, apperr.DB(err)
+	}
+	updates, err := listCommands(ctx, s.pool, id, "ota", 1)
+	if err != nil {
+		return false, st, nil, apperr.DB(err)
+	}
+	for _, c := range updates { // one or none
+		var p struct{ Version string }
+		_ = json.Unmarshal(c.Params, &p) // checked when it was sent
+		newest = &core.Update{Version: p.Version, StartedAt: c.CreatedAt, Error: c.Error, Message: c.Message,
+			Open: c.State == api.CommandSent || c.State == api.CommandAccepted, Done: c.State == api.CommandDone}
+		if c.State == api.CommandUnknown && c.Message == nil {
+			text := "the server does not know how the update ended; look at the version that the mower runs"
+			newest.Message = &text
+		}
+	}
+	st, _ = ParseState(row.state) // empty before the first state
+	return row.status != nil && *row.status == StatusOnline, st, newest, nil
+}
+
+// StartUpdate sends the command ota under the rules of the button "Update" of
+// the app (web/src/features/update).
+func (s *Service) StartUpdate(ctx context.Context, user core.CurrentUser, name, version string, size int64) error {
+	online, st, newest, err := s.newestUpdate(ctx, name)
+	switch {
+	case err != nil:
+		return err
+	case newest != nil && newest.Open:
+		return apperr.Conflict("an update of the mower runs already")
+	case !online:
+		return apperr.Conflict("the mower is not connected")
+	case st.Mode != "" && st.Mode != "idle":
+		return apperr.Conflict("the mower is in the mode %s, and an update needs the mode idle", st.Mode)
+	case st.Firmware == version:
+		return apperr.Conflict("the mower runs the version %s already", version)
+	}
+	params, err := json.Marshal(map[string]any{"version": version, "size": size})
+	if err != nil {
+		return apperr.Internal(err)
+	}
+	raw := json.RawMessage(params)
+	_, err = s.SendCommand(ctx, user, name, api.CommandRequest{Cmd: "ota", Params: &raw})
+	return err
+}

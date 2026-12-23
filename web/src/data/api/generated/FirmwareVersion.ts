@@ -13,7 +13,7 @@ export type FirmwareVersion = {
   notes: string,
   uploaded_at: string,
   /**
-   * The user, or "<name> (token)" for a script.
+   * The user, "<name> (token)" for a script, or "GitHub" for a release.
    */
   uploaded_by: string,
 };
