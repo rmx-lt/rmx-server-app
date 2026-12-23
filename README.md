@@ -2,7 +2,7 @@
 
 The backend and web app of **Blade of Grass**, an open-source robotic lawn mower
 (Go backend, React frontend). Today it serves login and sessions, a
-WebSocket for the browser, firmware images to the mower's devices over
+WebSocket for the browser, firmware images to the mowers over
 MQTT, and the web app: the planning workbench ported from
 [blade-terminal](https://github.com/jRmx0/blade-terminal) (environments are
 stored in the browser for now); the mower features build on that.

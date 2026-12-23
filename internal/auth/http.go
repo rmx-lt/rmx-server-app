@@ -124,6 +124,30 @@ func (s *Service) RequireSession(next http.Handler) http.Handler {
 	})
 }
 
+// RequireUploadToken is the middleware for the route a script uploads firmware
+// with: 401 without a valid "Authorization: Bearer <token>". The "user" of the
+// request is then the name of the token; it is no login.
+func (s *Service) RequireUploadToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noStore(w)
+		value, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		name := ""
+		if token, ok := ParseToken(value); bearer && ok {
+			var err error
+			if name, err = useUploadToken(r.Context(), s.pool, token.Hash()); err != nil {
+				httpx.WriteError(w, apperr.DB(err))
+				return
+			}
+		}
+		if name == "" {
+			slog.Warn("upload without a valid token", "ip", clientip.Of(r))
+			httpx.WriteError(w, &apperr.Error{Code: api.CodeUnauthorized, Message: "a valid upload token is required"})
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(core.WithUser(r.Context(), CurrentUser{Username: name + " (token)"})))
+	})
+}
+
 // CheckOrigin is the middleware for every route: requests that
 // change something (any method but GET/HEAD/OPTIONS) and WebSocket handshakes
 // must come from one of the allowed origins, else 403.

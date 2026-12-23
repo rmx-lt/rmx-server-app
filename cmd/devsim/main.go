@@ -11,6 +11,7 @@
 //	go run ./cmd/devsim send manual_start
 //	go run ./cmd/devsim send follow 'points=[[54.687157,25.279652]]'
 //	go run ./cmd/devsim ca                     # test certificates for the local server
+//	go run ./cmd/devsim firmware 1.1.0 1.2.0   # signed test images for the update page
 //	go run ./cmd/devsim enroll                 # a new mower that needs a one-time code
 //
 // Settings come from .env like the server's: MQTT_HOST, MQTT_PORT,
@@ -77,6 +78,8 @@ func run(args []string) int {
 			return ctl(args[1:])
 		case "ca":
 			return ca(args[1:])
+		case "firmware":
+			return firmware(args[1:])
 		case "enroll":
 			return enroll(b, args[1:])
 		}

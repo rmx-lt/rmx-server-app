@@ -35,6 +35,8 @@ type app struct {
 	planning *planning.Service
 	// mower holds the devices, their state, catalogues and telemetry.
 	mower *mower.Service
+	// files holds the firmware versions and the path files.
+	files *transfer.Service
 	mqtt  *mqtt.Client
 	ws    *ws.Server
 	// static serves the built web app; nil when STATIC_DIR is not set.
@@ -61,16 +63,11 @@ func Run(ctx context.Context, cfg *config.Config, ln net.Listener) error {
 // when it stops.
 func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listener) error {
 	defer pool.Close()
-	files, err := transfer.Open(transfer.Config{FirmwareDir: cfg.FirmwareDir}, pool)
-	if err != nil {
-		return err
-	}
-	defer files.Close()
-
 	authSvc := auth.New(pool)
 	sockets := ws.New(ctx, authSvc.SessionValid)
 	mowerSvc := mower.New(pool, sockets)
 	mower.RegisterWS(sockets, mowerSvc)
+	files := transfer.New(pool, cfg.FirmwareKey, mowerSvc.FirmwareInUse)
 	mq := mqtt.New(cfg.MQTT)
 	transfer.RegisterMQTT(mq, files)
 	mower.Register(mq, mowerSvc)
@@ -90,7 +87,7 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	defer closeStatic()
 
 	mq.Start()
-	a := &app{cfg: cfg, pool: pool, auth: authSvc, planning: planning.New(pool), mower: mowerSvc, mqtt: mq, ws: sockets, static: static}
+	a := &app{cfg: cfg, pool: pool, auth: authSvc, planning: planning.New(pool), mower: mowerSvc, files: files, mqtt: mq, ws: sockets, static: static}
 
 	var background sync.WaitGroup
 	background.Add(2)

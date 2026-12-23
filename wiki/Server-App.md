@@ -92,6 +92,8 @@ stays, so nothing runs twice.
 | `crash_reports` | plain table | per `device` and `sha256`: `size`, `elf_sha256`, `task`, `reason`, `boot`, `reported_at`, `downloads` (when downloads of the last 24 hours began), `received_at` and `data` (bytea; both null while only the mower has the report), `secrets_removed` |
 | `mower_geometry` | plain table | per `device`: `source` (`mower` or `default`), `doc` (JSONB: the geometry), `firmware` (of the last answer), `updated_at`, `edited_by`. See [Geometry](#geometry) |
 | `paths` | plain table | the path files the mower downloads: `id` (primary key; the path id of [Mower-Protocol](Mower-Protocol) §11), `doc` (bytea, the file's bytes exactly as the mower gets them, at most 1 MiB), `size` and `sha256` (both generated from `doc`, so they cannot disagree with it), `created_at` |
+| `firmware_images` | plain table | `version` (primary key, from the image), `size`, `sha256`, `image` (bytea, stored without compression, so that a chunk is read alone), `notes`, `uploaded_at`, `uploaded_by`. See [Firmware versions](#firmware-versions) |
+| `upload_tokens` | plain table | `name` (primary key), `token_hash` (SHA-256 of the token), `created_at`, `last_used_at` |
 | `telemetry` | hypertable | `time`, `device`, `metric`, `boot`, `value` (double): one row per known value; daily chunks, compressed after a day, no retention policy yet |
 
 The first migrations still create the old `records` and `record_events`
@@ -188,13 +190,12 @@ reach that set's files:
 
 | Topics (below `<prefix>/<name>/`) | Files | Source |
 |---|---|---|
-| `fw/req`, `chunk`, `res` | `<version>.bin` | directory `$FIRMWARE_DIR/autopilot/` |
+| `fw/req`, `chunk`, `res` | `<version>.bin` | table `firmware_images`, row `version = <version>` |
 | `path/req`, `chunk`, `res` | `<path>.json` | table `paths`, row `id = <path>` |
 
-If the firmware directory is not there, the set serves no files: every request gets
-`not_found`. Names are looked up inside the directory only (`os.Root`), so a name
-cannot escape it. A firmware image is at most 32 MiB. The SHA-256 is cached in
-memory and recomputed when the file's size or modification time changes. A path
+Nothing is read from a folder. A name that is not `<version>.bin` of a stored version
+gets `not_found`. The server reads only the asked part of an image from the
+database (see [Firmware versions](#firmware-versions)). A path
 file is the `doc` of its row (at most 1 MiB) and its hash is the row's `sha256`;
 a name that is not `<id>.json` of a stored path gets `not_found`.
 
@@ -205,9 +206,9 @@ call it. It keeps the bytes as given, so the `size` and `sha256` of a
 
 **One request open per topic set.** The mower has one request open per set, and the
 server answers requests on different sets side by side: a path file and a firmware
-image download at the same time. A second request on the same set that arrives
-before the answer to the first is published is ignored (the mower asks again
-after its 10 s). QoS is 1. Chunks and errors are not retained. A topic that does
+image download at the same time. A request that arrives while the server still
+answers the last one of the same set waits, and a newer one replaces it. The mower can
+ask for the next chunk before the broker confirmed the last one to the server. QoS is 1. Chunks and errors are not retained. A topic that does
 not parse is ignored.
 
 ### Request
@@ -282,19 +283,13 @@ An error is JSON on `<set>/res` (never on `chunk`):
 | `code` | When |
 |---|---|
 | `bad_request` | The JSON is not a request, the file name is not allowed, or the chunk number is past the end |
-| `not_found` | No such regular file in that set, or no such path in the table |
-| `internal` | The server could not read the file, or it is too large |
+| `not_found` | No such version or path in the table |
+| `internal` | The server could not read the file |
 
 `request_id` is empty when the id itself was missing or not valid. Branch on
 `code`; the message is for logs.
 
-### Files and settings
-
-`FIRMWARE_DIR` is the directory of firmware images (read-only) with the
-subdirectory `autopilot/`; if that is missing, the set is empty (logged at
-start). Unset, no firmware is served. Images of the gateway board are not served:
-it is flashed over USB (§6). Paths have
-no setting: they are in the database. There is no chunk-size setting.
+### The buffer of the mower
 
 **esp-mqtt buffer.** The mower's board is an ESP32. esp-mqtt's receive buffer
 (`esp_mqtt_client_config_t.buffer.size`) defaults to
@@ -308,32 +303,67 @@ reassembles those callbacks. Set `buffer.size` to at least 5120 (8192 leaves
 room) so one event is the whole frame. `buffer.out_size` can stay at the
 default: the mower's request is a small JSON publish.
 
-### Mount on the VPS
+### Firmware versions
 
-The app container does not have the firmware directory until `rmx-server-infra`
-mounts it. That change is not in this repo. In `services/app/compose.yaml`, on
-`app`:
+The server keeps signed images of the autopilot in the table `firmware_images`.
+Code: `internal/transfer/firmware.go` (upload, list, delete) and `image.go` (what
+an image must be). Images of the gateway board are not here: it is flashed over
+USB (§6).
 
-```yaml
-environment:
-  FIRMWARE_DIR: /firmware
-volumes:
-  - <host directory of the images>:/firmware:ro
+| Request | Who | Answer |
+|---|---|---|
+| `GET /api/firmware` | a logged-in person | `FirmwareList`: version, size, SHA-256, notes, time and who uploaded it, newest first |
+| `POST /api/firmware?notes=…` | a logged-in person | 201 and the version. The body is the file |
+| `POST /api/firmware/upload?notes=…` | a script with an upload token | the same |
+| `DELETE /api/firmware/{version}` | a logged-in person | 204; 409 while a mower runs the version or updates to it |
+
+**What is taken.** The server reads the version from the image, and refuses with `400`
+and a clear text:
+
+1. a file of more than 4128768 bytes (`0x3F0000`, the size of `ota_0` and `ota_1`),
+2. a file that is not an ESP-IDF image, or is for another chip than the ESP32-P4,
+3. an image of another project than `rmx_mower_autopilot`,
+4. a version that is not 1 to 31 characters of `[A-Za-z0-9._-]`,
+5. an image without a valid signature of our key: Secure Boot V2 with RSA-3072, in
+   the first signature block, the only one that the mower looks at. A damaged file fails here too.
+
+A version that is there already gets `409`. Nothing is stored before the whole file
+is there and checked, so an upload that breaks off leaves nothing. The server takes
+one upload at a time, because the container has 64 MB of memory. A second one gets
+`429` with `Retry-After`. An upload can take 5 minutes.
+
+**What stays.** After each upload, the server deletes every version that is not one of the newest 10.
+It never deletes a version that a mower reports in its state, or that an open command `ota` names.
+
+**The key.** `FIRMWARE_KEY_SHA256` is the fingerprint of the public key. It is not a
+secret. Without it, the server refuses every upload with `409`, and everything
+else works. The private key signs the images in the CI of the autopilot and never comes to the
+server. To make the fingerprint from the private or the public key:
+
+```bash
+espsecure digest-sbv2-public-key --keyfile key.pem --output digest.bin
+od -An -tx1 -v digest.bin | tr -d ' \n'
 ```
 
-Paths need no mount: they are in the database
-([rmx-server-infra#109](https://github.com/rmx-lt/rmx-server-infra/issues/109)
-removes the old path directory from the stack).
+**A token for a script.** Make it on the server. The command prints the token one time, and
+the database keeps only its SHA-256. The same command with the same name replaces the
+token, and `delete-upload-token` ends it. A token opens only `POST /api/firmware/upload`.
 
-The images are in `autopilot/` below the host directory. A `gateway/` directory
-next to it is not read any more.
-The host directory is in `rmx-server-infra` (Caddy no longer serves it; its name
-follows the stack's rename in
-[rmx-server-infra#85](https://github.com/rmx-lt/rmx-server-infra/issues/85)). The
-container runs as uid 65532, so the directories need to be readable by it
-(directories `0755` and files `0644` are enough). No Mosquitto ACL change: `app`
-already has readwrite `mower/#`, and each device already has
-`mower/<its username>/#`, which covers every topic above.
+```bash
+docker compose exec -T app /app/rmx-server create-upload-token autopilot-ci
+```
+
+The script sends the `Origin` of the app, like every other client. `curl` waits and tries again after a `429`:
+
+```bash
+curl --fail-with-body --retry 5 -X POST \
+  -H "Origin: https://app.rmx.lt" \
+  -H "Authorization: Bearer $FIRMWARE_UPLOAD_TOKEN" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @build/rmx_mower_autopilot.bin \
+  --url-query "notes=What is new" \
+  https://app.rmx.lt/api/firmware/upload
+```
 
 ## Mower ingest
 
@@ -814,6 +844,7 @@ browser                                   rmx-server                       Times
 **What's public:** `/health` (only up/down and the version, for the
 deploy script and monitoring), login and logout, the two requests of a mower
 without certificates ([Certificates by one-time code](#certificates-by-one-time-code)),
+the firmware upload of a script, which needs an upload token ([Firmware versions](#firmware-versions)),
 and the web app's static files (the same code as in this repository, no data). The router (`internal/httpx`)
 has only two ways to add a route, `Public()` and `Protected()`, and every
 `Protected()` route needs a session. A unit test (`internal/app/routes_test.go`)
@@ -1478,7 +1509,7 @@ new domains and the ported blade-terminal client fit without a later move.
 
 ```
 go.mod, go.sum          Go module (go 1.26), staticcheck pinned as a tool
-cmd/rmx-server/         main: serve, healthcheck, user commands (imports app only)
+cmd/rmx-server/         main: serve, healthcheck, user and token commands (imports app only)
 cmd/gen-ts/             TypeScript generator; reads internal/api only
 cmd/devsim/             simulated mower for local development (config for .env, paho)
 dev/                    local broker config; run.ps1 starts the whole local environment
@@ -1561,10 +1592,10 @@ A new link is a line in `links` with the reason, and a line here.
 
 | Domain | Tables | `api` file | MQTT in (below `<prefix>/<device>/`) | MQTT out | HTTP / WebSocket |
 |---|---|---|---|---|---|
-| `auth` | `users`, `sessions` | `auth.go` | none | none | `/api/auth/*` |
+| `auth` | `users`, `sessions`, `upload_tokens` | `auth.go` | none | none | `/api/auth/*` |
 | `planning` | `maps`, `user_settings` | `planning.go` | none | none | `/api/maps*`, `/api/settings*` |
 | `mower` | `devices`, `catalogue_parts`, `catalogues`, `device_events`, `metric_latest`, `telemetry`, `commands`, `ntrip_sent`, `mower_certs`, `mower_codes`, `mower_logs`, `crash_reports`, `mower_geometry` | `mower.go`, `command.go`, `enroll.go`, `logs.go`, `geometry.go` | `status`, `state`, `telemetry`, `event`, `metrics/#`, `cmd/ack`, `monitor`, `log`, `crash/info`, `crash/chunk`, `crash/res` | `cmd`, `drive`, `crash/req`, `crash/done` | `/api/devices*`, `/api/ntrip`, `/api/mower-codes*`, `/api/device-ca/*`; WS ops `devices`, `device`, `metric_history`, `drive`, `monitor_watch`, `monitor_unwatch`; pushes |
-| `transfer` | `paths` | none | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | none |
+| `transfer` | `paths`, `firmware_images` | `firmware.go` | `<set>/req` for `fw`, `path` | `<set>/chunk`, `<set>/res` | `/api/firmware*` |
 
 Shared, owned by no domain: `api.go`, `ws.go`, `union.go`, `app.go` in `api`
 (error codes, the WebSocket envelope, `ping`, health); `<prefix>/status/server`
@@ -1578,12 +1609,14 @@ Links between modules (all made in `app`, none by a domain itself):
     `users` (cascade on delete).
 - **`auth` → platform:** `ws.New` gets `auth.SessionValid`, `httpx.NewRouter`
   gets `auth.RequireSession`, and `auth.CheckOrigin` wraps the whole handler.
+- **`transfer` gets two functions:** `mower.FirmwareInUse` (the versions that must
+  stay) and `auth.RequireUploadToken` (the middleware of the upload route).
 - **`mower` → `ws`:** registers its WS ops and pushes device updates through the
   `ws.Server` it gets in `mower.New`.
 - **`mower`, `transfer` → `mqtt`:** register their suffixes (`mower.Register`,
   `transfer.RegisterMQTT`); `mower` publishes through `Connect(*mqtt.Client)`.
 - **`config` → domains:** `mower.SetNTRIP` gets `config.NTRIP` and the MQTT
-  password; `transfer.Open` gets the firmware directory; `mower.SetDeviceCA` gets
+  password; `transfer.New` gets the fingerprint of the firmware key; `mower.SetDeviceCA` gets
   the `deviceca.CA` that `app` opened.
 - **`events`:** used only inside `ws` (push to connections). Domains publish no
   events today.
@@ -1682,9 +1715,9 @@ renames the login). The script:
   one terminal. On every saved `*.go`, `migrations/*.sql`, `go.mod`, `go.sum` or
   `.env` it rebuilds and restarts the server and the mower; a build error
   waits for the next save. Ctrl+C stops all three;
-- sets `FIRMWARE_DIR=dev/firmware` (with `autopilot/` below it,
-  gitignored) when `.env` sets none: drop any `<version>.bin` into that
-  subdirectory;
+- makes signed test images in `.dev/firmware/` (`1.1.0.bin`, `1.2.0.bin`) with
+  `devsim firmware`, and sets `FIRMWARE_KEY_SHA256` to the fingerprint of the test key, when it is
+  not set;
 - makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`,
   `DEVICE_ROOT_CERT` and `DIRECT_CERT_DIR` to them, when none of the three is set.
 
@@ -1709,8 +1742,8 @@ bridge link between the boards (§14) is not simulated.
   only that there are some.
 - **Firmware update** (§6): `ota` pulls `<version>.bin` over `fw/…` in 4096-byte
   chunks (one request open, a new one after 10 s, five retries), checks size,
-  SHA-256 and the version of an ESP-IDF image (any other file is accepted: there
-  is no signature check), restarts into it and sends the final ack when the new
+  SHA-256 and the version of an ESP-IDF image (it does not check the signature,
+  the server did that at the upload), restarts into it and sends the final ack when the new
   image has reached the server.
 - **Acks** (§5): the error codes and the 2-minute memory of command ids. Reliable
   messages are held while the connection is down (60 s, 64 KB).
@@ -1773,6 +1806,7 @@ bridge link between the boards (§14) is not simulated.
 | `battery <pct>` | sets the battery level; it never blocks the mower |
 | `signal <dBm>` | the modem's signal; an `ota` below -105 is refused with `low_signal` |
 | `ota-rollback on` | the next update does not confirm: the old image runs again, final ack `rolled_back` |
+| `download-delay <ms>` | the mower waits this long before it asks for the next part of an image; 370 is about the speed of LTE |
 | `old-firmware on` / `off` | the mower answers `unknown_cmd` to `geometry`, `status`, `tasks`, `memory`, `network` and `log_level`, like firmware from before these commands |
 | `log <text>` | the mower writes a log line with the level `warning` |
 | `log-flood N` | N full log messages at once, against every limit |
@@ -1812,6 +1846,9 @@ It keeps the certificates in `.dev/devsim-certs.json`. Delete the file to start 
 a new mower. The local broker has no TLS, so the login to the broker still uses
 `test-device`.
 
+`devsim firmware 1.3.0 1.4.0` makes more signed test images in `.dev/firmware/`, in the
+format of the real ones. Upload them in the app. `-size` sets their size.
+
 `devsim ca` makes the files that the server needs: a test root, the signing key with
 its certificate, and the link certificates of `mower-test-1` and `mower-test-2`
 (`-names` changes them). Do not use the name of a real mower here. The app brings a
@@ -1821,8 +1858,7 @@ The server stores what the mower reports ([Mower ingest](#mower-ingest)),
 sends commands and live-driving setpoints and serves chunk transfer
 ([Mower commands](#mower-commands)): `POST /api/devices/<name>/commands` with
 `{"cmd":"manual_start"}` reaches the simulated mower and its ack comes
-back in the command's state. An `ota` needs `<version>.bin` in
-`dev/firmware/autopilot/`, a path
+back in the command's state. An `ota` needs an uploaded version, a path
 a row in the `paths` table (`transfer.StorePath`). `devsim send` and the tests
 ([Tests and checks](#tests-and-checks)) play the server's part without it.
 
@@ -1832,7 +1868,7 @@ certificate), so testing with it means a production deploy.
 To try MQTT like a device, use any MQTT client on `127.0.0.1:11883` as
 `test-device` with the `TEST_DEVICE_PASSWORD` from `.env`
 (`test-device-dev`), publishing to `mower/<name>/fw/req` (needs
-`FIRMWARE_DIR`), watching the server's commands on `mower/<name>/cmd`, or watching `mower/status/server`.
+an uploaded version), watching the server's commands on `mower/<name>/cmd`, or watching `mower/status/server`.
 
 Local ports (chosen so they don't clash with a Postgres or Mosquitto
 installed on the PC):
@@ -1959,7 +1995,7 @@ minute. CI runs it in the job **integration**.
 allow-list (`internal/app`).
 
 The integration tests (`internal/integration/`: `harness_test.go`, then
-`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`, `devsim_drive_test.go`, `browser_test.go`) start the real
+`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `firmware_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`, `devsim_drive_test.go`, `browser_test.go`) start the real
 server on a random port; each test creates a fresh migrated database, and uses
 its own MQTT topic prefix, so they run in parallel (`t.Parallel()`; all but the
 caster-settings test, which swaps the default logger to read the log). They cover the WebSocket
@@ -2002,6 +2038,10 @@ checks the answers and the errors: a wrong mode, the direct link in control,
 paths and updates that fail, older firmware, and what the API refuses.
 `devsim_drive_test.go` measures how fast the mower stops ([Live driving](#live-driving)),
 and lets two browsers drive.
+`firmware_test.go` covers the versions: who can upload, every kind of file that is
+refused, an upload that breaks off, uploads at the same time, the versions that
+stay, and an update of the simulated mower to an uploaded version. The unit test
+of the signature uses an image that `espsecure` signed.
 
 **Queries** are plain SQL strings checked at run time by the integration tests,
 so after changing one, run them.
@@ -2045,8 +2085,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 - Listens on **`0.0.0.0:8080`** (HTTP; TLS is Caddy's job). Publish no port;
   Caddy reaches it over the Docker network.
 - Runs as uid **65532** (distroless `nonroot`), no shell. Needs no volumes
-  unless `FIRMWARE_DIR` (see [Firmware over MQTT](#firmware-over-mqtt)) or
-  `DIRECT_CERT_DIR` is set. Mount both read-only. This uid must be able to read the files.
+  unless `DIRECT_CERT_DIR` or `DEVICE_CA_DIR` is set. Mount `DIRECT_CERT_DIR` read-only. This uid must be able to read the files.
   `DEVICE_CA_DIR` must be a folder that this uid owns, with mode `0700`.
 - `HEALTHCHECK` built in (`/app/rmx-server healthcheck` → `GET /health`).
 - Stops cleanly on SIGTERM (closes WebSockets, publishes MQTT `offline`).
@@ -2072,7 +2111,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `MQTT_TOPIC_PREFIX` | no | `mower` | |
 | `DB_MAX_CONNECTIONS` | no | `5` | |
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
-| `FIRMWARE_DIR` | no | `/firmware` | firmware images in the subdirectory `autopilot/` (`<version>.bin`). Unset: no firmware is served. See [Firmware over MQTT](#firmware-over-mqtt) |
+| `FIRMWARE_KEY_SHA256` | no | 64 hex characters | the fingerprint of the key that signs the firmware, not a secret. Unset: the app takes no new firmware. See [Firmware versions](#firmware-versions). The older `FIRMWARE_DIR` is ignored |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
 | `DEVICE_CA_DIR` | no | `/device-ca` | the signing key of the mower certificates, the signing certificate and the revocation list. The app makes the files. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
 | `DEVICE_ROOT_CERT` | with `DEVICE_CA_DIR` | `/device-root/root.pem` | the public root certificate that must sign the key of the app |
@@ -2093,9 +2132,10 @@ needs no `basic_auth` in front of it:
 | `/` and every path not listed below | public | the client (static files, `index.html` fallback); it shows the login form |
 | `/api/auth/login`, `/api/auth/logout` | public | login, logout |
 | `/api/mower-codes`, `/api/mower-codes/collect` | public | a mower without certificates asks for a code and collects |
+| `/api/firmware/upload` | upload token | a script uploads a firmware version |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
-| `/api/devices…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
+| `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
 | other `/api/…` | public | 404 |
 | `/ws` | session | WebSocket (Caddy proxies upgrades by default) |
 

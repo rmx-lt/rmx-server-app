@@ -5,6 +5,7 @@ package config
 
 import (
 	"bufio"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,10 +32,10 @@ type Config struct {
 	// StaticDir is STATIC_DIR: built client files to serve at /. Empty
 	// in local development, where the Bun dev server serves the client instead.
 	StaticDir string
-	// FirmwareDir is FIRMWARE_DIR: the firmware images served to the boards
-	// over MQTT, in the subdirectory "autopilot". Empty means
-	// no firmware is served.
-	FirmwareDir string
+	// FirmwareKey is FIRMWARE_KEY_SHA256: the SHA-256 of the public key that
+	// firmware images are signed with, as 64 hex characters. Not a secret. Nil
+	// means the app takes no new firmware.
+	FirmwareKey *[32]byte
 	// DirectCertDir is DIRECT_CERT_DIR: the certificates of the mowers' direct
 	// links, as <mower>/fullchain.pem and <mower>/privkey.pem. Empty means the
 	// app brings the mowers no new certificates.
@@ -149,13 +150,19 @@ func FromLookup(lookup func(string) (string, bool)) (*Config, error) {
 			TopicPrefix: "mower",
 		},
 		StaticDir:      get("STATIC_DIR"),
-		FirmwareDir:    strings.TrimSpace(get("FIRMWARE_DIR")),
 		DirectCertDir:  strings.TrimSpace(get("DIRECT_CERT_DIR")),
 		DeviceCADir:    strings.TrimSpace(get("DEVICE_CA_DIR")),
 		DeviceRootCert: strings.TrimSpace(get("DEVICE_ROOT_CERT")),
 	}
 	if c.DeviceCADir != "" && c.DeviceRootCert == "" {
 		errs = append(errs, errors.New("DEVICE_ROOT_CERT is not set (DEVICE_CA_DIR needs it)"))
+	}
+	if v := strings.TrimSpace(get("FIRMWARE_KEY_SHA256")); v != "" {
+		if b, err := hex.DecodeString(v); err != nil || len(b) != 32 {
+			errs = append(errs, errors.New("FIRMWARE_KEY_SHA256 must be 64 hex characters"))
+		} else {
+			c.FirmwareKey = (*[32]byte)(b)
+		}
 	}
 	if v := get("BIND_ADDR"); v != "" {
 		if _, err := netip.ParseAddrPort(strings.TrimSpace(v)); err != nil {

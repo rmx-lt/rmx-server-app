@@ -37,9 +37,7 @@ foreach ($line in Get-Content .env) {
 }
 $devUser = if ($dotenv.DEV_USER) { $dotenv.DEV_USER.ToLower() } else { 'dev' }
 if (-not $SimName) { $SimName = if ($dotenv.DEVSIM_NAME) { $dotenv.DEVSIM_NAME } else { 'mower-sim' } }
-# Firmware (autopilot/ below) the server serves to the simulated mower.
-if (-not $dotenv.FIRMWARE_DIR -and -not $env:FIRMWARE_DIR) { $env:FIRMWARE_DIR = 'dev/firmware' }
-New-Item -ItemType Directory -Force -Path dev/firmware/autopilot, .dev | Out-Null
+New-Item -ItemType Directory -Force -Path .dev | Out-Null
 
 # --- ports --------------------------------------------------------------------
 # A leftover server or web dev server on these ports would answer instead of
@@ -94,6 +92,13 @@ if (-not ($caVars | Where-Object { $dotenv[$_] -or [Environment]::GetEnvironment
     $env:DEVICE_CA_DIR = '.dev/ca/device-ca'
     $env:DEVICE_ROOT_CERT = '.dev/ca/root.pem'
     $env:DIRECT_CERT_DIR = '.dev/ca/direct-certs'
+}
+
+# Signed test images to upload in the app, and the fingerprint of their key.
+if (-not $dotenv.FIRMWARE_KEY_SHA256 -and -not $env:FIRMWARE_KEY_SHA256) {
+    $env:FIRMWARE_KEY_SHA256 = & $sim firmware -dir .dev/firmware 1.1.0 1.2.0
+    if ($LASTEXITCODE -ne 0) { throw 'devsim firmware failed' }
+    Say 'firmware images to upload: .dev/firmware/1.1.0.bin and 1.2.0.bin'
 }
 
 # Dev login with password 123. The CLI refuses passwords under 12 characters

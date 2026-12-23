@@ -12,8 +12,8 @@
 //   - Logout deletes the row, so the cookie is worthless from then on, even if
 //     someone copied it. "Log out everywhere" deletes all of a user's rows.
 //
-// Files: service.go (this), store.go (all SQL; owns the users and sessions
-// tables), http.go (routes, session middleware, Origin check), and the
+// Files: service.go (this), store.go (all SQL; owns the users, sessions
+// and upload_tokens tables), http.go (routes, session middleware, Origin check), and the
 // password and token helpers.
 //
 // Why sessions in a cookie, and not basic auth or a token in JavaScript:
@@ -311,6 +311,29 @@ func DeleteUser(ctx context.Context, pool *db.Pool, username string) error {
 	err := deleteUser(ctx, pool, username)
 	if errors.Is(err, errNoUser) {
 		return fmt.Errorf("no user %s", username)
+	}
+	return err
+}
+
+// ---- Upload tokens -----------------------------------------------------------
+
+// CreateUploadToken makes a token that can only upload firmware. It replaces
+// an older token of that name. Only its hash is stored.
+func CreateUploadToken(ctx context.Context, pool *db.Pool, name string) (SessionToken, error) {
+	name = NormalizeUsername(name)
+	if err := CheckUsername(name); err != nil {
+		return "", err
+	}
+	token := NewToken()
+	return token, saveUploadToken(ctx, pool, name, token.Hash())
+}
+
+// DeleteUploadToken ends a token.
+func DeleteUploadToken(ctx context.Context, pool *db.Pool, name string) error {
+	name = NormalizeUsername(name)
+	found, err := deleteUploadToken(ctx, pool, name)
+	if err == nil && !found {
+		return fmt.Errorf("no upload token %s", name)
 	}
 	return err
 }

@@ -98,6 +98,8 @@ type downloader struct {
 	publish func(payload []byte) // on <set>/req
 	timeout time.Duration
 	prefix  string // request id prefix, unique per boot
+	// delay is the wait before the next chunk; nil for none.
+	delay func() time.Duration
 
 	active  bool
 	paused  bool
@@ -107,8 +109,10 @@ type downloader struct {
 	sentAt  time.Time
 	retries int
 	seq     int
-	first   *frame
-	buf     []byte
+	// nextAt is when to ask for the next chunk, after a delay; else zero.
+	nextAt time.Time
+	first  *frame
+	buf    []byte
 
 	// progress gets 0..100; done gets the file and the hash the chunks carried,
 	// or the error. Called once per download.
@@ -123,13 +127,14 @@ func newDownloader(publish func([]byte)) *downloader {
 }
 
 func (d *downloader) start(now time.Time, file string, progress func(int), done func([]byte, [32]byte, *dlError)) {
-	*d = downloader{publish: d.publish, timeout: d.timeout, prefix: d.prefix, seq: d.seq, active: true,
+	*d = downloader{publish: d.publish, timeout: d.timeout, prefix: d.prefix, delay: d.delay, seq: d.seq, active: true,
 		file: file, progress: progress, done: done}
 	d.request(now)
 }
 
 func (d *downloader) request(now time.Time) {
 	d.seq++
+	d.nextAt = time.Time{}
 	d.rid = fmt.Sprintf("%s-%d", d.prefix, d.seq)
 	d.sentAt = now
 	req, _ := json.Marshal(map[string]any{"request_id": d.rid, "file": d.file, "chunk": d.next})
@@ -159,6 +164,10 @@ func (d *downloader) fail(kind, msg string) {
 
 // tick resends a request that got no answer within the timeout.
 func (d *downloader) tick(now time.Time) {
+	if d.active && !d.paused && !d.nextAt.IsZero() && !now.Before(d.nextAt) {
+		d.request(now)
+		return
+	}
 	if !d.active || d.paused || d.rid == "" || now.Sub(d.sentAt) < d.timeout {
 		return
 	}
@@ -222,7 +231,9 @@ func (d *downloader) onChunk(payload []byte, now time.Time) {
 		d.done(d.buf, f.sha, nil)
 		return
 	}
-	if !d.paused {
+	if d.delay != nil && d.delay() > 0 {
+		d.nextAt = now.Add(d.delay())
+	} else if !d.paused {
 		d.request(now)
 	}
 }
