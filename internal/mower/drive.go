@@ -150,7 +150,7 @@ func (d *driving) setpoint(device core.DeviceID, socket *core.Socket, req api.Re
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.devs[device]
-	if st == nil || st.socket == nil || st.socket != socket || st.late(req.At, now) {
+	if st == nil || st.socket == nil || st.socket != socket || socket.Ended() || st.late(req.At, now) {
 		return Setpoint{}, false
 	}
 	st.seq++

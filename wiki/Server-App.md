@@ -790,9 +790,14 @@ The database can stand still for a second. The driving does not wait for it:
   a command before it whose receipt the broker does not send.
 - A stop over HTTP still waits for the check of the session, which needs a free connection to
   the database (`DB_MAX_CONNECTIONS`). The app stops over its open socket, which has no such check.
+- A logout ends the setpoints and the waiting requests of the session at once. The deletion of the
+  session waits. "Log out everywhere" must read the session first, to know the user. A command
+  that the server handles at that moment, and a stop, still go out.
+- When the mower did the `manual_start` of another person, the setpoints of the first person
+  end with the arrival of the ack. The ack does not wait for the messages before it.
 
 `internal/integration/slow_database_test.go` locks the tables: a stop is on the broker in
-less than 0.1 s.
+less than 0.1 s, and no setpoint comes later than 0.1 s after a logout or a change of driver.
 
 ### Monitor streams
 
@@ -889,7 +894,7 @@ browser                                   rmx-server                       Times
 | Session id | 32 bytes from the OS random generator (64 hex characters) | 256 bits can't be guessed. |
 | Stored as | SHA-256 of the token | A leaked database dump has no working sessions. A fast hash is fine because the token is random (passwords need the slow one). |
 | Timeouts | idle 7 days (sliding), absolute 30 days | Stay logged in on your own phone, but nothing lives forever. `last_seen_at` is written at most once a minute. Timed-out rows are deleted every hour. |
-| Logout | deletes the row, clears the cookie | The cookie is worthless afterwards, even if someone copied it. "Log out everywhere" and `set-password` delete all rows of the user. Open WebSockets re-check their session with every ping (30 s) and are closed with code 4001. |
+| Logout | deletes the row, clears the cookie | The cookie is worthless afterwards, even if someone copied it. "Log out everywhere" and `set-password` delete all rows of the user. The server closes the open WebSockets of the session (code 4001) at once at a logout, at "Log out everywhere" and at a new login with the old cookie, before it asks the database to delete the row. An expired session and `set-password` end them within 30 s: an open WebSocket re-checks its session with every ping. |
 | New session id at every login | yes | Prevents session fixation. |
 | `HttpOnly` | yes | Scripts can't read the cookie. |
 | `Secure` | yes | HTTPS only. (Browsers treat `http://localhost` as secure, so local development works.) |

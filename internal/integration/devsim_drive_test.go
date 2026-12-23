@@ -126,6 +126,7 @@ type browser struct {
 	answers map[string]api.RpcResult
 	refused int // setpoints
 	closed  bool
+	code    websocket.StatusCode // of the close
 }
 
 func openBrowser(t *testing.T, app *testApp, name string) *browser {
@@ -140,7 +141,7 @@ func openBrowser(t *testing.T, app *testApp, name string) *browser {
 			var m api.ServerMessage
 			b.mu.Lock()
 			if err != nil {
-				b.closed = true
+				b.closed, b.code = true, websocket.CloseStatus(err)
 				b.mu.Unlock()
 				return
 			}

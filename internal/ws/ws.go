@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -92,6 +91,9 @@ type Server struct {
 	// sockets counts the open WebSockets: they are hijacked, so
 	// http.Server.Shutdown does not wait for them.
 	sockets sync.WaitGroup
+	// open has a func for each open socket that ends it if its user matches.
+	openMu sync.Mutex
+	open   map[*core.Socket]func(match func(core.CurrentUser) bool)
 	// pingInterval and pongTimeout are the constants; tests shorten them.
 	pingInterval, pongTimeout time.Duration
 }
@@ -102,6 +104,7 @@ func New(ctx context.Context, sessionValid SessionCheck) *Server {
 	s := &Server{
 		ctx: ctx, sessionValid: sessionValid, handlers: map[reflect.Type]handler{},
 		sorters: map[reflect.Type]func(context.Context, any) Lane{}, push: events.New[api.ServerMessage](),
+		open:         map[*core.Socket]func(func(core.CurrentUser) bool){},
 		pingInterval: pingInterval, pongTimeout: pongTimeout,
 	}
 	Handle(s, func(context.Context, core.CurrentUser, api.RequestPing) (any, error) { return api.RpcPong{}, nil })
@@ -127,6 +130,17 @@ func Sort[T any](s *Server, fn func(ctx context.Context, req T) Lane) {
 // Push sends msg to every open socket. It never blocks; a socket too slow to
 // keep up is closed (the client reconnects and loads again).
 func (s *Server) Push(msg api.ServerMessage) { s.push.Publish(msg) }
+
+// EndSessions closes the sockets of every user that match accepts, because their
+// session ended. It does not wait for them: when it returns, their requests count
+// no more, except the ones of the lane Now that arrived already.
+func (s *Server) EndSessions(match func(core.CurrentUser) bool) {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	for _, end := range s.open {
+		end(match)
+	}
+}
 
 // Wait returns when every socket has closed.
 func (s *Server) Wait() { s.sockets.Wait() }
@@ -177,12 +191,30 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 		return ok
 	}
 
-	// closing ends the requests: the answer of the client to a close frame can take a while.
-	var closing atomic.Bool
+	socket := core.SocketFrom(ctx)
 	closeWith := func(code websocket.StatusCode, reason string) {
-		closing.Store(true)
+		socket.End()
 		closeWithin(conn, cancel, code, reason)
 	}
+	// Not over the loop below: that one can wait for a request.
+	s.openMu.Lock()
+	s.open[socket] = func(match func(core.CurrentUser) bool) {
+		if socket.Ended() || !match(user) {
+			return
+		}
+		socket.End()
+		s.sockets.Add(1)
+		go func() {
+			defer s.sockets.Done()
+			closeWith(StatusSessionEnded, "session ended")
+		}()
+	}
+	s.openMu.Unlock()
+	defer func() {
+		s.openMu.Lock()
+		defer s.openMu.Unlock()
+		delete(s.open, socket)
+	}()
 
 	// A reader goroutine, so pings can be answered and a close noticed while a
 	// request runs. It never waits for a request.
@@ -198,7 +230,7 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 				slog.Debug("websocket read ended", "error", err)
 				return
 			}
-			if kind != websocket.MessageText || closing.Load() {
+			if kind != websocket.MessageText || socket.Ended() {
 				continue // binary frames are ignored
 			}
 			r := request{ctx: core.Arrive(ctx)}
@@ -244,7 +276,7 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 		for {
 			select {
 			case r := <-newest:
-				if !closing.Load() {
+				if !socket.Ended() {
 					serve(r)
 				}
 			case <-ctx.Done():
@@ -259,7 +291,13 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 		select {
 		case r, ok := <-queue:
 			// Closed when the reader ended, after the requests that it read.
-			if !ok || !serve(r) {
+			if !ok {
+				return
+			}
+			if socket.Ended() {
+				continue // until the client answered the close frame
+			}
+			if !serve(r) && !socket.Ended() {
 				return
 			}
 
@@ -268,7 +306,7 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 				closeWith(websocket.StatusTryAgainLater, "too slow, reconnect")
 				return
 			}
-			if !send(msg) {
+			if !socket.Ended() && !send(msg) && !socket.Ended() {
 				return
 			}
 

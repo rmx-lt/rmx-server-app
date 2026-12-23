@@ -54,6 +54,7 @@ func Register(c *mqtt.Client, svc *Service) {
 		"log", "crash/info", "crash/chunk", "crash/res"} {
 		c.HandleOrdered(suffix, svc.HandleMessage)
 	}
+	c.OnArrival("cmd/ack", svc.ackArrived)
 }
 
 // ---- State ----------------------------------------------------------------------------

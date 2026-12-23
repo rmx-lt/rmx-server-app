@@ -27,6 +27,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -93,6 +94,7 @@ type CurrentUser = core.CurrentUser
 // Service does login, session lookup and logout.
 type Service struct {
 	pool *db.Pool
+	end  func(match func(core.CurrentUser) bool) // see OnSessionEnd
 
 	mu         sync.Mutex // protects the limiters
 	byUsername *ratelimit.Backoff
@@ -224,12 +226,28 @@ func (s *Service) SessionValid(ctx context.Context, user CurrentUser) bool {
 
 // Logout ends one session.
 func (s *Service) Logout(ctx context.Context, sessionHash []byte) error {
+	defer s.endSockets(func(u core.CurrentUser) bool { return bytes.Equal(u.SessionHash, sessionHash) })()
 	return deleteSession(ctx, s.pool, sessionHash)
 }
 
 // LogoutEverywhere ends every session of the user (all browsers and devices).
 func (s *Service) LogoutEverywhere(ctx context.Context, userID core.UserID) (int64, error) {
+	defer s.endSockets(func(u core.CurrentUser) bool { return u.UserID == userID })()
 	return deleteUserSessions(ctx, s.pool, userID)
+}
+
+// OnSessionEnd lets end close the open sockets of the sessions that match, at
+// every logout. end must not wait for anything. Call it before serving.
+func (s *Service) OnSessionEnd(end func(match func(core.CurrentUser) bool)) { s.end = end }
+
+// endSockets ends the matching sockets now, before the database is asked, and
+// again with the func it returns: one can open while the session still exists.
+func (s *Service) endSockets(match func(core.CurrentUser) bool) (again func()) {
+	if s.end == nil {
+		return func() {}
+	}
+	s.end(match)
+	return func() { s.end(match) }
 }
 
 // DeleteExpired deletes sessions past either timeout. They are already

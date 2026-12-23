@@ -65,6 +65,7 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	defer pool.Close()
 	authSvc := auth.New(pool)
 	sockets := ws.New(ctx, authSvc.SessionValid)
+	authSvc.OnSessionEnd(sockets.EndSessions)
 	mowerSvc := mower.New(pool, sockets)
 	mower.RegisterWS(sockets, mowerSvc)
 	files := transfer.New(pool, cfg.FirmwareKey, mowerSvc.FirmwareInUse)

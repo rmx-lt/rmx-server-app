@@ -266,6 +266,8 @@ type pending struct {
 	// hook is told about every ack that changes the command, and with a
 	// synthetic ack ("failed" and a server error code) when the command is lost.
 	hook func(a Ack)
+	// take makes who sent the command the driver (changeDriver).
+	take func(command string)
 }
 
 // change is a step of a command, false when it does not apply.
@@ -283,6 +285,7 @@ type outgoing struct {
 	by        *string
 	persist   bool
 	hook      func(a Ack)
+	take      func(command string)
 }
 
 func newID(prefix string) string {
@@ -440,7 +443,7 @@ func (s *Service) prepare(ctx context.Context, o outgoing) (*pending, api.Comman
 	}
 	return &pending{
 			id: id, device: o.device, cmd: o.cmd, payload: payload, arrival: core.Arrival(core.Arrive(ctx)),
-			sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook,
+			sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook, take: o.take,
 		}, api.Command{
 			ID: id, Device: string(o.device), Cmd: o.cmd, Params: o.storedParams(),
 			State: api.CommandSent, Attempts: 1, RequestedBy: o.by, CreatedAt: now, UpdatedAt: now,
@@ -606,12 +609,31 @@ func (s *Service) finishLost(ctx context.Context, p *pending, now time.Time) {
 
 // ---- Acks arriving ------------------------------------------------------------------------
 
+// ackArrived looks at an ack at once: ingestAck can still wait behind messages
+// that wait for the database.
+func (s *Service) ackArrived(device core.DeviceID, payload []byte) {
+	if a, err := ParseAck(payload); err == nil {
+		s.changeDriver(device, a)
+	}
+}
+
+// changeDriver gives the setpoints to who sent the command, once, when the mower did it.
+func (s *Service) changeDriver(device core.DeviceID, a Ack) {
+	s.cmds.mu.Lock()
+	defer s.cmds.mu.Unlock()
+	if p := s.cmds.open[a.ID]; p != nil && p.device == device && p.take != nil && a.State == "done" {
+		p.take(a.ID)
+		p.take = nil
+	}
+}
+
 func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, payload []byte) error {
 	a, err := ParseAck(payload)
 	if err != nil {
 		return bad(err)
 	}
 	now := s.now()
+	s.changeDriver(device, a)
 
 	var p *pending
 	s.cmds.mu.Lock()
@@ -1025,11 +1047,7 @@ func (s *Service) sendCommand(ctx context.Context, user core.CurrentUser, device
 	// Recording that a script starts leaves the setpoints with the screen that drives.
 	socket := core.SocketFrom(ctx)
 	if req.Cmd == "manual_start" || (req.Cmd == "record_start" && socket != nil) {
-		o.hook = func(a Ack) {
-			if a.State == "done" {
-				s.drv.take(id, socket, a.ID, arrival)
-			}
-		}
+		o.take = func(command string) { s.drv.take(id, socket, command, arrival) }
 	}
 	c, err = s.dispatch(ctx, o)
 	return c, nil, err
