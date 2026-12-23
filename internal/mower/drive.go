@@ -40,6 +40,11 @@ type driver struct {
 	// is gone, because the mower stays in its mode. Empty after a stop.
 	command string
 	seq     int64 // of this mower: it grows by one per setpoint (§9)
+	// stopped is the arrival of the last stop: no start from before it counts.
+	stopped int64
+	// wire is held while a setpoint, a start or a stop goes to the broker, so
+	// that nothing that moves the mower goes out after a stop. It has room for one.
+	wire chan struct{}
 
 	// base is the smallest difference between our clock and the browser's.
 	base   time.Duration
@@ -56,26 +61,60 @@ func (d *driving) init() { d.devs = map[core.DeviceID]*driver{} }
 func (d *driving) of(device core.DeviceID) *driver {
 	st := d.devs[device]
 	if st == nil {
-		st = &driver{}
+		st = &driver{wire: make(chan struct{}, 1)}
 		d.devs[device] = st
 	}
 	return st
 }
 
-// take makes socket the driver, from the command that the mower did.
-func (d *driving) take(device core.DeviceID, socket *core.Socket, command string) {
+// take makes socket the driver, from the command that the mower did. A stop
+// that arrived after the command wins.
+func (d *driving) take(device core.DeviceID, socket *core.Socket, command string, arrival int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.of(device)
+	if arrival < st.stopped {
+		return
+	}
 	st.socket, st.command, st.base, st.lastAt = socket, command, 0, time.Time{}
 }
 
-// stop ends the driving at once, before the mower knows: no more setpoints.
-func (d *driving) stop(device core.DeviceID) {
+// stop ends the driving at once, before the mower knows: no more setpoints, and
+// no command from before it that starts something.
+func (d *driving) stop(device core.DeviceID, arrival int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.of(device)
-	st.socket, st.command = nil, ""
+	if arrival <= st.stopped {
+		return // known already, and somebody can have started again since
+	}
+	st.socket, st.command, st.stopped = nil, "", arrival
+}
+
+// stoppedAfter reports whether a stop came after a request.
+func (d *driving) stoppedAfter(device core.DeviceID, arrival int64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return arrival < d.of(device).stopped
+}
+
+// lockWire holds the way of device to the broker until the caller calls the
+// func. A stop goes on after orderWait: what holds the way is with the broker by
+// then, or waits for a connection that is gone.
+func (d *driving) lockWire(device core.DeviceID, stop bool) (unlock func()) {
+	d.mu.Lock()
+	wire := d.of(device).wire
+	d.mu.Unlock()
+	var enough <-chan time.Time
+	if stop {
+		enough = time.After(orderWait)
+	}
+	select {
+	case wire <- struct{}{}:
+		return func() { <-wire }
+	case <-enough:
+		return func() {}
+	}
 }
 
 // release takes the setpoints away from socket; the mower stays in its mode.
@@ -147,6 +186,7 @@ func (s *Service) Drive(ctx context.Context, req api.RequestDrive) error {
 		return apperr.Internal(errors.New("driving is not connected to MQTT"))
 	}
 	socket := core.SocketFrom(ctx)
+	defer s.drv.lockWire(device, false)()
 	sp, ok := s.drv.setpoint(device, socket, req, s.now())
 	if !ok {
 		return nil

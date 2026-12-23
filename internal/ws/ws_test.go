@@ -36,16 +36,21 @@ func TestInvalidRequestKeepsRequestID(t *testing.T) {
 	}
 }
 
+func answerTo(s *Server, body []byte) (api.ResponseEnvelope, bool) {
+	env, failure := ParseRequest(body)
+	res, answered, _ := s.respond(context.Background(), core.CurrentUser{}, env, failure)
+	return res, answered
+}
+
 func TestPingIsAnsweredWithPong(t *testing.T) {
 	s := New(context.Background(), nil)
-	ctx := context.Background()
-	res, answered := s.respond(ctx, core.CurrentUser{}, []byte(`{"request_id":"p1","request":{"op":"ping"}}`))
+	res, answered := answerTo(s, []byte(`{"request_id":"p1","request":{"op":"ping"}}`))
 	ok, isOk := res.Result.V.(api.RpcOk)
 	if !answered || res.RequestID != "p1" || !isOk || ok.Data.V != (api.RpcPong{}) {
 		t.Fatalf("%+v", res)
 	}
 	// The records requests are gone.
-	res, _ = s.respond(ctx, core.CurrentUser{}, []byte(`{"request_id":"l1","request":{"op":"list"}}`))
+	res, _ = answerTo(s, []byte(`{"request_id":"l1","request":{"op":"list"}}`))
 	if e, isErr := res.Result.V.(api.RpcError); !isErr || e.Error.Code != api.CodeBadRequest || res.RequestID != "l1" {
 		t.Fatalf("%+v", res)
 	}
@@ -62,11 +67,11 @@ func TestNoResponseHandler(t *testing.T) {
 		return NoResponse, nil
 	})
 	body := []byte(`{"request_id":"d1","request":{"op":"drive","device":"m1","v":0.5,"w":0,"at":0}}`)
-	if _, answered := s.respond(context.Background(), core.CurrentUser{}, body); answered {
+	if _, answered := answerTo(s, body); answered {
 		t.Fatal("a setpoint was answered")
 	}
 	fail = true
-	res, answered := s.respond(context.Background(), core.CurrentUser{}, body)
+	res, answered := answerTo(s, body)
 	if _, isErr := res.Result.V.(api.RpcError); !answered || !isErr || res.RequestID != "d1" {
 		t.Fatalf("a failing setpoint is answered with an error: %+v", res)
 	}

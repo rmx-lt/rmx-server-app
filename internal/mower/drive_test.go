@@ -39,8 +39,8 @@ func TestEachSetpointIsPublishedOnce(t *testing.T) {
 	if got := r.setpoints("m1"); len(got) != 0 {
 		t.Fatalf("a setpoint of a browser that does not drive: %+v", got)
 	}
-	r.drv.take("m1", core.SocketFrom(one), "c-1")
-	r.drv.take("m2", core.SocketFrom(one), "c-2")
+	r.drv.take("m1", core.SocketFrom(one), "c-1", 1)
+	r.drv.take("m2", core.SocketFrom(one), "c-2", 1)
 	drive(one, "m1", 0.5, 1000)
 	drive(one, "m2", 0.1, 1000) // its own counter
 	r.clock = r.clock.Add(100 * time.Millisecond)
@@ -55,7 +55,7 @@ func TestEachSetpointIsPublishedOnce(t *testing.T) {
 	drive(core.WithSocket(context.Background()), "m1", 1, 0)
 	drive(context.Background(), "m1", 1, 0)
 	// A stop of anybody ends it at once.
-	r.drv.stop("m1")
+	r.drv.stop("m1", 2)
 	drive(one, "m1", 1, 1200)
 	if got := r.setpoints("m1"); len(got) != 2 {
 		t.Fatalf("%+v", got)
@@ -96,7 +96,7 @@ func TestALateSetpointIsDropped(t *testing.T) {
 func TestWithoutTheBrokerTheDrivingEnds(t *testing.T) {
 	r := newRig(t)
 	ctx := core.WithSocket(context.Background())
-	r.drv.take("m1", core.SocketFrom(ctx), "c-1")
+	r.drv.take("m1", core.SocketFrom(ctx), "c-1", 1)
 	r.pub.down = true
 	if e := apperr.From(r.Drive(ctx, api.RequestDrive{Device: "m1", V: 1})); e.Code != api.CodeConflict {
 		t.Fatalf("%+v", e)
@@ -121,6 +121,7 @@ func TestAStopOutdatesOlderCommands(t *testing.T) {
 	send("speed_limit")
 	send("blade")
 	send("blade")
+	r.pub.waitFor(t, CommandTopic, 4) // a stop does not wait for them
 	send("stop")
 	send("manual_start")
 	names := func() []string {
