@@ -1,31 +1,26 @@
 package mower
 
 import (
-	"io"
 	"net/http"
 	"strings"
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
-	"github.com/rmx-lt/rmx-server-app/internal/apperr"
 	"github.com/rmx-lt/rmx-server-app/internal/clientip"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/httpx"
 )
 
 // maxEnrollBody is enough for every body here: a certificate request has at
-// most 2048 characters, a signing certificate about 1000.
+// most 2048 characters.
 const maxEnrollBody = 16 << 10
 
-// enrollRoutes registers the one-time codes and the signing certificate. The
-// two public routes are for a mower that has no certificate yet.
+// enrollRoutes registers the one-time codes. The two public routes are for a mower that has no certificate yet.
 func (s *Service) enrollRoutes(r *httpx.Router) {
 	r.Public().HandleFunc("POST /api/mower-codes", s.handleAskCode)
 	r.Public().HandleFunc("POST /api/mower-codes/collect", s.handleCollect)
 	p := r.Protected()
 	p.HandleFunc("POST /api/mower-codes/lookup", s.handleLookup)
 	p.HandleFunc("POST /api/mower-codes/approve", s.handleApprove)
-	p.HandleFunc("GET /api/device-ca/request", s.handleCARequest)
-	p.HandleFunc("PUT /api/device-ca/certificate", s.handleCACertificate)
 }
 
 // The bodies of the mower (wiki Mower-Protocol §18.3, §18.4). They are not in
@@ -129,40 +124,6 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := core.UserFrom(r.Context())
 	out, err := s.approve(r.Context(), body, user, clientip.Of(r))
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, out)
-}
-
-// handleCARequest sends the request for the signing certificate as a file. It
-// holds only the public key.
-func (s *Service) handleCARequest(w http.ResponseWriter, _ *http.Request) {
-	if s.enroll.ca == nil {
-		httpx.WriteError(w, errNoCA)
-		return
-	}
-	text, err := s.enroll.ca.Request()
-	if err != nil {
-		httpx.WriteError(w, apperr.Internal(err))
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-pem-file")
-	w.Header().Set("Content-Disposition", `attachment; filename="rmx-server-issuing.csr.pem"`)
-	_, _ = w.Write(text)
-}
-
-// handleCACertificate takes the signed certificate as PEM text, not as JSON,
-// so a person can send the file with curl.
-func (s *Service) handleCACertificate(w http.ResponseWriter, r *http.Request) {
-	text, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrollBody))
-	if err != nil {
-		httpx.WriteError(w, apperr.BadRequest("request body could not be read (at most %d KiB)", maxEnrollBody>>10))
-		return
-	}
-	user, _ := core.UserFrom(r.Context())
-	out, err := s.setSigningCertificate(r.Context(), text, user)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

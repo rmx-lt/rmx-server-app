@@ -76,11 +76,3 @@ type MowerNameOption struct {
 	// name ends, null without one. Not null: an approval replaces it.
 	CertUntil *time.Time `json:"cert_until"`
 }
-
-// DeviceCACertificate is the answer to PUT /api/device-ca/certificate: the
-// signing certificate that the server uses now.
-type DeviceCACertificate struct {
-	Subject string `json:"subject"`
-	// Until is when it ends. No login certificate is valid longer.
-	Until time.Time `json:"until"`
-}

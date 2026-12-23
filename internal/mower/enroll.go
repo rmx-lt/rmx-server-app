@@ -380,22 +380,6 @@ func rejected(err error) error {
 	return apperr.Internal(err)
 }
 
-// setSigningCertificate stores the certificate that the root key made for this server.
-func (s *Service) setSigningCertificate(ctx context.Context, text []byte, user core.CurrentUser) (api.DeviceCACertificate, error) {
-	if s.enroll.ca == nil {
-		return api.DeviceCACertificate{}, errNoCA
-	}
-	cert, err := s.enroll.ca.SetCertificate(text)
-	if err != nil {
-		return api.DeviceCACertificate{}, rejected(err)
-	}
-	slog.Info("signing certificate stored", "username", user.Username, "until", cert.NotAfter)
-	if err := s.writeRevocations(ctx); err != nil {
-		return api.DeviceCACertificate{}, apperr.Internal(err)
-	}
-	return api.DeviceCACertificate{Subject: cert.Subject.String(), Until: cert.NotAfter}, nil
-}
-
 // ---- Revocation ------------------------------------------------------------------------------
 
 func (s *Service) writeRevocations(ctx context.Context) error {

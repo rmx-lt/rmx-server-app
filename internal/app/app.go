@@ -75,7 +75,7 @@ func Serve(ctx context.Context, cfg *config.Config, pool *db.Pool, ln net.Listen
 	mowerSvc.SetNTRIP(cfg.NTRIP, cfg.MQTT.Password)
 	mowerSvc.SetDirectCertDir(cfg.DirectCertDir)
 	if cfg.DeviceCADir != "" {
-		ca, err := deviceca.Open(cfg.DeviceCADir, cfg.DeviceRootCert)
+		ca, err := deviceca.Open(cfg.DeviceCADir)
 		if err != nil {
 			// Only new certificates need it; the mowers must keep working.
 			slog.Error("mower certificates can not be signed", "error", err)

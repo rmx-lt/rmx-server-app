@@ -925,38 +925,32 @@ signing key and revocation list". This section has the rest.
 Code: `internal/deviceca/` (key, signature, revocation list) and
 `internal/mower/enroll.go` (codes, approval, revocation).
 
-### Set up the signing key
+### The CA of the server
 
-The root key stays on the PC. The server has its own signing key, and the root
-signs it one time.
+The server is its own CA ([Device-CA](Device-CA)). Nobody signs anything by hand. If
+`DEVICE_CA_DIR` is set, each start makes what is missing in this folder:
 
-1. Set `DEVICE_CA_DIR` and `DEVICE_ROOT_CERT`, then start the server. It makes
-   `issuing.key.pem`. It never replaces a key file that exists.
-2. Log in to the app. Then open `https://app.rmx.lt/api/device-ca/request` in the
-   same browser. It downloads `rmx-server-issuing.csr.pem`. The file has only the public key.
-3. Sign the request with the root key ([Device-CA](Device-CA)). The table below has the rules.
-4. Upload the certificate with
-   `PUT /api/device-ca/certificate`. The body is the PEM text. The request needs the
-   session cookie and the header `Origin: https://app.rmx.lt`.
-5. The answer has `subject` and `until`. From then on, a code can be approved.
+1. `issuing.key.pem`: the signing key. The server never replaces a key file that
+   exists. If it cannot read the key, it writes an error to its log and starts without
+   signing. Everything else works.
+2. `issuing.pem`: the signing certificate, self-signed. The server keeps it while it is usable.
+   If the certificate ended, is damaged or does not fit the key, the server makes a
+   new one and writes the reason to its log.
+3. `crl.pem`: the revocation list, also an empty one. No code can be approved before the list is there.
+   The server writes the list last, and again after each new certificate, because the host
+   copies both files to the broker when the list changes.
 
-| Part | Request of the server | Certificate that the server accepts |
-|---|---|---|
-| Format | PKCS#10, PEM (`CERTIFICATE REQUEST`) | X.509, PEM, one certificate, at most 16 KiB |
-| Subject | `CN=RMX Server Issuing CA`, no other part | the same |
-| Key | ECDSA P-256 | the same key |
-| Signature | ECDSA with SHA-256 | from the root in `DEVICE_ROOT_CERT` |
-| Extensions | none | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` |
-| Dates | none | valid now |
+| Part of `issuing.pem` | Value |
+|---|---|
+| Subject | `CN=RMX Server Issuing CA` |
+| Key, signature | ECDSA P-256, SHA-256, signed by its own key |
+| Extensions | `basicConstraints` `CA:TRUE, pathlen:0`; `keyUsage` with `keyCertSign` and `cRLSign`; a `subjectKeyIdentifier` from the key |
+| Dates | valid for 20 years |
 
-A new certificate for the same key can replace the old one at any time. It needs
-the same `subjectKeyIdentifier`, because the login certificates name it. OpenSSL makes
-the same one with `subjectKeyIdentifier=hash`.
-
-If a file in the folder is not usable, the server writes an error to its log and
-starts without signing. Everything else works. If the key is lost, the server makes
-a new key and needs a new certificate. The broker then refuses every login
-certificate from the old key.
+The subject and the `subjectKeyIdentifier` depend only on the key. So the login
+certificates of the mowers and the revocation list stay valid with a new signing
+certificate. If the key is lost, the server makes a new key, and the broker then refuses
+every login certificate from the old key.
 
 ### The page for the code
 
@@ -1749,8 +1743,8 @@ renames the login). The script:
 - makes signed test images in `.dev/firmware/` (`1.1.0.bin`, `1.2.0.bin`) with
   `devsim firmware`, and sets `FIRMWARE_KEY_SHA256` to the fingerprint of the test key, when it is
   not set;
-- makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`,
-  `DEVICE_ROOT_CERT` and `DIRECT_CERT_DIR` to them, when none of the three is set.
+- makes test certificates in `.dev/ca/` with `devsim ca` and sets `DEVICE_CA_DIR`
+  and `DIRECT_CERT_DIR`, when neither of the two is set.
 
 
 **Simulated mower** (`cmd/devsim`). One device on the local broker, written from
@@ -1880,9 +1874,9 @@ a new mower. The local broker has no TLS, so the login to the broker still uses
 `devsim firmware 1.3.0 1.4.0` makes more signed test images in `.dev/firmware/`, in the
 format of the real ones. Upload them in the app. `-size` sets their size.
 
-`devsim ca` makes the files that the server needs: a test root, the signing key with
-its certificate, and the link certificates of `mower-test-1` and `mower-test-2`
-(`-names` changes them). Do not use the name of a real mower here. The app brings a
+`devsim ca` makes what the server needs: the link certificates of `mower-test-1` and
+`mower-test-2` (`-names` changes them) from a test root, and an empty folder where the
+server makes [its own CA](#the-ca-of-the-server). Do not use the name of a real mower here. The app brings a
 newer link certificate to the mower, and a test certificate breaks its direct link.
 
 The server stores what the mower reports ([Mower ingest](#mower-ingest)),
@@ -2019,7 +2013,7 @@ database, the broker and `devsim enroll`, so it needs Go and the compose stack. 
 makes its own database, topic prefix and test certificates. It does a first setup, a new
 setup after the certificates ended, and a setup with the keyboard only. It also
 tests wrong, used and old codes, a name without a link certificate, a server
-without a signing certificate, and too many wrong codes. It takes about one
+without a CA, and too many wrong codes. It takes about one
 minute. CI runs it in the job **integration**.
 
 `bun run e2e:update` tests [the update page](#the-update-page) the same way, with the
@@ -2150,8 +2144,7 @@ This is the contract the VPS side (repo `rmx-server-infra`) can rely on.
 | `STATIC_DIR` | no | `/app/static` | already set in the image |
 | `FIRMWARE_KEY_SHA256` | no | 64 hex characters | the fingerprint of the key that signs the firmware, not a secret. Unset: the app takes no new firmware. See [Firmware versions](#firmware-versions). The older `FIRMWARE_DIR` is ignored |
 | `DIRECT_CERT_DIR` | no | `/certs` | certificates of the direct links: `<mower>/fullchain.pem` and `<mower>/privkey.pem`. Unset: the endpoint answers 404. Mount the directory, not the single files, so that replaced files appear. A link that leaves the directory is refused. See [The certificate of the direct link](#the-certificate-of-the-direct-link) |
-| `DEVICE_CA_DIR` | no | `/device-ca` | the signing key of the mower certificates, the signing certificate and the revocation list. The app makes the files. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
-| `DEVICE_ROOT_CERT` | with `DEVICE_CA_DIR` | `/device-root/root.pem` | the public root certificate that must sign the key of the app |
+| `DEVICE_CA_DIR` | no | `/device-ca` | the CA of the mower certificates: its key, its certificate and the revocation list. The app makes the files, the folder must exist. Unset: the app signs nothing. See [Certificates by one-time code](#certificates-by-one-time-code) |
 | `NTRIP_HOST`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD` | no | (secret, server-side `.env`) | the caster the server tells the mowers to use; all four or none. The password is never logged or returned. `NTRIP_PORT` defaults to `2101`. See [Mower commands](#mower-commands) |
 
 **Database:** TimescaleDB on Postgres 17 (`timescale/timescaledb:2.30.2-pg17`
@@ -2172,7 +2165,7 @@ needs no `basic_auth` in front of it:
 | `/api/firmware/upload` | upload token | a script uploads a firmware version |
 | `/health` | public | `{"status":"ok","db":true,"mqtt":true,"version":"0.1.0"}`, 200 or 503 |
 | `/api/auth/me`, `/api/auth/logout-all`, `/api/maps…`, `/api/settings…` | session | REST |
-| `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve`, `/api/device-ca/…` | session | REST |
+| `/api/devices…`, `/api/firmware…`, `/api/ntrip`, `/api/mower-codes/lookup`, `/api/mower-codes/approve` | session | REST |
 | other `/api/…` | public | 404 |
 | `/ws` | session | WebSocket (Caddy proxies upgrades by default) |
 
