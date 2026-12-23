@@ -16,7 +16,7 @@ import (
 
 // All SQL of the mower domain, which owns the devices,
 // catalogue_parts, catalogues, device_events, metric_latest, telemetry,
-// commands, ntrip_sent, mower_certs, mower_codes, mower_logs and crash_reports tables. Each function runs on q: the pool, or a transaction from db.InTx.
+// commands, ntrip_sent, mower_certs, mower_codes, mower_logs, crash_reports and mower_geometry tables. Each function runs on q: the pool, or a transaction from db.InTx.
 
 var errNoDevice = errors.New("no such device")
 
@@ -641,4 +641,50 @@ func reportData(ctx context.Context, q db.DBTX, device core.DeviceID, sha string
 		return nil, errNoReport
 	}
 	return data, err
+}
+
+// ---- Geometry (geometry.go) ----------------------------------------------------------------
+
+var errNoGeometry = errors.New("no geometry of this mower")
+
+func getGeometry(ctx context.Context, q db.DBTX, device core.DeviceID) (api.DeviceGeometry, error) {
+	var g api.DeviceGeometry
+	var doc []byte
+	err := q.QueryRow(ctx,
+		`SELECT source, doc, firmware, updated_at, edited_by FROM mower_geometry WHERE device = $1`, string(device)).
+		Scan(&g.Source, &doc, &g.Firmware, &g.UpdatedAt, &g.EditedBy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return g, errNoGeometry
+	}
+	if err != nil {
+		return g, err
+	}
+	return g, json.Unmarshal(doc, &g.Geometry)
+}
+
+func saveMowerGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, firmware string, at time.Time) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO mower_geometry (device, source, doc, firmware, updated_at) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (device) DO UPDATE SET source = EXCLUDED.source, doc = EXCLUDED.doc, firmware = EXCLUDED.firmware,
+		   updated_at = EXCLUDED.updated_at, edited_by = NULL`,
+		string(device), fromMower, geometryDoc(g), firmware, at)
+	return err
+}
+
+// saveDefaultGeometry gives a mower the default values. Values that it has
+// already stay: edited ones, and its own from another firmware.
+func saveDefaultGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, firmware string, at time.Time) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO mower_geometry (device, source, doc, firmware, updated_at) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (device) DO UPDATE SET firmware = EXCLUDED.firmware`,
+		string(device), fromDefault, geometryDoc(g), firmware, at)
+	return err
+}
+
+// editGeometry replaces default values and reports whether it did.
+func editGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, by string, at time.Time) (bool, error) {
+	tag, err := q.Exec(ctx,
+		`UPDATE mower_geometry SET doc = $2, edited_by = $3, updated_at = $4 WHERE device = $1 AND source = $5`,
+		string(device), geometryDoc(g), by, at, fromDefault)
+	return tag.RowsAffected() == 1, err
 }
