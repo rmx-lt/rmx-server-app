@@ -363,28 +363,42 @@ func (l dbLedger) openIDs(ctx context.Context, device core.DeviceID) ([]string, 
 
 // ---- Corrections --------------------------------------------------------------------------
 
-// ntripFingerprint is the fingerprint of the caster settings
-// device last acknowledged; "" for none.
-func ntripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID) (string, error) {
+// ntripStore keeps what the mowers acknowledged of the caster settings (the ntrip_sent table).
+type ntripStore interface {
+	// fingerprint is that of the settings device last acknowledged; "" for none.
+	fingerprint(ctx context.Context, device core.DeviceID) (string, error)
+	save(ctx context.Context, device core.DeviceID, fp string, at time.Time) error
+	forget(ctx context.Context, device core.DeviceID) error
+	online(ctx context.Context, device core.DeviceID) (bool, error)
+}
+
+type dbNtrip struct{ pool *db.Pool }
+
+func (d dbNtrip) fingerprint(ctx context.Context, device core.DeviceID) (string, error) {
 	var fp string
-	err := q.QueryRow(ctx, `SELECT fingerprint FROM ntrip_sent WHERE device = $1`, string(device)).Scan(&fp)
+	err := d.pool.QueryRow(ctx, `SELECT fingerprint FROM ntrip_sent WHERE device = $1`, string(device)).Scan(&fp)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	return fp, err
 }
 
-func saveNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID, fp string, at time.Time) error {
-	_, err := q.Exec(ctx,
+func (d dbNtrip) save(ctx context.Context, device core.DeviceID, fp string, at time.Time) error {
+	_, err := d.pool.Exec(ctx,
 		`INSERT INTO ntrip_sent (device, fingerprint, sent_at) VALUES ($1, $2, $3)
 		 ON CONFLICT (device) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, sent_at = EXCLUDED.sent_at`,
 		string(device), fp, at)
 	return err
 }
 
-func deleteNtripFingerprint(ctx context.Context, q db.DBTX, device core.DeviceID) error {
-	_, err := q.Exec(ctx, `DELETE FROM ntrip_sent WHERE device = $1`, string(device))
+func (d dbNtrip) forget(ctx context.Context, device core.DeviceID) error {
+	_, err := d.pool.Exec(ctx, `DELETE FROM ntrip_sent WHERE device = $1`, string(device))
 	return err
+}
+
+func (d dbNtrip) online(ctx context.Context, device core.DeviceID) (bool, error) {
+	row, err := getDevice(ctx, d.pool, device)
+	return row.status != nil && *row.status == StatusOnline, err
 }
 
 // ---- Certificates by one-time code (enroll.go) ------------------------------------------

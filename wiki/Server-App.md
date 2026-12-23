@@ -804,7 +804,10 @@ The server decides when to send from the mower's retained state, which arrives
 whenever the mower's link to the server comes up. It sends `ntrip_set` when it
 has no fingerprint of acknowledged settings for the mower, or when the stored one
 differs from the current settings (any field, the password included). At most
-once per 30 s per mower. The state does not say whether the mower still has the
+once per 30 s per mower. After a try that did not succeed (`failed`, no answer,
+or skipped because of the 30 s), the server tries again by itself 30 s after the
+last try, for as long as the mower is online and its settings are different. An
+offline mower gets the settings when it comes back. The state does not say whether the mower still has the
 settings, so the server does not see it when a mower loses them. In that case,
 delete the row of the mower in `ntrip_sent`.
 The fingerprint (table `ntrip_sent`) is stored when the mower acks `done`; it is
