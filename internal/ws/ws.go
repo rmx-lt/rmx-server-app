@@ -10,6 +10,9 @@
 // Domains register their ops with Handle; ping is built in. A handler that
 // returns NoResponse and no error sends no response, for requests that are a
 // stream (live-driving setpoints at 10 Hz).
+//
+// The requests of a socket run one after another. Sort lets a request leave
+// that queue, so that it does not wait for a slow one before it (see Lane).
 package ws
 
 import (
@@ -20,6 +23,7 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,6 +44,9 @@ const (
 	writeTimeout   = 10 * time.Second
 	// closeTimeout is how long to wait for a client to answer our close frame.
 	closeTimeout = 2 * time.Second
+	// maxWaiting is how many requests of a socket may wait. One that sends more
+	// than the server can do is closed.
+	maxWaiting = 64
 
 	// StatusSessionEnded is the close code sent when the session behind the
 	// socket has ended (logout, timeout, password change). The client then
@@ -54,7 +61,25 @@ type SessionCheck func(ctx context.Context, user core.CurrentUser) bool
 // NoResponse is what a handler returns, with a nil error, to send no response.
 var NoResponse = &struct{ noResponse bool }{true}
 
+// Then is what a handler returns to do something after its answer went out.
+type Then struct {
+	Data any
+	Do   func()
+}
+
 type handler func(ctx context.Context, user core.CurrentUser, req any) (any, error)
+
+// Lane is how a request waits for the ones before it on its socket.
+type Lane int
+
+const (
+	// InOrder runs after all earlier ones of this lane. It is the default.
+	InOrder Lane = iota
+	// Newest runs beside the others. While one runs, only the newest one waits.
+	Newest
+	// Now runs at once, also after the socket closed, and drops the waiting Newest one.
+	Now
+)
 
 // Server serves the WebSocket connections.
 type Server struct {
@@ -62,6 +87,7 @@ type Server struct {
 	ctx          context.Context
 	sessionValid SessionCheck
 	handlers     map[reflect.Type]handler
+	sorters      map[reflect.Type]func(ctx context.Context, req any) Lane
 	push         *events.Bus[api.ServerMessage]
 	// sockets counts the open WebSockets: they are hijacked, so
 	// http.Server.Shutdown does not wait for them.
@@ -74,7 +100,8 @@ type Server struct {
 // asked on every keep-alive ping.
 func New(ctx context.Context, sessionValid SessionCheck) *Server {
 	s := &Server{
-		ctx: ctx, sessionValid: sessionValid, handlers: map[reflect.Type]handler{}, push: events.New[api.ServerMessage](),
+		ctx: ctx, sessionValid: sessionValid, handlers: map[reflect.Type]handler{},
+		sorters: map[reflect.Type]func(context.Context, any) Lane{}, push: events.New[api.ServerMessage](),
 		pingInterval: pingInterval, pongTimeout: pongTimeout,
 	}
 	Handle(s, func(context.Context, core.CurrentUser, api.RequestPing) (any, error) { return api.RpcPong{}, nil })
@@ -88,6 +115,13 @@ func Handle[T any](s *Server, fn func(ctx context.Context, user core.CurrentUser
 	s.handlers[reflect.TypeFor[T]()] = func(ctx context.Context, user core.CurrentUser, req any) (any, error) {
 		return fn(ctx, user, req.(T))
 	}
+}
+
+// Sort lets fn choose the lane of each request whose variant is T. fn runs when
+// the request arrives, before any later one is read, so it must not wait for
+// anything. Call it before serving.
+func Sort[T any](s *Server, fn func(ctx context.Context, req T) Lane) {
+	s.sorters[reflect.TypeFor[T]()] = func(ctx context.Context, req any) Lane { return fn(ctx, req.(T)) }
 }
 
 // Push sends msg to every open socket. It never blocks; a socket too slow to
@@ -124,27 +158,6 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 	pushed := s.push.Subscribe()
 	defer pushed.Close()
 
-	// A reader goroutine, so pings can be answered and a close noticed while a request runs.
-	texts := make(chan []byte)
-	readFailed := make(chan error, 1)
-	go func() {
-		for {
-			kind, data, err := conn.Read(ctx)
-			if err != nil {
-				readFailed <- err
-				return
-			}
-			if kind != websocket.MessageText {
-				continue // binary frames are ignored
-			}
-			select {
-			case texts <- data:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
 	send := func(msg api.ServerMessage) bool {
 		body, err := json.Marshal(msg)
 		if err != nil {
@@ -155,20 +168,102 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 		defer wcancel()
 		return conn.Write(wctx, websocket.MessageText, body) == nil
 	}
+	serve := func(r request) bool {
+		response, answer, then := s.respond(r.ctx, user, r.env, r.failure)
+		ok := !answer || send(api.ServerMessage{V: api.MsgResponse{Response: response}})
+		if then != nil {
+			then()
+		}
+		return ok
+	}
+
+	// closing ends the requests: the answer of the client to a close frame can take a while.
+	var closing atomic.Bool
+	closeWith := func(code websocket.StatusCode, reason string) {
+		closing.Store(true)
+		closeWithin(conn, cancel, code, reason)
+	}
+
+	// A reader goroutine, so pings can be answered and a close noticed while a
+	// request runs. It never waits for a request.
+	queue, newest := make(chan request, maxWaiting), make(chan request, 1)
+	running := make(chan struct{}, maxWaiting) // the ones of the lane Now
+	go func() {
+		defer close(queue)
+		for {
+			kind, data, err := conn.Read(ctx)
+			if err != nil {
+				slog.Debug("websocket read ended", "error", err)
+				return
+			}
+			if kind != websocket.MessageText || closing.Load() {
+				continue // binary frames are ignored
+			}
+			r := request{ctx: core.Arrive(ctx)}
+			r.env, r.failure = ParseRequest(data)
+			lane := InOrder
+			if sorter := s.sorters[reflect.TypeOf(r.env.Request.V)]; sorter != nil && r.failure == nil {
+				lane = sorter(r.ctx, r.env.Request.V)
+			}
+			full := false
+			switch lane {
+			case Newest:
+				drop(newest)
+				newest <- r // has room: only this goroutine fills it
+			case Now:
+				drop(newest)
+				select {
+				case running <- struct{}{}:
+					r.ctx = context.WithoutCancel(r.ctx)
+					s.sockets.Add(1)
+					go func() {
+						defer s.sockets.Done()
+						defer func() { <-running }()
+						serve(r)
+					}()
+				default:
+					full = true
+				}
+			default:
+				select {
+				case queue <- r:
+				default:
+					full = true
+				}
+			}
+			if full {
+				closeWith(websocket.StatusTryAgainLater, "too many requests, reconnect")
+				cancel()
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case r := <-newest:
+				if !closing.Load() {
+					serve(r)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
 	ping := time.NewTicker(s.pingInterval)
 	defer ping.Stop()
 	for {
 		select {
-		case text := <-texts:
-			response, answer := s.respond(ctx, user, text)
-			if answer && !send(api.ServerMessage{V: api.MsgResponse{Response: response}}) {
+		case r, ok := <-queue:
+			// Closed when the reader ended, after the requests that it read.
+			if !ok || !serve(r) {
 				return
 			}
 
 		case msg, ok := <-pushed.C:
 			if !ok {
-				closeWithin(conn, cancel, websocket.StatusTryAgainLater, "too slow, reconnect")
+				closeWith(websocket.StatusTryAgainLater, "too slow, reconnect")
 				return
 			}
 			if !send(msg) {
@@ -177,10 +272,10 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 
 		case <-ping.C:
 			if !s.sessionValid(ctx, user) {
-				closeWithin(conn, cancel, StatusSessionEnded, "session ended")
+				closeWith(StatusSessionEnded, "session ended")
 				return
 			}
-			// Not in this loop: the reader gets the pong only when the loop takes its requests.
+			// Not in this loop: a slow client must not hold up its own requests.
 			go func() {
 				pctx, pcancel := context.WithTimeout(ctx, s.pongTimeout)
 				defer pcancel()
@@ -189,32 +284,47 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 				}
 			}()
 
-		case err := <-readFailed:
-			slog.Debug("websocket read ended", "error", err)
-			return
-
 		case <-s.ctx.Done():
-			closeWithin(conn, cancel, websocket.StatusGoingAway, "server shutting down")
+			closeWith(websocket.StatusGoingAway, "server shutting down")
 			return
 		}
 	}
 }
 
-// respond answers one request; the bool is false when the handler chose not to answer.
-func (s *Server) respond(ctx context.Context, user core.CurrentUser, text []byte) (api.ResponseEnvelope, bool) {
-	env, failure := ParseRequest(text)
+// request is one that arrived; failure is the answer to one that cannot be read.
+type request struct {
+	ctx     context.Context
+	env     api.RequestEnvelope
+	failure *api.ResponseEnvelope
+}
+
+// drop empties the slot of the newest request.
+func drop(slot chan request) {
+	select {
+	case <-slot:
+	default:
+	}
+}
+
+// respond answers one request; the bool is false when the handler chose not to
+// answer. The func, if there is one, is for after the answer.
+func (s *Server) respond(ctx context.Context, user core.CurrentUser, env api.RequestEnvelope, failure *api.ResponseEnvelope) (api.ResponseEnvelope, bool, func()) {
 	if failure != nil {
-		return *failure, true
+		return *failure, true, nil
 	}
 	var result api.RpcResult
 	h, ok := s.handlers[reflect.TypeOf(env.Request.V)]
 	if !ok { // a variant added to the union but not handled
 		result.V = api.RpcError{Error: api.ApiError{Code: api.CodeInternal, Message: "request not supported"}}
-		return api.ResponseEnvelope{RequestID: env.RequestID, Result: result}, true
+		return api.ResponseEnvelope{RequestID: env.RequestID, Result: result}, true, nil
 	}
 	data, err := h(ctx, user, env.Request.V)
 	if err == nil && data == any(NoResponse) {
-		return api.ResponseEnvelope{}, false
+		return api.ResponseEnvelope{}, false, nil
+	}
+	var do func()
+	if t, ok := data.(Then); ok {
+		data, do = t.Data, t.Do
 	}
 	if err != nil {
 		e := apperr.From(err)
@@ -223,7 +333,7 @@ func (s *Server) respond(ctx context.Context, user core.CurrentUser, text []byte
 	} else {
 		result.V = api.RpcOk{Data: api.RpcData{V: data}}
 	}
-	return api.ResponseEnvelope{RequestID: env.RequestID, Result: result}, true
+	return api.ResponseEnvelope{RequestID: env.RequestID, Result: result}, true, do
 }
 
 // ParseRequest parses a RequestEnvelope. On failure it returns the error

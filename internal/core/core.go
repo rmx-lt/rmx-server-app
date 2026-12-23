@@ -3,7 +3,10 @@
 // imports nothing internal.
 package core
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+)
 
 // UserID is a row id in the users table.
 type UserID int64
@@ -44,6 +47,27 @@ func WithSocket(ctx context.Context) context.Context {
 func SocketFrom(ctx context.Context) *Socket {
 	s, _ := ctx.Value(socketKey{}).(*Socket)
 	return s
+}
+
+// arrivals counts the requests of all sockets and of HTTP.
+var arrivals atomic.Int64
+
+type arrivalKey struct{}
+
+// Arrive returns ctx with the number of a request that arrived now: a later
+// request has a higher one, whatever each of them waits for. A number that ctx
+// has already stays.
+func Arrive(ctx context.Context) context.Context {
+	if Arrival(ctx) != 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, arrivalKey{}, arrivals.Add(1))
+}
+
+// Arrival is the number that Arrive gave, 0 without one.
+func Arrival(ctx context.Context) int64 {
+	n, _ := ctx.Value(arrivalKey{}).(int64)
+	return n
 }
 
 // DeviceID is a device's id: its MQTT client id and the topic level

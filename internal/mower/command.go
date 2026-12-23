@@ -53,7 +53,14 @@ const (
 	errMowerRestarted = "mower_restarted"
 	errNoAck          = "no_ack"
 	errServerRestart  = "server_restarted"
+	errStopped        = "stopped"
 )
+
+// storeTimeout is how long the entry of a stop may wait for the database.
+const storeTimeout = 10 * time.Second
+
+// stoppedMessage is the answer to a start that a stop overtook.
+const stoppedMessage = "a stop came after this command, so it was not sent"
 
 // Publisher is the part of *mqtt.Client the service publishes with.
 type Publisher interface {
@@ -210,6 +217,16 @@ func markServerRestarted(c api.Command, now time.Time) (api.Command, bool) {
 	return c, true
 }
 
+// markStopped closes a command that did not go out, because a stop came after it.
+func markStopped(c api.Command, now time.Time) (api.Command, bool) {
+	if !isOpen(c) {
+		return c, false
+	}
+	c.State, c.UpdatedAt, c.FinishedAt = api.CommandFailed, now, &now
+	c.Error, c.Message = strp(errStopped), strp(stoppedMessage)
+	return c, true
+}
+
 // ---- The ledger: where commands are kept ----------------------------------------------
 
 // ledger keeps the commands (the commands table). update reads a command,
@@ -240,10 +257,19 @@ type pending struct {
 	failAt time.Time
 	// persist: the command is in the ledger. Monitor keep-alives are not.
 	persist bool
+	// arrival is that of the request for it (core.Arrive).
+	arrival int64
+	// storing: a stop that went out before its entry is in the ledger. later are
+	// the changes since, for the entry. Both under commands.mu.
+	storing bool
+	later   []change
 	// hook is told about every ack that changes the command, and with a
 	// synthetic ack ("failed" and a server error code) when the command is lost.
 	hook func(a Ack)
 }
+
+// change is a step of a command, false when it does not apply.
+type change = func(api.Command) (api.Command, bool)
 
 // outgoing is a command to send.
 type outgoing struct {
@@ -305,49 +331,171 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 	if s.pub == nil {
 		return api.Command{}, apperr.Internal(errors.New("commands are not connected to MQTT"))
 	}
-	now := s.now()
-	id := newID("c-")
-	payload, err := o.wire(id, now)
+	p, cmd, err := s.prepare(ctx, o)
 	if err != nil {
 		return api.Command{}, err
 	}
-	cmd := api.Command{
-		ID: id, Device: string(o.device), Cmd: o.cmd, Params: o.storedParams(),
-		State: api.CommandSent, Attempts: 1, RequestedBy: o.by, CreatedAt: now, UpdatedAt: now,
-	}
 	if o.persist {
+		if s.overtaken(p) {
+			return api.Command{}, apperr.Conflict(stoppedMessage)
+		}
 		if err := s.cmds.ledger.insert(ctx, cmd); err != nil {
 			return api.Command{}, apperr.DB(err)
 		}
 	}
-	p := &pending{
-		id: id, device: o.device, cmd: o.cmd, payload: payload,
-		sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook,
-	}
-	s.cmds.mu.Lock()
-	for _, q := range s.cmds.open {
-		if q.device == o.device && outdates(o.cmd, q.cmd) {
-			q.sends = 1 + MaxResends
-		}
-	}
-	s.cmds.open[id] = p
-	before, sent := s.cmds.last[o.device], make(chan struct{})
-	s.cmds.last[o.device] = sent
-	s.cmds.mu.Unlock()
+	s.start(p)
 	if o.persist {
 		s.send(api.MsgCommand{Command: cmd})
 	}
+	return cmd, nil
+}
+
+// dispatchStop sends a stop at once. The database comes after it: it decides
+// the answer and the entry, and not whether the mower stops. The func brings
+// the entry up to date, for after the answer.
+func (s *Service) dispatchStop(ctx context.Context, o outgoing) (api.Command, func(), error) {
+	if s.pub == nil {
+		return api.Command{}, nil, apperr.Internal(errors.New("commands are not connected to MQTT"))
+	}
+	p, cmd, err := s.prepare(ctx, o)
+	if err != nil {
+		return api.Command{}, nil, err
+	}
+	p.storing = true
+	s.start(p)
+
+	// The person can close the page now: the entry is still made.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
+	defer cancel()
+	row, err := getDevice(ctx, s.pool, o.device)
+	switch {
+	case errors.Is(err, errNoDevice):
+		s.forget(p)
+		return api.Command{}, nil, apperr.NotFound("device not found")
+	case err == nil:
+		if err := checkAllowed(row, o.cmd); err != nil {
+			s.forget(p)
+			return api.Command{}, nil, err
+		}
+		err = s.cmds.ledger.insert(ctx, cmd)
+	}
+	if err != nil {
+		slog.Error("a stop was sent, but it cannot be stored", "device", string(o.device), "cmd", o.cmd, "id", p.id, "error", err)
+		return api.Command{}, nil, apperr.DB(err)
+	}
+	s.send(api.MsgCommand{Command: cmd})
+	return cmd, func() { s.storeLater(p) }, nil
+}
+
+// storeLater brings the entry of a stop up to date with what happened before it was there.
+func (s *Service) storeLater(p *pending) {
+	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
+	defer cancel()
+	for {
+		s.cmds.mu.Lock()
+		later := p.later
+		p.later = nil
+		p.storing = len(later) > 0
+		s.cmds.mu.Unlock()
+		if len(later) == 0 {
+			return
+		}
+		for _, fn := range later {
+			c, changed, err := s.cmds.ledger.update(ctx, p.id, fn)
+			if err != nil {
+				slog.Error("storing the outcome of a stop failed", "id", p.id, "error", err)
+			} else if changed {
+				s.send(api.MsgCommand{Command: c})
+			}
+		}
+	}
+}
+
+// update changes the entry of a command, now or as soon as it is there.
+func (s *Service) update(ctx context.Context, p *pending, fn change) (api.Command, bool, error) {
+	s.cmds.mu.Lock()
+	if p.storing {
+		p.later = append(p.later, fn)
+		s.cmds.mu.Unlock()
+		return api.Command{}, false, nil
+	}
+	s.cmds.mu.Unlock()
+	return s.cmds.ledger.update(ctx, p.id, fn)
+}
+
+// forget ends the wait for a command.
+func (s *Service) forget(p *pending) {
+	s.cmds.mu.Lock()
+	defer s.cmds.mu.Unlock()
+	delete(s.cmds.open, p.id)
+}
+
+// prepare makes a command: what to send, and its entry in the ledger.
+func (s *Service) prepare(ctx context.Context, o outgoing) (*pending, api.Command, error) {
+	now := s.now()
+	id := newID("c-")
+	payload, err := o.wire(id, now)
+	if err != nil {
+		return nil, api.Command{}, err
+	}
+	return &pending{
+			id: id, device: o.device, cmd: o.cmd, payload: payload, arrival: core.Arrival(core.Arrive(ctx)),
+			sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook,
+		}, api.Command{
+			ID: id, Device: string(o.device), Cmd: o.cmd, Params: o.storedParams(),
+			State: api.CommandSent, Attempts: 1, RequestedBy: o.by, CreatedAt: now, UpdatedAt: now,
+		}, nil
+}
+
+// start sends a command in the background, after the ones before it. Only a
+// stop does not wait for them.
+func (s *Service) start(p *pending) {
+	s.cmds.mu.Lock()
+	for _, q := range s.cmds.open {
+		if q.device == p.device && outdates(p.cmd, q.cmd) {
+			q.sends = 1 + MaxResends
+		}
+	}
+	s.cmds.open[p.id] = p
+	before, sent := s.cmds.last[p.device], make(chan struct{})
+	s.cmds.last[p.device] = sent
+	s.cmds.mu.Unlock()
 	go func() {
 		defer close(sent)
-		if before != nil {
+		if before != nil && !isStop(p.cmd) {
 			select {
 			case <-before:
 			case <-time.After(orderWait):
 			}
 		}
-		s.transmit(p)
+		if !s.transmit(p) {
+			s.refuse(p)
+		}
 	}()
-	return cmd, nil
+}
+
+// refuse fails a command that a stop overtook before it went out.
+func (s *Service) refuse(p *pending) {
+	s.forget(p)
+	ctx, now := s.runCtx(), s.now()
+	c, changed, err := s.update(ctx, p, func(c api.Command) (api.Command, bool) { return markStopped(c, now) })
+	switch {
+	case err != nil && ctx.Err() == nil:
+		slog.Error("storing a refused command failed", "id", p.id, "error", err)
+	case changed:
+		s.send(api.MsgCommand{Command: c})
+	}
+	if p.hook != nil {
+		p.hook(Ack{ID: p.id, Cmd: p.cmd, State: "failed", Error: errStopped, Message: stoppedMessage})
+	}
+}
+
+// isStop reports whether cmd ends the driving.
+func isStop(cmd string) bool { return cmd == "stop" || cmd == "manual_stop" }
+
+// overtaken reports whether p starts something and a stop came after it.
+func (s *Service) overtaken(p *pending) bool {
+	return outdates("stop", p.cmd) && s.drv.stoppedAfter(p.device, p.arrival)
 }
 
 // outdates reports whether a new command makes sending an older one again
@@ -356,21 +504,29 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 func outdates(cmd, older string) bool {
 	switch older {
 	case "blade":
-		return cmd == "blade" || cmd == "stop"
+		return cmd == "blade" || isStop(cmd)
 	case "manual_start", "follow", "record_start", "path_start", "resume":
-		return cmd == "stop"
+		return isStop(cmd)
 	}
 	return false
 }
 
 // transmit publishes a pending command once (QoS 1). A failure is logged and
-// counts as a send: the resend follows after the ack timeout.
-func (s *Service) transmit(p *pending) {
+// counts as a send: the resend follows after the ack timeout. It returns false
+// for a start that a stop overtook: that one does not go out.
+func (s *Service) transmit(p *pending) bool {
+	if outdates("stop", p.cmd) || isStop(p.cmd) {
+		defer s.drv.lockWire(p.device).Unlock()
+		if s.overtaken(p) {
+			return false
+		}
+	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), 15*time.Second)
 	defer cancel()
 	if err := s.pub.Publish(ctx, p.device, CommandTopic, p.payload); err != nil && ctx.Err() == nil {
 		slog.Warn("publishing a command failed", "device", string(p.device), "cmd", p.cmd, "id", p.id, "error", err)
 	}
+	return true
 }
 
 // ---- Resend, outcome unknown ----------------------------------------------------------
@@ -407,7 +563,7 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 		// Store the attempt before sending: an ack that comes back first would
 		// close the command, and the attempt would then not be counted.
 		if p.persist {
-			if c, changed, err := s.cmds.ledger.update(ctx, p.id, func(c api.Command) (api.Command, bool) {
+			if c, changed, err := s.update(ctx, p, func(c api.Command) (api.Command, bool) {
 				if !isOpen(c) {
 					return c, false
 				}
@@ -435,7 +591,7 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 
 func (s *Service) finishLost(ctx context.Context, p *pending, now time.Time) {
 	if p.persist {
-		c, changed, err := s.cmds.ledger.update(ctx, p.id, func(c api.Command) (api.Command, bool) { return markLost(c, now) })
+		c, changed, err := s.update(ctx, p, func(c api.Command) (api.Command, bool) { return markLost(c, now) })
 		switch {
 		case err != nil && ctx.Err() == nil:
 			slog.Error("storing a lost command failed", "id", p.id, "error", err)
@@ -473,12 +629,20 @@ func (s *Service) ingestAck(ctx context.Context, device core.DeviceID, payload [
 	if p == nil || p.persist {
 		// A persisted command, or one no longer open here (a late ack after
 		// "unknown", or after a restart of the server).
-		c, ok, err := s.cmds.ledger.update(ctx, a.ID, func(c api.Command) (api.Command, bool) {
+		fn := func(c api.Command) (api.Command, bool) {
 			if c.Device != string(device) {
 				return c, false
 			}
 			return applyAck(c, a, now)
-		})
+		}
+		var c api.Command
+		var ok bool
+		var err error
+		if p != nil {
+			c, ok, err = s.update(ctx, p, fn)
+		} else {
+			c, ok, err = s.cmds.ledger.update(ctx, a.ID, fn)
+		}
 		if err != nil {
 			return err
 		}
@@ -513,6 +677,9 @@ func (s *Service) mowerRestarted(ctx context.Context, device core.DeviceID) {
 		default:
 			delete(s.cmds.open, id)
 			gone = append(gone, p)
+			if p.storing {
+				p.later = append(p.later, func(c api.Command) (api.Command, bool) { return markMowerRestarted(c, now) })
+			}
 		}
 	}
 	s.cmds.mu.Unlock()
@@ -808,49 +975,64 @@ func checkAllowed(row deviceRow, cmd string) error {
 // SendCommand sends a command a user asked for to a device. It returns at once with the command in state "sent"; the outcome follows as
 // pushed MsgCommand messages and in GET /api/devices/{name}/commands.
 func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device string, req api.CommandRequest) (api.Command, error) {
+	c, then, err := s.sendCommand(ctx, user, device, req)
+	if then != nil {
+		then()
+	}
+	return c, err
+}
+
+// sendCommand is SendCommand; then, if there is one, is for after the answer.
+func (s *Service) sendCommand(ctx context.Context, user core.CurrentUser, device string, req api.CommandRequest) (c api.Command, then func(), err error) {
 	id, ok := core.ParseDeviceID(device)
 	if !ok {
-		return api.Command{}, apperr.NotFound("device not found")
+		return api.Command{}, nil, apperr.NotFound("device not found")
 	}
 	params, err := ParseCommandParams(req.Cmd, req.Params)
 	if err != nil {
-		return api.Command{}, err
+		return api.Command{}, nil, err
 	}
-	if req.Cmd == "stop" {
-		s.drv.stop(id) // does not wait for the database or the mower
+	ctx = core.Arrive(ctx)
+	arrival := core.Arrival(ctx)
+	if isStop(req.Cmd) {
+		s.drv.stop(id, arrival) // does not wait for the database or the mower
 	}
 	expires := 0
 	if req.ExpiresIn != nil {
 		if *req.ExpiresIn < 1 || *req.ExpiresIn > maxExpiresIn {
-			return api.Command{}, apperr.BadRequest("expires_in must be 1 to %d seconds", maxExpiresIn)
+			return api.Command{}, nil, apperr.BadRequest("expires_in must be 1 to %d seconds", maxExpiresIn)
 		}
 		expires = *req.ExpiresIn
-	}
-	row, err := getDevice(ctx, s.pool, id)
-	if errors.Is(err, errNoDevice) {
-		return api.Command{}, apperr.NotFound("device not found")
-	}
-	if err != nil {
-		return api.Command{}, apperr.DB(err)
-	}
-	if err := checkAllowed(row, req.Cmd); err != nil {
-		return api.Command{}, err
 	}
 	by := user.Username
 	o := outgoing{
 		device: id, cmd: req.Cmd, params: params, expiresIn: expires,
 		by: &by, persist: true,
 	}
+	if isStop(req.Cmd) {
+		return s.dispatchStop(ctx, o)
+	}
+	row, err := getDevice(ctx, s.pool, id)
+	if errors.Is(err, errNoDevice) {
+		return api.Command{}, nil, apperr.NotFound("device not found")
+	}
+	if err != nil {
+		return api.Command{}, nil, apperr.DB(err)
+	}
+	if err := checkAllowed(row, req.Cmd); err != nil {
+		return api.Command{}, nil, err
+	}
 	// Recording that a script starts leaves the setpoints with the screen that drives.
 	socket := core.SocketFrom(ctx)
 	if req.Cmd == "manual_start" || (req.Cmd == "record_start" && socket != nil) {
 		o.hook = func(a Ack) {
 			if a.State == "done" {
-				s.drv.take(id, socket, a.ID)
+				s.drv.take(id, socket, a.ID, arrival)
 			}
 		}
 	}
-	return s.dispatch(ctx, o)
+	c, err = s.dispatch(ctx, o)
+	return c, nil, err
 }
 
 // Commands lists a device's newest commands, newest first; only those with the name cmd, if it is set.
