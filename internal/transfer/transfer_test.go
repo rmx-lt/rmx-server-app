@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 )
 
@@ -79,72 +79,6 @@ func TestParseRequest(t *testing.T) {
 	}
 }
 
-// The header is the one of wiki Mower-Protocol §12.2, byte for byte.
-func TestFrameLayout(t *testing.T) {
-	sum := sha256.Sum256([]byte("image"))
-	frame, err := EncodeFrame(Frame{
-		ChunkIndex: 1, ChunkCount: 3, FileSize: 9000,
-		RequestID: "req-1", SHA256: sum, Payload: []byte("abc"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(frame) != 64+3 {
-		t.Fatalf("len %d", len(frame))
-	}
-	if !bytes.Equal(frame[0:4], []byte{0x52, 0x4D, 0x46, 0x57}) {
-		t.Fatalf("magic %x", frame[0:4])
-	}
-	if frame[4] != 1 || frame[5] != 1 {
-		t.Fatalf("version %d flags %d", frame[4], frame[5])
-	}
-	le := binary.LittleEndian
-	for _, c := range []struct {
-		name      string
-		got, want uint64
-	}{
-		{"header length", uint64(le.Uint16(frame[6:8])), 64},
-		{"chunk number", uint64(le.Uint32(frame[8:12])), 1},
-		{"chunk count", uint64(le.Uint32(frame[12:16])), 3},
-		{"file size", uint64(le.Uint32(frame[16:20])), 9000},
-		{"chunk length", uint64(le.Uint16(frame[20:22])), 3},
-		{"reserved", uint64(le.Uint16(frame[22:24])), 0},
-	} {
-		if c.got != c.want {
-			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
-		}
-	}
-	id := sha256.Sum256([]byte("req-1"))
-	if !bytes.Equal(frame[24:32], id[:8]) {
-		t.Error("request id hash is not the first 8 bytes of SHA-256 over the request id")
-	}
-	if !bytes.Equal(frame[32:64], sum[:]) {
-		t.Error("file hash")
-	}
-	if string(frame[64:]) != "abc" {
-		t.Error("chunk bytes")
-	}
-
-	got, err := ParseFrame(frame)
-	if err != nil || got.ChunkIndex != 1 || got.ChunkCount != 3 || got.FileSize != 9000 || got.SHA256 != sum || string(got.Payload) != "abc" {
-		t.Fatalf("%v %+v", err, got)
-	}
-	for name, mutate := range map[string]func([]byte){
-		"magic":    func(b []byte) { b[0] = 'X' },
-		"version":  func(b []byte) { b[4] = 2 },
-		"flags":    func(b []byte) { b[5] = 0 },
-		"header":   func(b []byte) { b[6] = 65 },
-		"length":   func(b []byte) { b[20] = 4 },
-		"reserved": func(b []byte) { b[22] = 1 },
-	} {
-		bad := bytes.Clone(frame)
-		mutate(bad)
-		if _, err := ParseFrame(bad); err == nil {
-			t.Errorf("a frame with a wrong %s was accepted", name)
-		}
-	}
-}
-
 func TestChunkingResumeAndLastPartial(t *testing.T) {
 	dir := t.TempDir()
 	// 10_000 bytes, 4096-byte chunks: 4096 + 4096 + 1808.
@@ -158,41 +92,41 @@ func TestChunkingResumeAndLastPartial(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 
-	if n := ChunkCount(int64(len(body))); n != 3 {
+	if n := chunk.Count(int64(len(body))); n != 3 {
 		t.Fatalf("chunks %d", n)
 	}
 	var assembled []byte
 	var first Meta
 	// Resume from the middle, then the tail, then the start.
 	for _, index := range []uint32{1, 2, 0} {
-		meta, chunk, err := d.ReadChunk("mower.bin", index)
+		meta, part, err := d.ReadChunk("mower.bin", index)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if index == 1 {
 			first = meta
-			if len(chunk) != ChunkBytes {
-				t.Fatalf("middle chunk %d", len(chunk))
+			if len(part) != chunk.Bytes {
+				t.Fatalf("middle part %d", len(part))
 			}
 		}
 		if meta.Sum != first.Sum || meta.Size != int64(len(body)) || meta.Chunks != 3 {
 			t.Fatalf("%+v", meta)
 		}
-		if index == 2 && len(chunk) != 10000-2*ChunkBytes {
-			t.Fatalf("last chunk %d", len(chunk))
+		if index == 2 && len(part) != 10000-2*chunk.Bytes {
+			t.Fatalf("last part %d", len(part))
 		}
-		off := int(index) * ChunkBytes
-		if end := off + len(chunk); end > len(assembled) {
+		off := int(index) * chunk.Bytes
+		if end := off + len(part); end > len(assembled) {
 			assembled = append(assembled, make([]byte, end-len(assembled))...)
 		}
-		copy(assembled[off:], chunk)
+		copy(assembled[off:], part)
 	}
 	if !bytes.Equal(assembled, body) || sha256.Sum256(assembled) != first.Sum {
 		t.Fatal("assembled file differs")
 	}
 
 	if _, _, err := d.ReadChunk("mower.bin", 3); err != ErrBadIndex {
-		t.Fatalf("chunk 3: %v", err)
+		t.Fatalf("part 3: %v", err)
 	}
 	if _, err := d.Stat("missing.bin"); err != ErrNotFound {
 		t.Fatalf("missing: %v", err)
@@ -318,15 +252,15 @@ func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
 		if out[i].suffix != string(set)+"/chunk" || out[i].device != "m1" {
 			t.Fatalf("answer %d went to %s %s", i, out[i].device, out[i].suffix)
 		}
-		f, err := ParseFrame(out[i].payload)
+		f, err := chunk.Parse(out[i].payload)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body := files[set]
-		if f.FileSize != uint32(len(body)) || f.SHA256 != sha256.Sum256(body) || !bytes.Equal(f.Payload, body[:min(len(body), ChunkBytes)]) {
+		if f.FileSize != uint32(len(body)) || f.SHA256 != sha256.Sum256(body) || !bytes.Equal(f.Payload, body[:min(len(body), chunk.Bytes)]) {
 			t.Fatalf("%s: wrong file served", set)
 		}
-		if f.IDHash != RequestIDHash("q") {
+		if f.IDHash != chunk.RequestIDHash("q") {
 			t.Fatalf("%s: request id hash", set)
 		}
 	}
@@ -335,7 +269,7 @@ func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
 func TestHandlerErrors(t *testing.T) {
 	pub := &fakePub{}
 	h, _ := setup(t, pub)
-	ask := func(set Set, body string) ErrorMessage {
+	ask := func(set Set, body string) chunk.ErrorMessage {
 		t.Helper()
 		before := len(pub.sent())
 		h.handle(context.Background(), set, "m1", []byte(body))
@@ -343,7 +277,7 @@ func TestHandlerErrors(t *testing.T) {
 		if len(out) != before+1 || out[before].suffix != string(set)+"/res" {
 			t.Fatalf("expected one answer on %s/res, got %v", set, out[before:])
 		}
-		var e ErrorMessage
+		var e chunk.ErrorMessage
 		if err := json.Unmarshal(out[before].payload, &e); err != nil {
 			t.Fatal(err)
 		}

@@ -25,6 +25,10 @@ const (
 	CommandTopic = "cmd"
 	// DriveTopic carries the live-driving setpoints (§9).
 	DriveTopic = "drive"
+	// CrashRequestTopic asks for one chunk of a crash report, CrashDoneTopic
+	// says that the server has the whole report (§19.3).
+	CrashRequestTopic = "crash/req"
+	CrashDoneTopic    = "crash/done"
 )
 
 // MaxPayloadBytes is the size limit of a JSON message on MQTT (§4).
@@ -46,7 +50,8 @@ const maxClockSkew = 24 * time.Hour
 // Register routes the topics of the mower domain to svc. Call it before the
 // client starts. The messages are handled in arrival order over all of them.
 func Register(c *mqtt.Client, svc *Service) {
-	for _, suffix := range []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"} {
+	for _, suffix := range []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#",
+		"log", "crash/info", "crash/chunk", "crash/res"} {
 		c.HandleOrdered(suffix, svc.HandleMessage)
 	}
 }

@@ -43,6 +43,7 @@ var layers = map[string]layer{
 	"internal/mqtt":      platform,
 	"internal/ws":        platform,
 	"internal/apperr":    platform,
+	"internal/chunk":     platform,
 	"internal/clientip":  platform,
 	"internal/deviceca":  platform,
 	"internal/ratelimit": platform,

@@ -44,10 +44,10 @@ var contracts = map[string]contract{
 		api:    []string{"planning.go"},
 	},
 	"mower": {
-		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent", "mower_certs", "mower_codes"},
-		api:     []string{"mower.go", "command.go", "enroll.go"},
-		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"},
-		mqttOut: []string{"cmd", "drive"},
+		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent", "mower_certs", "mower_codes", "mower_logs", "crash_reports"},
+		api:     []string{"mower.go", "command.go", "enroll.go", "logs.go"},
+		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#", "log", "crash/info", "crash/chunk", "crash/res"},
+		mqttOut: []string{"cmd", "drive", "crash/req", "crash/done"},
 	},
 	"transfer": {
 		tables:  []string{"paths"},
@@ -88,7 +88,7 @@ var mqttRegister = map[string]func(*mqtt.Client){
 // hand; TestPublishSuffixesComeFromMQTTGo keeps every builder in that one file.
 var mqttPublished = map[string]func() []string{
 	"mower": func() []string {
-		return []string{mower.CommandTopic, mower.DriveTopic}
+		return []string{mower.CommandTopic, mower.DriveTopic, mower.CrashRequestTopic, mower.CrashDoneTopic}
 	},
 	"transfer": func() []string {
 		var out []string

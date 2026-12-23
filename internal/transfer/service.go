@@ -16,18 +16,15 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 )
 
 const (
-	// ChunkBytes is the size of every chunk but the last (§12.2).
-	ChunkBytes = 4096
-	// HeaderMaxChunk is what the uint16 chunk length of the header can hold.
-	HeaderMaxChunk = math.MaxUint16
 	// MaxFirmwareBytes is the largest firmware image this server sends (32 MiB).
 	MaxFirmwareBytes int64 = 32 << 20
 	// MaxPathBytes is the largest path file (1 MiB, §11).
@@ -57,20 +54,6 @@ func ValidFileName(name string) bool {
 	return len(name) <= MaxFileNameLen && name != "." && name != ".." && fileName.MatchString(name)
 }
 
-// ChunkCount is how many chunks a file of size bytes splits into. An empty
-// file is one chunk of length 0, so the mower still gets the header (and the
-// SHA-256 of empty input).
-func ChunkCount(size int64) uint32 {
-	if size <= 0 {
-		return 1
-	}
-	n := (size + ChunkBytes - 1) / ChunkBytes
-	if n > math.MaxUint32 {
-		return math.MaxUint32
-	}
-	return uint32(n)
-}
-
 // Meta describes one file.
 type Meta struct {
 	Name   string
@@ -81,12 +64,12 @@ type Meta struct {
 
 // sliceChunk is chunk index of an in-memory file (a stored path).
 func sliceChunk(name string, doc []byte, sum [32]byte, index uint32) (Meta, []byte, error) {
-	meta := Meta{Name: name, Size: int64(len(doc)), Chunks: ChunkCount(int64(len(doc))), Sum: sum}
+	meta := Meta{Name: name, Size: int64(len(doc)), Chunks: chunk.Count(int64(len(doc))), Sum: sum}
 	if index >= meta.Chunks {
 		return meta, nil, ErrBadIndex
 	}
-	start := min(int64(index)*ChunkBytes, int64(len(doc)))
-	end := min(start+ChunkBytes, int64(len(doc)))
+	start := min(int64(index)*chunk.Bytes, int64(len(doc)))
+	end := min(start+chunk.Bytes, int64(len(doc)))
 	return meta, doc[start:end:end], nil
 }
 
@@ -129,7 +112,7 @@ func (d *Dir) Stat(name string) (Meta, error) {
 }
 
 // ReadChunk returns chunk index of name and the file's description. The last
-// chunk is shorter than ChunkBytes. Chunk 0 of an empty file is a zero-length
+// chunk is shorter than chunk.Bytes. Chunk 0 of an empty file is a zero-length
 // payload and no error.
 func (d *Dir) ReadChunk(name string, index uint32) (Meta, []byte, error) {
 	f, info, err := d.open(name)
@@ -147,8 +130,8 @@ func (d *Dir) ReadChunk(name string, index uint32) (Meta, []byte, error) {
 	if info.Size() == 0 {
 		return meta, []byte{}, nil
 	}
-	offset := int64(index) * ChunkBytes
-	n := int(min(info.Size()-offset, ChunkBytes))
+	offset := int64(index) * chunk.Bytes
+	n := int(min(info.Size()-offset, chunk.Bytes))
 	buf := make([]byte, n)
 	got, err := f.ReadAt(buf, offset)
 	if got != n || (err != nil && !errors.Is(err, io.EOF)) {
@@ -192,7 +175,7 @@ func (d *Dir) meta(name string, f *os.File, info os.FileInfo) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
-	return Meta{Name: name, Size: info.Size(), Chunks: ChunkCount(info.Size()), Sum: sum}, nil
+	return Meta{Name: name, Size: info.Size(), Chunks: chunk.Count(info.Size()), Sum: sum}, nil
 }
 
 // sum is the SHA-256 of the file, cached until its size or modification time changes.

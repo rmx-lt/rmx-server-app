@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/transfer"
 )
 
@@ -30,11 +31,11 @@ func (d *mqttDevice) download(set transfer.Set, file string) []byte {
 		id := fmt.Sprintf("%s-%d", string(set), index)
 		body, _ := json.Marshal(map[string]any{"request_id": id, "file": file, "chunk": index})
 		d.publish(d.topic(set.Request()), body)
-		frame, err := transfer.ParseFrame(d.nextOn(d.topic(set.Chunk())))
+		frame, err := chunk.Parse(d.nextOn(d.topic(set.Chunk())))
 		if err != nil {
 			d.t.Fatal(err)
 		}
-		if frame.IDHash != transfer.RequestIDHash(id) || frame.ChunkIndex != index {
+		if frame.IDHash != chunk.RequestIDHash(id) || frame.ChunkIndex != index {
 			d.t.Fatalf("%s chunk %d: answer is for another request", set, index)
 		}
 		count = frame.ChunkCount
@@ -74,11 +75,11 @@ func TestTransferServesFirmwareAndPathFilesSideBySide(t *testing.T) {
 		dev.publish(dev.topic(set.Request()), body)
 	}
 	for _, set := range transfer.Sets {
-		frame, err := transfer.ParseFrame(dev.nextOn(dev.topic(set.Chunk())))
+		frame, err := chunk.Parse(dev.nextOn(dev.topic(set.Chunk())))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.IDHash != transfer.RequestIDHash("first-"+string(set)) {
+		if frame.IDHash != chunk.RequestIDHash("first-"+string(set)) {
 			t.Fatalf("%s: chunk answers another request", set)
 		}
 	}
@@ -92,10 +93,10 @@ func TestTransferServesFirmwareAndPathFilesSideBySide(t *testing.T) {
 	t.Logf("path %d bytes and image %d bytes downloaded, hashes match", len(path), len(image))
 
 	// The sets are kept apart: the path file is not in a firmware set.
-	ask := func(set transfer.Set, body string) transfer.ErrorMessage {
+	ask := func(set transfer.Set, body string) chunk.ErrorMessage {
 		t.Helper()
 		dev.publish(dev.topic(set.Request()), []byte(body))
-		return decode[transfer.ErrorMessage](t, dev.nextOn(dev.topic(set.Response())))
+		return decode[chunk.ErrorMessage](t, dev.nextOn(dev.topic(set.Response())))
 	}
 	eq(t, ask(transfer.Firmware, `{"request_id":"e1","file":"j-1.json","chunk":0}`).Error.Code, "not_found")
 	eq(t, ask(transfer.Path, `{"request_id":"e2","file":"1.0.0.bin","chunk":0}`).Error.Code, "not_found")

@@ -233,9 +233,14 @@ func serveControl(ctx context.Context, addr string, m *mower) {
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "switches: "+switchNames)
 	})
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
-	if err := srv.ListenAndServe(); err != nil && ctx.Err() == nil {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		slog.Info("control endpoint ready", "addr", ln.Addr().String()) // the tests ask for port 0 and read it here
+		err = srv.Serve(ln)
+	}
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("control endpoint not available (devsim ctl will not work)", "addr", addr, "error", err)
 	}
 }

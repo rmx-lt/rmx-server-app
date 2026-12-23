@@ -9,22 +9,24 @@
 package integration
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/transfer"
 )
 
@@ -38,12 +40,6 @@ func startDevsim(t *testing.T, app *testApp) string {
 // startDevsimSwitches is startDevsim with a function that flips a switch of the simulated mower.
 func startDevsimSwitches(t *testing.T, app *testApp) (name string, set func(name, value string)) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	control := ln.Addr().String()
-	_ = ln.Close()
 	bin := filepath.Join(t.TempDir(), "devsim")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
@@ -53,13 +49,35 @@ func startDevsimSwitches(t *testing.T, app *testApp) (name string, set func(name
 	}
 	name = "it-" + randomHex(4)
 	ctx, stop := context.WithCancel(context.Background())
-	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", control, "-usage-period", "2s")
+	sim := exec.CommandContext(ctx, bin, "-name", name, "-state", "-", "-control", "127.0.0.1:0", "-usage-period", "2s")
 	sim.Env = append(os.Environ(), "MQTT_TOPIC_PREFIX="+app.prefix)
-	sim.Stdout, sim.Stderr = os.Stderr, os.Stderr
+	sim.Stdout = os.Stderr
+	logs, err := sim.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := sim.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { stop(); _ = sim.Wait() })
+	// devsim picks a free port itself: with a port chosen here, two of them can get the same one.
+	ready := make(chan string, 1)
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		for lines := bufio.NewScanner(logs); lines.Scan(); {
+			fmt.Fprintln(os.Stderr, lines.Text())
+			if _, addr, ok := strings.Cut(lines.Text(), "control endpoint ready addr="); ok {
+				ready <- addr
+			}
+		}
+	}()
+	t.Cleanup(func() { stop(); <-copied; _ = sim.Wait() })
+	var control string
+	select {
+	case control = <-ready:
+	case <-time.After(wait):
+		t.Fatal("devsim has no control endpoint")
+	}
 	app.waitDevice(name, "the simulated mower's state", func(d api.DeviceDetail) bool { return hasState(d.State) })
 	return name, func(key, value string) {
 		t.Helper()
@@ -102,7 +120,7 @@ func TestDevsimDownloadsAndFollowsAPathFromTheDatabase(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT size, sha256 FROM paths WHERE id = 'p-it'`).Scan(&size, &sum); err != nil {
 		t.Fatal(err)
 	}
-	if size != len(doc) || size <= 2*transfer.ChunkBytes {
+	if size != len(doc) || size <= 2*chunk.Bytes {
 		t.Fatalf("stored size %d, file %d", size, len(doc))
 	}
 
@@ -123,7 +141,7 @@ func TestDevsimDownloadsAndFollowsAPathFromTheDatabase(t *testing.T) {
 		t.Fatalf("path_start: %s (error %v, message %v)", done.State, done.Error, done.Message)
 	}
 	eq(t, string(done.Result), fmt.Sprintf(`{"points":%d}`, len(pts)))
-	t.Logf("path of %d bytes, %d points: downloaded from the paths table in %d chunks, followed, state %s", size, len(pts), transfer.ChunkCount(int64(size)), done.State)
+	t.Logf("path of %d bytes, %d points: downloaded from the paths table in %d chunks, followed, state %s", size, len(pts), chunk.Count(int64(size)), done.State)
 }
 
 // A stored path with all three segment types is followed with the blade on
