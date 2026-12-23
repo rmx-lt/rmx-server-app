@@ -1,11 +1,11 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import Button from "@/components/ui/Button";
+import { ProblemBox, Step, Warning, type Problem } from "@/components/ui/Step";
 import { approveMowerCode, lookupMowerCode, type MowerCodeStatus } from "@/data/api/mowerCodes";
 import { ApiRequestError } from "@/data/api/planning";
 import ApproveResult from "@/features/approve/components/ApproveResult";
-import { ProblemBox, Step, Warning } from "@/features/approve/components/Step";
 import { takeCodeFromAddress, useApproveCodeStore } from "@/features/approve/stores/approveCodeStore";
-import { codeProblem, isEnded, nameProblem, refusedProblem, type Problem } from "@/features/approve/utils/approveMessages";
+import { codeProblem, isEnded, nameProblem, refusedProblem } from "@/features/approve/utils/approveMessages";
 
 const field = "min-h-12 w-full rounded-xl border border-line-strong bg-surface px-3 text-base text-fg outline-none focus:border-accent disabled:opacity-60";
 const big = "min-h-12 flex-1 rounded-xl";

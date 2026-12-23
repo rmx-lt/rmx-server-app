@@ -1,12 +1,7 @@
+import type { Problem } from "@/components/ui/Step";
 import { ApiRequestError } from "@/data/api/planning";
 import type { MowerCodeStatus } from "@/data/api/mowerCodes";
 import { formatWait } from "@/utils/formatWait";
-
-/** What went wrong, in plain words, with the text of the server for the person who runs it. */
-export interface Problem {
-    text: string;
-    detail?: string;
-}
 
 export const isEnded = (err: unknown) => err instanceof ApiRequestError && err.status === 404;
 

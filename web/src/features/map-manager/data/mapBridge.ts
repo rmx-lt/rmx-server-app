@@ -6,7 +6,7 @@ import { useCanvasObjectStore } from "@/features/canvas-editing/stores/canvasObj
 import { useCanvasHistoryStore } from "@/features/canvas-editing/stores/canvasHistoryStore";
 import { useGeoAnchorStore } from "@/model/geoAnchorStore";
 import { useMapListStore } from "@/model/mapListStore";
-import { readLastMapId, rememberLastMapId, usePageStore } from "@/model/pageStore";
+import { readLastMapId, rememberLastMapId, usePageStore, type Page } from "@/model/pageStore";
 import { useConfirmationModalStore } from "@/components/modals/confirmation-modal/confirmationModalStore";
 import { currentMapContent, flushSave, requestSave, resetSave } from "@/features/canvas-editing/data/canvasBridge";
 
@@ -62,14 +62,18 @@ async function createBlankMap(): Promise<number> {
     return createMap({ map: BLANK_MAP, zones: [FIRST_ZONE], activeZoneId: FIRST_ZONE.id, areas: [], geoAnchor: useGeoAnchorStore.getState().systemGeoAnchor }, BLANK_MAP.name);
 }
 
-/** At login: opens the map opened last in this browser; when there is none, it is gone or the server can't open it, shows Home. Without the server the page stays. Nothing is saved first. */
+/** At login: opens the map opened last in this browser; when there is none, it is gone or the server can't open it, shows Home. Without the server the page stays, and also when the user went to another page before the map was there. Nothing is saved first. */
 export async function openStartMap(): Promise<void> {
+    const before = usePageStore.getState().page;
+    const goTo = (page: Page) => {
+        if (usePageStore.getState().page === before) usePageStore.getState().setPage(page);
+    };
     const wanted = readLastMapId();
     const maps = await listMaps();
     if (wanted !== null && maps.some((m) => m.id === wanted)) {
         try {
             showMap(await loadMap(wanted));
-            usePageStore.getState().setPage("workbench");
+            goTo("workbench");
             return;
         } catch (err) {
             // The network went away, for example for the mower's Wi-Fi: the user may drive already, so the page stays.
@@ -78,7 +82,7 @@ export async function openStartMap(): Promise<void> {
         }
     }
     closeMap();
-    usePageStore.getState().setPage("home");
+    goTo("home");
 }
 
 /** Opens a map and shows it in the workbench. */

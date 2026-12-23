@@ -851,8 +851,8 @@ func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device
 	return s.dispatch(ctx, o)
 }
 
-// Commands lists a device's newest commands, newest first.
-func (s *Service) Commands(ctx context.Context, name string, limit int) (api.CommandList, error) {
+// Commands lists a device's newest commands, newest first; only those with the name cmd, if it is set.
+func (s *Service) Commands(ctx context.Context, name, cmd string, limit int) (api.CommandList, error) {
 	id, ok := core.ParseDeviceID(name)
 	if !ok {
 		return api.CommandList{}, apperr.NotFound("device not found")
@@ -868,7 +868,7 @@ func (s *Service) Commands(ctx context.Context, name string, limit int) (api.Com
 	} else if err != nil {
 		return api.CommandList{}, apperr.DB(err)
 	}
-	cmds, err := listCommands(ctx, s.pool, id, limit)
+	cmds, err := listCommands(ctx, s.pool, id, cmd, limit)
 	if err != nil {
 		return api.CommandList{}, apperr.DB(err)
 	}

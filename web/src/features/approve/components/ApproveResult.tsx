@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Button from "@/components/ui/Button";
 import { lookupMowerCode, type MowerCodeStatus } from "@/data/api/mowerCodes";
 import { ApiRequestError } from "@/data/api/planning";
-import { Step, Warning } from "@/features/approve/components/Step";
+import { Step, Warning } from "@/components/ui/Step";
 import { isEnded } from "@/features/approve/utils/approveMessages";
 
 const POLL_MS = 3000;

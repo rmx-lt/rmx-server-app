@@ -303,9 +303,9 @@ func getCommand(ctx context.Context, q db.DBTX, id string) (api.Command, error) 
 	return c, err
 }
 
-func listCommands(ctx context.Context, q db.DBTX, device core.DeviceID, limit int) ([]api.Command, error) {
+func listCommands(ctx context.Context, q db.DBTX, device core.DeviceID, cmd string, limit int) ([]api.Command, error) {
 	rows, err := q.Query(ctx,
-		`SELECT `+commandColumns+` FROM commands WHERE device = $1 ORDER BY created_at DESC, id LIMIT $2`, string(device), limit)
+		`SELECT `+commandColumns+` FROM commands WHERE device = $1 AND ($2 = '' OR cmd = $2) ORDER BY created_at DESC, id LIMIT $3`, string(device), cmd, limit)
 	if err != nil {
 		return nil, err
 	}

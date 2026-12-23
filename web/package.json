@@ -13,6 +13,7 @@
     "test:watch": "bun test --watch",
     "e2e": "bun test --timeout 30000 ./e2e/drive.e2e.ts",
     "e2e:approve": "bun test --bail --timeout 100000 ./e2e/approve.e2e.ts",
+    "e2e:update": "bun test --bail --timeout 100000 ./e2e/update.e2e.ts",
     "check": "bun run lint && bun run typecheck && bun test && bun run build"
   },
   "dependencies": {

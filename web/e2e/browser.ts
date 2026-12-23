@@ -69,7 +69,7 @@ export class Browser {
         return this.evaluate(`(() => {
             const name = ${JSON.stringify(name)};
             const named = (el) => (el.getAttribute("aria-label") ?? el.labels?.[0]?.textContent ?? el.textContent).trim();
-            const el = [...document.querySelectorAll("button, input, [role=radio], [role=group]")].find((el) => named(el) === name || named(el).startsWith(name + "."));
+            const el = [...document.querySelectorAll("button, input, textarea, [role=radio], [role=group]")].find((el) => named(el) === name || named(el).startsWith(name + "."));
             if (!el) return null;
             const r = el.getBoundingClientRect();
             const x = r.x + r.width / 2, y = r.y + r.height / 2;
@@ -158,6 +158,13 @@ export class Browser {
     async fill(name: string, text: string): Promise<void> {
         await this.tap(name);
         await this.type(text);
+    }
+
+    /** Chooses a file in the only file field of the page. */
+    async choose(path: string): Promise<void> {
+        const { root } = (await this.view.cdp("DOM.getDocument")) as { root: { nodeId: number } };
+        const { nodeId } = (await this.view.cdp("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" })) as { nodeId: number };
+        await this.view.cdp("DOM.setFileInputFiles", { nodeId, files: [path] });
     }
 
     async screenshot(path: string): Promise<void> {

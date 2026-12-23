@@ -7,80 +7,17 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { SQL } from "bun";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Browser, until, type Size } from "./browser";
+import { Browser, until } from "./browser";
+import { answers, freePort, PASSWORD, Rig, SIZES, type Site } from "./site";
 
-const SIZES: Size[] = [
-    { name: "phone", width: 390, height: 664, touch: true },
-    { name: "laptop", width: 1280, height: 720, touch: false },
-];
-const ROOT = join(import.meta.dir, "../..");
-const EXE = process.platform === "win32" ? ".exe" : "";
-const PASSWORD = "e2e-password-123";
-const run = crypto.randomUUID().slice(0, 8);
-// The broker knows a device by its name, and other tests can run now.
-const FIRST = `e2e-${run}-1`;
-const SECOND = `e2e-${run}-2`;
+const rig = new Rig();
+const FIRST = `e2e-${rig.run}-1`;
+const SECOND = `e2e-${rig.run}-2`;
 
-let dir = "";
-let sql: SQL;
-let admin: SQL;
-const running: Bun.Subprocess[] = [];
-
-/** The settings of the server from .env, as the Go programs read them. */
-async function settings(): Promise<Record<string, string>> {
-    const file = Bun.file(join(ROOT, ".env"));
-    const text = await ((await file.exists()) ? file : Bun.file(join(ROOT, ".env.example"))).text();
-    const own = Object.fromEntries([...text.matchAll(/^([A-Z_]+)=(.*)$/gm)].map((m) => [m[1]!, m[2]!.trim()]));
-    return { ...own, ...(process.env as Record<string, string>) };
-}
-
-function start(cmd: string[], env: Record<string, string>, cwd = ROOT): Bun.Subprocess {
-    const p = Bun.spawn(cmd, { cwd, env, stdout: Bun.file(join(dir, `${running.length}.log`)), stderr: "inherit" });
-    running.push(p);
-    return p;
-}
-
-async function finish(cmd: string[], env: Record<string, string>, stdin = ""): Promise<void> {
-    const p = Bun.spawn(cmd, { cwd: ROOT, env, stdin: new Blob([stdin]), stdout: "ignore", stderr: "pipe" });
-    if ((await p.exited) !== 0) throw new Error(`${cmd.join(" ")}: ${await new Response(p.stderr).text()}`);
-}
-
-async function freePort(): Promise<number> {
-    const s = Bun.serve({ port: 0, fetch: () => new Response() });
-    const port = s.port!;
-    await s.stop(true);
-    return port;
-}
-
-const answers = (url: string) => () => fetch(url).then((r) => r.ok, () => false);
-
-interface Site {
-    /** The address of the app. */
-    url: string;
-    server: string;
-    env: Record<string, string>;
-}
 let site: Site;
 /** The same server without a signing certificate. */
 let unsigned: Site;
-
-/** A server with its own dev web server. The cookies of two hosts are apart. */
-async function startSite(host: string, base: Record<string, string>, more: Record<string, string>): Promise<Site> {
-    const [web, api] = [await freePort(), await freePort()];
-    const url = `http://${host}:${web}`;
-    const server = `http://127.0.0.1:${api}`;
-    const prefix = `mower/e2e-${run}-${api}`;
-    const env = { ...base, BIND_ADDR: `127.0.0.1:${api}`, ALLOWED_ORIGINS: url, MQTT_TOPIC_PREFIX: prefix, MQTT_CLIENT_ID: prefix.replaceAll("/", "-"), LOG_LEVEL: "warn", ...more };
-    start([join(dir, `rmx-server${EXE}`)], env);
-    start([process.execPath, "dev/server.ts"], { ...env, NODE_ENV: "development", PORT: String(web), BACKEND_URL: server }, join(ROOT, "web"));
-    await until("the server", answers(`${server}/health`), 30_000);
-    await until("the dev web server", answers(url), 30_000);
-    return { url, server, env };
-}
 
 /** A simulated mower. Its page is open all the time, as in front of a person. */
 class Mower {
@@ -92,7 +29,7 @@ class Mower {
 
     static async start(at: Site): Promise<Mower> {
         const address = `127.0.0.1:${await freePort()}`;
-        const p = start([join(dir, `devsim${EXE}`), "enroll", "-server", at.server, "-origin", at.url, "-page", address, "-certs", "-"], at.env, dir);
+        const p = rig.start([rig.program("devsim"), "enroll", "-server", at.server, "-origin", at.url, "-page", address, "-certs", "-"], at.env, rig.dir);
         const page = `http://${address}/`;
         await until("the page of the mower", answers(page));
         return new Mower(page, p, setInterval(() => void fetch(page).catch(() => {}), 2000));
@@ -126,37 +63,18 @@ class Mower {
 }
 
 beforeAll(async () => {
-    dir = await mkdtemp(join(tmpdir(), "rmx-approve-"));
-    const base = await settings();
-    await finish(["go", "build", "-o", dir, "./cmd/rmx-server", "./cmd/devsim"], base);
-    await finish([join(dir, `devsim${EXE}`), "ca", "-dir", join(dir, "ca"), "-names", `${FIRST},${SECOND}`], base);
-
-    const db = `app_e2e_${run}`;
-    admin = new SQL(base.DATABASE_URL!, { max: 1 });
-    await admin.unsafe(`CREATE DATABASE ${db}`);
-    const url = new URL(base.DATABASE_URL!);
-    url.pathname = `/${db}`;
-    sql = new SQL(url.href, { max: 1 });
-    const env = { ...base, DATABASE_URL: url.href, FIRMWARE_DIR: "", DIRECT_CERT_DIR: join(dir, "ca/direct-certs"), DEVICE_CA_DIR: "", DEVICE_ROOT_CERT: "" };
-    await finish([join(dir, `rmx-server${EXE}`), "create-user", "dev"], env, PASSWORD); // runs the migrations too
-
+    await rig.open((dir) => ({ DIRECT_CERT_DIR: join(dir, "ca/direct-certs"), DEVICE_CA_DIR: "", DEVICE_ROOT_CERT: "" }));
+    await rig.finish([rig.program("devsim"), "ca", "-dir", join(rig.dir, "ca"), "-names", `${FIRST},${SECOND}`]);
     [site, unsigned] = await Promise.all([
-        startSite("localhost", env, { DEVICE_CA_DIR: join(dir, "ca/device-ca"), DEVICE_ROOT_CERT: join(dir, "ca/root.pem") }),
-        startSite("127.0.0.1", env, {}),
+        rig.startSite("localhost", { DEVICE_CA_DIR: join(rig.dir, "ca/device-ca"), DEVICE_ROOT_CERT: join(rig.dir, "ca/root.pem") }),
+        rig.startSite("127.0.0.1", {}),
     ]);
 }, 180_000);
 
-afterAll(async () => {
-    for (const p of running) p.kill();
-    await Promise.all(running.map((p) => p.exited));
-    await sql?.end();
-    await admin?.unsafe(`DROP DATABASE IF EXISTS app_e2e_${run} WITH (FORCE)`);
-    await admin?.end();
-    await rm(dir, { recursive: true, force: true });
-}, 60_000);
+afterAll(() => rig.close(), 60_000);
 
 /** The database, not the page, says if somebody approved the code. */
-const approved = async (code: string) => ((await sql`SELECT cert FROM mower_codes WHERE user_code = ${code.replace("-", "")}`) as { cert: unknown }[])[0]!.cert !== null;
+const approved = async (code: string) => ((await rig.sql`SELECT cert FROM mower_codes WHERE user_code = ${code.replace("-", "")}`) as { cert: unknown }[])[0]!.cert !== null;
 
 for (const size of SIZES) {
     describe(size.name, () => {
@@ -297,7 +215,7 @@ for (const size of SIZES) {
             await shot("used-code");
 
             // The mower does not ask in time.
-            await sql`UPDATE mower_codes SET ends_at = now() - interval '1 second' WHERE user_code = ${code.replace("-", "")}`;
+            await rig.sql`UPDATE mower_codes SET ends_at = now() - interval '1 second' WHERE user_code = ${code.replace("-", "")}`;
             await says(`${SECOND} did not get its access`);
             await shot("not-collected");
             await press("Start again");
@@ -314,7 +232,7 @@ for (const size of SIZES) {
             await press(FIRST);
             await press("Continue");
             await says(`Give access to ${FIRST}?`);
-            await sql`UPDATE mower_codes SET ends_at = now() - interval '1 second' WHERE user_code = ${code.replace("-", "")}`;
+            await rig.sql`UPDATE mower_codes SET ends_at = now() - interval '1 second' WHERE user_code = ${code.replace("-", "")}`;
             await press("I see this code on the page of my mower");
             await press((await page.find("Give access")) ? "Give access" : "Replace the access");
             await says("This code is wrong, or it is too old");
