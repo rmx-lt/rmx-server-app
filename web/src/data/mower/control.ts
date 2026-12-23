@@ -1,5 +1,5 @@
 import { createStore } from "zustand/vanilla";
-import { CommandError, type ChannelHandlers, type LinkState, type MowerChannel, type MowerCommand, type MowerEvent, type MowerMetrics, type MowerState } from "./channel";
+import { CommandError, stands, withoutMotion, type ChannelHandlers, type ConditionCommand, type LinkState, type MowerChannel, type MowerCommand, type MowerEvent, type MowerMetrics, type MowerState } from "./channel";
 import { steer } from "./steering";
 
 const CENTER = { x: 0, y: 0 };
@@ -11,8 +11,8 @@ const LIMITS_MS = 400;
 
 export interface ControlSnapshot {
     link: LinkState;
-    /** Why the connection waits for the user, for people. */
-    reason: string | null;
+    /** Why it is not connected, or how it is, for people. */
+    detail: string | null;
     /** What the user must know about the connection itself. */
     notice: string | null;
     /** Null until the mower reports it, and while not connected. */
@@ -31,7 +31,7 @@ export interface ControlSnapshot {
 }
 
 /** What is known without a connection. */
-const NOT_CONNECTED = { reason: null, notice: null, state: null, metrics: {}, canStart: false, otherDriver: null };
+const NOT_CONNECTED = { detail: null, notice: null, state: null, metrics: {}, canStart: false, otherDriver: null };
 
 /** What the user reads for an error code of a command. */
 function explain(err: CommandError, otherSide: string): string {
@@ -46,16 +46,12 @@ function explain(err: CommandError, otherSide: string): string {
             return "The mower can't do this in its current mode.";
         case "unknown_cmd":
             return "The firmware of the mower is too old for this.";
+        case "server":
+            return `The server did not send it: ${err.message}.`;
         default:
             return `The mower refused: ${err.message || err.code}`;
     }
 }
-
-/** §7.1: in these modes the motors and the blade are off. */
-const stands = (state: MowerState) => state.mode === "idle" || state.mode === "fault";
-
-/** Without the speeds and the blade: the next telemetry can be 10 s away, and until then they would show a mower that still moves. */
-const withoutMotion = (metrics: MowerMetrics): MowerMetrics => Object.fromEntries(Object.entries(metrics).filter(([name]) => !/^(drive|blade)\./.test(name)));
 
 /**
  * The driving controls, the same for every channel. The rules that keep the
@@ -88,7 +84,7 @@ export class MowerControl {
 
     constructor(connect: (handlers: ChannelHandlers) => MowerChannel) {
         this.channel = connect({
-            onLink: (link, reason) => this.onLink(link, reason),
+            onLink: (link, detail) => this.onLink(link, detail),
             onState: (state) => this.onState(state),
             onMetrics: (metrics) => this.onMetrics(metrics),
             onEvent: (event) => this.onEvent(event),
@@ -121,7 +117,11 @@ export class MowerControl {
         this.mine = true;
         const done = this.run({ cmd: "manual_start" });
         this.allowMaxSpeed();
-        if (!(await done)) this.end();
+        const failed = await done;
+        if (failed) this.end();
+        // Somebody else was faster: that drive is not ours, and nothing here may stop it.
+        if (failed === "wrong_mode" || failed === "not_in_control") this.mine = false;
+        this.update();
     }
 
     /** Motors and blade off, in every mode and whoever is in control. */
@@ -174,18 +174,27 @@ export class MowerControl {
         void this.run({ cmd: "clear_fault" });
     }
 
+    /** Asks for the condition of the mower, or restarts it. Fails with a text for people. */
+    async ask(cmd: ConditionCommand | "restart"): Promise<Record<string, unknown>> {
+        try {
+            return await this.channel.send({ cmd });
+        } catch (err) {
+            throw err instanceof CommandError ? new Error(explain(err, this.channel.otherSide), { cause: err }) : err;
+        }
+    }
+
     // ---- What the mower reports --------------------------------------------
 
-    private onLink(link: LinkState, reason: string | null = null): void {
+    private onLink(link: LinkState, detail: string | null = null): void {
         if (link !== "open") {
             this.end();
-            this.store.setState({ ...NOT_CONNECTED, link, reason });
-        } else this.store.setState({ link, message: null });
+            this.store.setState({ ...NOT_CONNECTED, link, detail });
+        } else this.store.setState({ link, detail, message: null });
     }
 
     private onState(state: MowerState): void {
         const followed = this.store.getState().driving;
-        this.store.setState((s) => ({ state, metrics: stands(state) && s.state && !stands(s.state) ? withoutMotion(s.metrics) : s.metrics }));
+        this.store.setState((s) => ({ state, metrics: stands(state.mode) && s.state && !stands(s.state.mode) ? withoutMotion(s.metrics) : s.metrics }));
         // It left `manual`, or somebody else took over: the user starts again.
         if (followed && !this.follows()) this.end();
         if (!this.started && !this.follows()) this.mine = false;
@@ -249,18 +258,18 @@ export class MowerControl {
 
     // ---- Commands --------------------------------------------------------------
 
-    /** Sends a command and shows why it failed. True when the mower did it. */
-    private async run(command: MowerCommand): Promise<boolean> {
+    /** Sends a command and shows why it failed. Null when the mower did it, else the error code. */
+    private async run(command: MowerCommand): Promise<string | null> {
         const { link } = this.store.getState();
         this.store.setState({ message: null });
         try {
             await this.channel.send(command);
-            return true;
+            return null;
         } catch (err) {
             if (!(err instanceof CommandError)) throw err;
             // A link that breaks meanwhile shows as the connection, not as an error.
             if (err.code !== "disconnected" || link !== "open") this.store.setState({ message: explain(err, this.channel.otherSide) });
-            return false;
+            return err.code;
         }
     }
 
@@ -270,7 +279,7 @@ export class MowerControl {
         this.bladeBusy = true;
         while (this.bladeWanted && this.bladeSent !== this.bladeRpm) {
             this.bladeSent = this.bladeRpm;
-            if (!(await this.run({ cmd: "blade", on: true, rpm: this.bladeRpm }))) this.bladeWanted = false;
+            if (await this.run({ cmd: "blade", on: true, rpm: this.bladeRpm })) this.bladeWanted = false;
             await new Promise((resolve) => setTimeout(resolve, BLADE_MS));
         }
         this.bladeBusy = false;

@@ -1,8 +1,12 @@
 import type { ComponentType } from "react";
 import { fetchNewerCert } from "@/data/api/devices";
+import { wsUrl } from "@/data/api/paths";
+import { AutoChannel } from "@/data/mower/autoChannel";
 import type { ChannelHandlers, MowerChannel } from "@/data/mower/channel";
-import { SimServerChannel } from "@/data/mower/simServerChannel";
+import { ServerChannel } from "@/data/mower/serverChannel";
 import { linkUrl, WifiChannel } from "@/data/mower/wifiChannel";
+import AutoSteps from "@/features/drive/components/AutoSteps";
+import ServerSteps from "@/features/drive/components/ServerSteps";
 import WifiSteps from "@/features/drive/components/WifiSteps";
 import { useDriveSettingsStore } from "@/features/drive/stores/driveSettingsStore";
 
@@ -25,13 +29,23 @@ const wifi: Connection = {
     Steps: WifiSteps,
 };
 
-/** The Wi-Fi of the mower. In development, `/?connection=server` takes the simulated server; the production build has no such branch. */
+const server: Connection = {
+    connect: (mower, handlers) => new ServerChannel(wsUrl(), mower, handlers),
+    Steps: ServerSteps,
+};
+
+const auto: Connection = {
+    connect: (mower, handlers) =>
+        new AutoChannel(
+            handlers,
+            (h) => wifi.connect(mower, h),
+            (h) => server.connect(mower, h),
+        ),
+    Steps: AutoSteps,
+};
+
+/** The Wi-Fi of the mower when it is there, else the server. `/?connection=wifi` and `/?connection=server` allow only the one, for tests. */
 export function chooseConnection(): Connection {
-    if (process.env.NODE_ENV === "development" && new URLSearchParams(location.search).get("connection") === "server") {
-        return {
-            connect: (_, handlers) => new SimServerChannel(`${location.origin.replace(/^http/, "ws")}/sim-server`, handlers),
-            Steps: () => "The app connects to the simulated server by itself.",
-        };
-    }
-    return wifi;
+    const only = new URLSearchParams(location.search).get("connection");
+    return only === "wifi" ? wifi : only === "server" ? server : auto;
 }

@@ -1,6 +1,5 @@
 /**
- * A simulated mower that speaks the direct link as the firmware of today (wiki
- * Mower-Protocol 0.4, §17). For the simulated server (simServer.ts) it takes the
+ * A simulated mower that speaks the direct link (wiki Mower-Protocol 0.7, §17). For the simulated server (simServer.ts) it takes the
  * same commands on a second side, with the rules of that side (0.7, §5.1). Only dev/server.ts and the tests import it, so it is never
  * in the production build. Written from the contract, not from the app's code.
  * (cmd/devsim is the other simulator: the mower on MQTT.)
@@ -43,9 +42,49 @@ const LINK_LOST_MS = 5000;
 const REMEMBER_MS = 120_000;
 const MAX_MESSAGE = 4096;
 const MAX_CERT = 8192;
+const RESTART_MS = 200;
+/** The examples of §8 and §8.1. */
+const CONDITION: Record<"status" | "tasks" | "memory" | "network" | "geometry", Json> = {
+    status: {
+        uptime: 86412,
+        reset: "power_on",
+        clock: true,
+        temperature: 48.5,
+        load: [12.0, 31.5],
+        gateway: "rmx-mower-gateway,1.0.0,14d02ee",
+        log_level: "warning",
+        crash_report: false,
+        parts: { motors: true, gnss: true, gateway: true, modem: null, wifi: true },
+    },
+    tasks: {
+        count: 24,
+        tasks: [
+            { name: "motion", core: 1, priority: 20, cpu: 11.8, stack_free: 1820 },
+            { name: "control", core: null, priority: 10, cpu: 2.1, stack_free: 3104 },
+        ],
+    },
+    memory: {
+        internal: { total: 524288, free: 201344, min_free: 180224, largest: 114688 },
+        psram: { total: 33554432, free: 31457280, min_free: 30408704, largest: 30932992 },
+        nvs: { nvs: 62.5, identity: 18.0 },
+    },
+    network: {
+        lte: { up: true, seconds: 5210, rssi: -71, error: null },
+        server: { up: true, seconds: 5195, error: null },
+        ntrip: { up: false, seconds: 42, error: "The caster refused the login" },
+        wifi: { up: true, clients: 1, link: false },
+    },
+    geometry: {
+        outline: [[-0.15, 0.1375], [-0.15, -0.1375], [0.43, -0.1375], [0.43, 0.1375]],
+        wheels: { track_width: 0.375, diameter: 0.3, width: 0.05 },
+        antenna: [0.18, 0],
+        blades: [{ centre: [0.18, 0], diameter: 0.22 }],
+        cut_width: 0.22,
+    },
+};
 const DEFAULT_LIMITS: Limits = { max: 1.0, transit: 0.8, edge: 0.3, fill: 0.5, manual: 0.8 };
 /** Between the tire centers, wiki Mower-Hardware. */
-const WHEEL_DISTANCE_M = 0.37;
+const WHEEL_DISTANCE_M = 0.375;
 const WHEEL_ACCEL = 2; // m/s²
 const BLADE_UP = 1800; // RPM per second: about 1.7 s to 3000
 const BLADE_DOWN = 1400;
@@ -85,6 +124,9 @@ export class SimMower {
     down = false;
     /** The fault that clear_fault can't clear, because its cause is still there. */
     faultStays = false;
+    /** Firmware from before §8.1: it does not know the commands that read the condition. */
+    oldFirmware = false;
+    boot = 1;
 
     private client: SimSocket | null = null;
     private server: SimSocket | null = null;
@@ -271,6 +313,18 @@ export class SimMower {
                 return {};
             case "speed_limit":
                 return this.setLimits(c.limits);
+            case "restart":
+                inControl();
+                only("idle", "fault");
+                setTimeout(() => this.restart(), RESTART_MS);
+                return {};
+            case "status":
+            case "tasks":
+            case "memory":
+            case "network":
+            case "geometry":
+                if (this.oldFirmware) throw new Refused("unknown_cmd", `Unknown command ${c.cmd}`);
+                return structuredClone(CONDITION[c.cmd]);
             case "cert":
                 if (side === "server") throw new Refused("unknown_cmd", "Only over the direct link");
                 only("idle", "fault");
@@ -278,6 +332,15 @@ export class SimMower {
             default:
                 throw new Refused("unknown_cmd", `Unknown command ${String(c.cmd)}`);
         }
+    }
+
+    /** The link breaks, and the mower comes back with a new boot value. */
+    private restart(): void {
+        const phone = this.client;
+        this.client = null;
+        phone?.terminate();
+        this.boot++;
+        this.enter("idle");
     }
 
     private blade(c: Json): Json {
@@ -422,8 +485,8 @@ export class SimMower {
 
     state(): Json {
         return {
-            protocol: "0.4",
-            boot: 1,
+            protocol: "0.7",
+            boot: this.boot,
             firmware: "0.0.0-sim",
             previous: null,
             partition: "ota_0",

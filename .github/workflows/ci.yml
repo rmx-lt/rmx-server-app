@@ -98,6 +98,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # For the browser test of the driving screen against the real server.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+        working-directory: web
       # The settings come from the .env copied above (the tests load it).
       - run: go test -tags integration -count=1 ./...
       # The page that gives a mower its access, in the runner's Chrome, with the
