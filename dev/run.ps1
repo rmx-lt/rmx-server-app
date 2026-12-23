@@ -93,12 +93,10 @@ if (-not ($caVars | Where-Object { $dotenv[$_] -or [Environment]::GetEnvironment
     $env:DIRECT_CERT_DIR = '.dev/ca/direct-certs'
 }
 
-# Signed test images to upload in the app, and the fingerprint of their key.
-if (-not $dotenv.FIRMWARE_KEY_SHA256 -and -not $env:FIRMWARE_KEY_SHA256) {
-    $env:FIRMWARE_KEY_SHA256 = & $sim firmware -dir .dev/firmware 1.1.0 1.2.0
-    if ($LASTEXITCODE -ne 0) { throw 'devsim firmware failed' }
-    Say 'firmware images to upload: .dev/firmware/1.1.0.bin and 1.2.0.bin'
-}
+# Test images to upload in the app.
+& $sim firmware -dir .dev/firmware 1.1.0 1.2.0
+if ($LASTEXITCODE -ne 0) { throw 'devsim firmware failed' }
+Say 'firmware images to upload: .dev/firmware/1.1.0.bin and 1.2.0.bin'
 
 # Dev login with password 123. The CLI refuses passwords under 12 characters
 # (production rule), so create the user with a throwaway one (this also runs the

@@ -110,12 +110,11 @@ func parseChunk(v json.RawMessage) (uint32, string) {
 
 // Service serves the two sets of files and keeps the firmware versions.
 type Service struct {
-	pool *db.Pool
-	// key is the SHA-256 of the public key of the images; nil refuses every upload.
-	key *[32]byte
-	// inUse lists the versions that must stay: a mower runs them or updates to them.
-	inUse     func(context.Context) ([]string, error)
+	pool      *db.Pool
+	mowers    Mowers
 	uploading sync.Mutex
+	// refused is the file of a release that is no good: its id at GitHub.
+	refused   int64
 	downloads downloads
 
 	// path returns the stored file of a path id and its SHA-256, or ErrNotFound.
@@ -124,11 +123,10 @@ type Service struct {
 	firmware func(ctx context.Context, version string, index uint32) (Meta, []byte, error)
 }
 
-// New returns a Service on the pool. key is the SHA-256 of the public key of
-// the images, or nil; inUse lists the versions that must not be deleted.
-func New(pool *db.Pool, key *[32]byte, inUse func(context.Context) ([]string, error)) *Service {
+// New returns a Service on the pool.
+func New(pool *db.Pool, mowers Mowers) *Service {
 	return &Service{
-		pool: pool, key: key, inUse: inUse,
+		pool: pool, mowers: mowers,
 		path: func(ctx context.Context, id string) ([]byte, [32]byte, error) { return getPath(ctx, pool, id) },
 		firmware: func(ctx context.Context, version string, index uint32) (Meta, []byte, error) {
 			return firmwareChunk(ctx, pool, version, index)

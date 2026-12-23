@@ -47,14 +47,14 @@ func (d *mqttDevice) download(set transfer.Set, file string) []byte {
 
 func TestTransferServesFirmwareAndPathFilesSideBySide(t *testing.T) {
 	t.Parallel()
-	fw := newSigner(t)
-	image := fw.image("1.0.0", 9000) // 3 chunks with the signature
+	fw := newImages(t)
+	image := fw.image("1.0.0", 9000) // 3 chunks
 	path := []byte(`{"path":"j-1","segments":[{"type":"transit","points":[[54.1,25.1]]}]}`)
 	pool := newDatabase(t)
 	if err := transfer.StorePath(context.Background(), pool, "j-1", path); err != nil {
 		t.Fatal(err)
 	}
-	app := startAppOptions(t, pool, appOptions{env: map[string]string{"FIRMWARE_KEY_SHA256": fw.key}})
+	app := startApp(t, pool)
 	if status, body := app.upload(app.http, "/api/firmware", image); status != 201 {
 		t.Fatalf("upload: %d %s", status, body)
 	}

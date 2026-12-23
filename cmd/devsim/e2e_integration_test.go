@@ -554,7 +554,7 @@ func TestMowerOverMQTT(t *testing.T) {
 	})
 
 	t.Run("firmware update over chunk transfer", func(t *testing.T) {
-		img := fwImage("0.9.1", 20000)
+		img := testImage("0.9.1", 20000)
 		s.mu.Lock()
 		s.files["fw/0.9.1.bin"] = img
 		s.mu.Unlock()

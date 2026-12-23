@@ -27,8 +27,10 @@ var publicRoutes = []string{
 	// the secret of the first. Both have a budget per address.
 	"POST /api/mower-codes",
 	"POST /api/mower-codes/collect",
-	// A script has no session: it needs an upload token, which opens only this.
+	// A script has no session: it needs an upload token, which opens only these.
 	"POST /api/firmware/upload",
+	"POST /api/firmware/update",
+	"GET /api/firmware/update/{mower}",
 }
 
 func testApp(staticDir string) *app {
@@ -37,7 +39,7 @@ func testApp(staticDir string) *app {
 		auth:     auth.New(nil),
 		planning: planning.New(nil),
 		mower:    mower.New(nil, nil),
-		files:    transfer.New(nil, nil, nil),
+		files:    transfer.New(nil, nil),
 		ws:       ws.New(context.Background(), nil),
 	}
 	if staticDir != "" {

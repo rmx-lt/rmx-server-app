@@ -125,13 +125,13 @@ func at(north float64) [2]float64 { return [2]float64{originLat + north/111320, 
 
 // commandsApp is a server with firmware images, two paths and caster settings.
 func commandsApp(t *testing.T) (app *testApp, path []byte) {
-	fw := newSigner(t)
+	fw := newImages(t)
 	pool := newDatabase(t)
 	path, _ = json.Marshal(params{"path": "p-1", "segments": []any{params{"type": "transit", "points": [][2]float64{at(0), at(0.3)}}}})
 	if err := transfer.StorePath(context.Background(), pool, "p-1", path); err != nil {
 		t.Fatal(err)
 	}
-	app = startAppOptions(t, pool, appOptions{env: map[string]string{"FIRMWARE_KEY_SHA256": fw.key,
+	app = startAppOptions(t, pool, appOptions{env: map[string]string{
 		"NTRIP_HOST": "caster.example", "NTRIP_MOUNTPOINT": "MOUNT", "NTRIP_USER": "rover", "NTRIP_PASSWORD": "caster-secret-for-the-test"}})
 	for _, version := range []string{"2.0.0", "3.0.0"} {
 		if status, body := app.upload(app.http, "/api/firmware", fw.image(version, 12000)); status != 201 {
@@ -223,7 +223,7 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		m.done("restart", nil)
 		m.waitFor("the restart", func() bool { return m.state().Boot == boot+1 })
 		eq(t, m.done("status", nil)["reset"].(string), "restart")
-		if r := m.done("ota", params{"version": "2.0.0", "size": 12288}); r["version"] != "2.0.0" || r["previous"] != "0.0.0-sim" {
+		if r := m.done("ota", params{"version": "2.0.0", "size": 12000}); r["version"] != "2.0.0" || r["previous"] != "0.0.0-sim" {
 			t.Errorf("ota %v", r)
 		}
 

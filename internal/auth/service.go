@@ -335,8 +335,8 @@ func DeleteUser(ctx context.Context, pool *db.Pool, username string) error {
 
 // ---- Upload tokens -----------------------------------------------------------
 
-// CreateUploadToken makes a token that can only upload firmware. It replaces
-// an older token of that name. Only its hash is stored.
+// CreateUploadToken makes a token that can only upload firmware and update a
+// mower. It replaces an older token of that name. Only its hash is stored.
 func CreateUploadToken(ctx context.Context, pool *db.Pool, name string) (SessionToken, error) {
 	name = NormalizeUsername(name)
 	if err := CheckUsername(name); err != nil {

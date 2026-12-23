@@ -96,7 +96,7 @@ export class Rig {
     }
 
     /** A server with its own dev web server. The cookies of two hosts are apart. */
-    async startSite(host: string, more: Record<string, string>): Promise<Site> {
+    async startSite(host: string, more: Record<string, string> = {}): Promise<Site> {
         const [web, api] = [await freePort(), await freePort()];
         const url = `http://${host}:${web}`;
         const server = `http://127.0.0.1:${api}`;

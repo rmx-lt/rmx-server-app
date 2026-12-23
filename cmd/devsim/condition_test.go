@@ -146,7 +146,7 @@ func TestTheFirstErrorIsReported(t *testing.T) {
 	expect("d", "ota", "not_in_control", `"version":"1"`, future) // and it is the wrong mode
 	r.cmd("s", "stop")
 	expect("e", "blade", "wrong_mode", `"on":true,"rpm":1`) // and no setpoints arrive
-	r.files["fw/1.bin"] = fwImage("1", 9000)
+	r.files["fw/1.bin"] = testImage("1", 9000)
 	r.drop["fw"] = 1
 	r.cmd("o", "ota", `"version":"1"`)
 	r.wantAck("o", "accepted", "")

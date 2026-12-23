@@ -6,6 +6,7 @@ package core
 import (
 	"context"
 	"sync/atomic"
+	"time"
 )
 
 // UserID is a row id in the users table.
@@ -108,4 +109,14 @@ func ValidID(id string) bool {
 		}
 	}
 	return true
+}
+
+// Update is a firmware update of a mower: the mower domain follows the command,
+// and the transfer domain adds the download.
+type Update struct {
+	Version   string
+	StartedAt time.Time
+	// Open: it runs. Done: the new version runs. Neither: it failed, see Error.
+	Open, Done     bool
+	Error, Message *string
 }
