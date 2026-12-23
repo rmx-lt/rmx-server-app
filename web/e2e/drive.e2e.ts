@@ -439,6 +439,7 @@ for (const { connection, size } of RUNS) {
         test.skipIf(!!REAL || connection.param !== "wifi" || size.name === "phone-side")("without a choice: the Wi-Fi when it is there, else the server", async () => {
             // A new browser: after a touch with two fingers, the emulated touch of Chrome does not reach the next page that it loads.
             const before = page;
+            await before.evaluate(`void (location.href = "about:blank")`); // it would take the link back
             page = new Browser(size);
             try {
                 await page.open();
