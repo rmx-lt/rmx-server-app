@@ -238,6 +238,25 @@ for (const { connection, size } of RUNS) {
             await stands();
         }, 30_000);
 
+        test("the stick stays with the hand that holds it, when the page changes under it", async () => {
+            const j = await page.ready("Joystick");
+            await page.down(j.x, j.y);
+            // Chrome ends the capture of a mouse when the page changes under it before the first move.
+            await page.evaluate(`document.querySelector("[aria-label^=Joystick]").style.marginTop = "1px"`);
+            await sleep(300);
+            await page.move(j.x, j.y - (j.width / 2) * 0.64);
+            await reported("moving", (r) => r.left > 0.15);
+            await page.up();
+            await stands();
+            await page.evaluate(`document.querySelector("[aria-label^=Joystick]").style.marginTop = ""`);
+            // A mouse that was pressed elsewhere holds nothing.
+            if (!size.touch) {
+                await page.move(j.x, j.y - 40);
+                await page.releaseAll();
+                await stands();
+            }
+        }, 30_000);
+
         test("the blade starts after a hold, changes its speed, and stops with one tap", async () => {
             await page.slide("Blade speed", 1000, 3000);
             await page.tap("Hold to start the blade", 400);
@@ -245,6 +264,8 @@ for (const { connection, size } of RUNS) {
             expect(await page.find("Stop the blade")).toBeNull(); // too short
             await page.tap("Hold to start the blade", 1300);
             await page.ready("Stop the blade"); // lifting the finger did not stop it
+            // Also not when the button changed between the lift and its click.
+            await page.evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Stop the blade").dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }))`);
             await reported("1000 RPM", (r) => Math.abs(r.blade - 1000) < 100);
             await stick(0, 1);
             await reported("moving", (r) => r.left > 0.15);

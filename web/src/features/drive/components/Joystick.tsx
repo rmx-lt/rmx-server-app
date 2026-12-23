@@ -12,13 +12,25 @@ interface JoystickProps {
 export default function Joystick({ x, y, disabled, onMove }: JoystickProps) {
     /** The finger that holds it; others are ignored. */
     const finger = useRef<number | null>(null);
+    /** The browser took this one away, and it did not leave the joystick since. */
+    const lost = useRef<number | null>(null);
 
     // After a stop, the finger that still lies on it must not drive on.
     useEffect(() => {
-        if (disabled) finger.current = null;
+        if (disabled) finger.current = lost.current = null;
     }, [disabled]);
 
+    const take = (e: PointerEvent<HTMLDivElement>) => {
+        finger.current = e.pointerId;
+        lost.current = null;
+        e.currentTarget.setPointerCapture(e.pointerId);
+    };
     const move = (e: PointerEvent<HTMLDivElement>) => {
+        // Chrome ends the capture when the page changes under a pressed mouse that did not move yet.
+        if (lost.current === e.pointerId) {
+            if (e.buttons & 1) take(e);
+            else lost.current = null;
+        }
         if (finger.current !== e.pointerId) return;
         const box = e.currentTarget.getBoundingClientRect();
         // The knob stays inside the circle, so its middle travels 64 % of the radius.
@@ -41,14 +53,19 @@ export default function Joystick({ x, y, disabled, onMove }: JoystickProps) {
             aria-disabled={disabled}
             onPointerDown={(e) => {
                 if (disabled || finger.current !== null || e.button !== 0) return;
-                finger.current = e.pointerId;
-                e.currentTarget.setPointerCapture(e.pointerId);
+                take(e);
                 move(e);
             }}
             onPointerMove={move}
             onPointerUp={release}
             onPointerCancel={release}
-            onLostPointerCapture={release}
+            onLostPointerCapture={(e) => {
+                if (finger.current === e.pointerId) lost.current = e.pointerId;
+                release(e);
+            }}
+            onPointerLeave={() => {
+                lost.current = null;
+            }}
             className={`relative aspect-square w-48 shrink-0 self-center touch-none rounded-full border-2 border-line-strong bg-raised @lg:w-44 ${disabled ? "opacity-50" : "cursor-grab active:cursor-grabbing"}`}
         >
             <div aria-hidden className="absolute inset-x-0 top-1/2 h-px bg-line-strong" />

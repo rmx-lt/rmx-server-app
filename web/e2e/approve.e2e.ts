@@ -318,8 +318,11 @@ describe("laptop without a mouse", () => {
         await says("Code of the mower");
         await tabTo("Code of the mower");
         await page.type(code);
+        // The heading has the focus from the moment it is there: later, it would take it from the keys below.
+        await page.evaluate(`(() => { new MutationObserver((_, o) => { const h = document.querySelector("h1"); if (!h?.textContent.startsWith("Which mower")) return; window.focusOnStep = document.activeElement === h; o.disconnect(); }).observe(document.body, { childList: true, subtree: true, characterData: true }); return 1; })()`);
         await page.press("Enter");
         await says("Which mower is this?");
+        expect(await page.evaluate<boolean>("window.focusOnStep")).toBe(true);
         // One Tab goes to the first name, and the arrow keys choose.
         await page.press("Tab");
         await page.press("Space");
