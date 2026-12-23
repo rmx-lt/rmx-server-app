@@ -35,9 +35,10 @@ const TICK_MS = 20;
 const TELEMETRY_MS = 200;
 /** Through the server, by mode (§7.2). */
 const SERVER_TELEMETRY_MS = { idle: 10_000, manual: 250, fault: 250 };
+/** Through the server; also the most that it may be in the future. */
 const SETPOINT_MAX_AGE_S = 1;
 const PING_MS = 1000;
-const SETPOINT_TIMEOUT_MS = 500;
+const SETPOINT_TIMEOUT_MS = 400;
 const LINK_LOST_MS = 5000;
 const REMEMBER_MS = 120_000;
 const MAX_MESSAGE = 4096;
@@ -418,7 +419,7 @@ export class SimMower {
     private drive(d: unknown, side: Side): void {
         if (!isObject(d) || !isNumber(d.v) || !isNumber(d.w) || !isNumber(d.seq)) return;
         if (this.mode !== "manual" || this.control !== side) return;
-        if (side === "server" && !(Date.now() / 1000 - Number(d.time) <= SETPOINT_MAX_AGE_S)) return;
+        if (side === "server" && !(isNumber(d.time) && Math.abs(Date.now() / 1000 - d.time) <= SETPOINT_MAX_AGE_S)) return;
         if (this.lastSeq !== null && d.seq <= this.lastSeq) return;
         this.lastSeq = d.seq;
         this.setpoints++;

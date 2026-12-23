@@ -147,7 +147,7 @@ func TestNoClockRefusesExpiry(t *testing.T) {
 
 // ---- live driving (§9) ----------------------------------------------------------------
 
-func TestLiveDrivingMovesAndStopsWithin500ms(t *testing.T) {
+func TestLiveDrivingMovesAndStopsAfter400ms(t *testing.T) {
 	r := newRig(t).online()
 	r.cmd("m", "manual_start")
 	r.events()
@@ -162,17 +162,17 @@ func TestLiveDrivingMovesAndStopsWithin500ms(t *testing.T) {
 		t.Fatalf("speed %.2f", r.m.ap.speed)
 	}
 
-	// The setpoints stop. Up to 0.5 s the last one holds; at 0.5 s the motors stop.
-	r.advance(300 * time.Millisecond) // 0.4 s since the last setpoint
+	// The setpoints stop. Up to 0.4 s the last one holds; at 0.4 s the motors stop.
+	r.advance(280 * time.Millisecond) // 0.38 s since the last setpoint
 	if r.m.ap.speed == 0 {
 		t.Fatal("stopped before the timeout")
 	}
 	if len(r.events()) != 0 {
 		t.Fatal("event before the timeout")
 	}
-	r.advance(100 * time.Millisecond) // 0.5 s
+	r.advance(20 * time.Millisecond) // 0.4 s
 	if r.m.ap.speed != 0 || r.m.ap.omega != 0 {
-		t.Fatalf("not stopped within 0.5 s of the last setpoint: %.2f", r.m.ap.speed)
+		t.Fatalf("not stopped 0.4 s after the last setpoint: %.2f", r.m.ap.speed)
 	}
 	evs := r.events()
 	if len(evs) != 1 || evs[0]["event"] != "drive_timeout" {
@@ -188,11 +188,8 @@ func TestLiveDrivingMovesAndStopsWithin500ms(t *testing.T) {
 	}
 	// The next valid setpoint moves it again, whatever its seq.
 	x := r.m.ap.x
-	r.driveFor(&seq, time.Second, 0.4, 0)
 	seq = 0
-	r.driveFor(&seq, 0, 0, 0)
-	r.drive(1, 0.4, 0)
-	r.advance(500 * time.Millisecond)
+	r.driveFor(&seq, time.Second, 0.4, 0)
 	if r.m.ap.x <= x+0.1 {
 		t.Fatal("did not move again")
 	}
@@ -206,7 +203,7 @@ func TestLiveDrivingTimeoutSwitchesBladeOff(t *testing.T) {
 	if !r.m.ap.blade {
 		t.Fatal("blade not on")
 	}
-	r.advance(600 * time.Millisecond)
+	r.advance(400 * time.Millisecond)
 	if r.m.ap.blade {
 		t.Fatal("blade still on after a drive timeout")
 	}
@@ -250,12 +247,24 @@ func TestLiveDrivingSetpointRules(t *testing.T) {
 		t.Fatal("a setpoint 0.5 s old was dropped")
 	}
 
+	// Its age is not known: dropped. A clock that is a little ahead is normal.
+	r.toMower("drive", []byte(`{"seq":14,"v":0.2,"w":0}`))
+	r.toMower("drive", []byte(`{"seq":14,"time":null,"v":0.2,"w":0}`))
+	r.toMower("drive", []byte(`{"seq":14,"time":`+jsonNum(tf(r.now)+1.5)+`,"v":0.2,"w":0}`))
+	if r.m.ap.tgtV != 0.1 {
+		t.Fatal("a setpoint without a time, or from the future, was applied")
+	}
+	r.toMower("drive", []byte(`{"seq":14,"time":`+jsonNum(tf(r.now)+0.5)+`,"v":0.2,"w":0}`))
+	if r.m.ap.tgtV != 0.2 {
+		t.Fatal("a setpoint 0.5 s in the future was dropped")
+	}
+
 	// Clamped to the limits; w positive turns left (the heading decreases).
-	r.drive(14, 50, 50)
+	r.drive(15, 50, 50)
 	if r.m.ap.tgtV != maxSpeed || r.m.ap.tgtW != maxTurn {
 		t.Fatalf("not clamped: %.2f %.2f", r.m.ap.tgtV, r.m.ap.tgtW)
 	}
-	r.drive(15, 0, 1)
+	r.drive(16, 0, 1)
 	h := r.m.ap.heading
 	r.advance(300 * time.Millisecond)
 	if d := wrap180(r.m.ap.heading - h); d >= 0 {
@@ -264,7 +273,7 @@ func TestLiveDrivingSetpointRules(t *testing.T) {
 
 	// Garbage is ignored.
 	r.toMower("drive", []byte(`not json`))
-	r.toMower("drive", []byte(`{"seq":16}`))
+	r.toMower("drive", []byte(`{"seq":17}`))
 }
 
 func jsonNum(f float64) string { return strconv.FormatFloat(f, 'f', 3, 64) }
@@ -281,14 +290,19 @@ func TestSeqForgottenOnModeEntry(t *testing.T) {
 	}
 }
 
-func TestDriveWithoutClockSkipsAgeCheck(t *testing.T) {
+func TestDriveWithoutClockIsDropped(t *testing.T) {
 	r := newRig(t)
 	r.m.setMQTT(true)
 	r.m.ap.mode = "manual"
 	r.m.ap.clockSet = false
-	r.m.ap.onDrive([]byte(`{"seq":1,"time":1,"v":0.2,"w":0}`), r.now)
+	r.drive(1, 0.2, 0)
+	if r.m.ap.tgtV != 0 || r.m.ap.driving {
+		t.Fatal("a setpoint was applied without a clock")
+	}
+	r.m.ap.clockSet = true
+	r.drive(1, 0.2, 0)
 	if r.m.ap.tgtV != 0.2 {
-		t.Fatal("age check applied without a clock")
+		t.Fatal("the same setpoint was dropped with a clock")
 	}
 }
 

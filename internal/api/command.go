@@ -84,7 +84,7 @@ type MsgCommand struct {
 // mower did can drive, until somebody sends stop; the setpoints of others are
 // dropped. A setpoint is not answered unless it failed; then the driving is
 // over. Stop sending to stop: the autopilot stops the motors by itself after
-// 0.5 s without one.
+// 0.4 s without one.
 type RequestDrive struct {
 	Device string `json:"device"`
 	// Forward speed, m/s; negative is backwards.

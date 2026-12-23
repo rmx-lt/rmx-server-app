@@ -738,18 +738,19 @@ mower), `time` is the server's clock. The server does not clamp `v` and `w`: it
 holds no constants about the hardware, and the mower clamps.
 
 **The server never repeats or keeps a setpoint.** So when they stop, for whatever
-reason, the mower stops by itself after 0.5 s (§9):
+reason, the mower stops by itself after 0.4 s (§9):
 
 | What happens | What the server does |
 |---|---|
 | The tab is closed, the page is frozen | Nothing arrives, so nothing goes out |
 | The network of the browser stalls, and the setpoints arrive later in one burst | It drops a setpoint that needed over 0.4 s longer than the fastest one, by `at` |
 | The broker is gone | The setpoint is answered with an error, and the driving is over. It does not go on when the broker is back |
-| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time` (§9) |
+| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time`, and those whose age it does not know (§9) |
 | The server restarts | It does not know a driver any more, and drops setpoints until the next Start |
 
 `internal/integration/devsim_drive_test.go` measures each case with the
-simulated mower. The wheels stand 0.45 to 0.51 s after the setpoints stop.
+simulated mower. The wheels stand 0.40 to 0.45 s after the last setpoint left the
+browser, and the test fails at 0.5 s, the goal of §9.
 
 **One browser drives.** To the mower, every browser is "the server". So the server
 lets only one WebSocket drive: the one whose `manual_start` (or `record_start`)
@@ -1415,7 +1416,7 @@ stand reports nothing for 5 s.
 
 - Setpoints go out only after the user pressed Start and while the mower
   reports `manual` under the control of this connection. The app sends 10 per second,
-  also zeros, because the blade stops after 0.5 s without one. The app sends no new
+  also zeros, because the blade stops after 0.4 s without one. The app sends no new
   setpoint while an older one waits in the socket.
 - A lost link, a hidden page, `stop`, a fault and another mode end the driving.
   The user presses Start again.
@@ -1778,7 +1779,7 @@ bridge link between the boards (§14) is not simulated.
   mode, `wrong_mode` otherwise), retained state, telemetry at the periods of its
   catalogue (at least 10 s in `idle`) with every key of §16.4 linked, events
   with `boot` and `seq`, live driving on `drive` (the setpoint rules
-  and the 0.5 s timeout of §9), border recording in batches (§10), `follow`
+  and the 0.4 s timeout of §9), border recording in batches (§10), `follow`
   (`reverse`, `type`; `transit` when it is absent, `bad_request` for an unknown
   type), and paths: `path_start` downloads `<path>.json` over
   `path/…`, checks size and SHA-256, drives to the start with the
@@ -2055,7 +2056,7 @@ dropped, and the topics of the time before protocol 0.5, which do nothing.
 The simulated mower has its own tests in `cmd/devsim`. The unit tests run the
 mower on a fake clock and play the server over the same topics: the state
 machine of [Mower-Protocol](Mower-Protocol) §8 (every command in every mode),
-the command id memory and lost acks, who is in control, the blade speed, live driving and its 0.5 s timeout,
+the command id memory and lost acks, who is in control, the blade speed, live driving and its 0.4 s timeout,
 recording, paths with chunk download and retry, pauses and faults, monitor
 streams and their budget, and the catalogue checked against §16.4 and §16.5.
 `e2e_integration_test.go` (in the integration run) starts devsim against the
