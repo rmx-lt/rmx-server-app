@@ -152,6 +152,40 @@ func TestServesClientFilesAtRoot(t *testing.T) {
 
 // ---- Login and sessions ---------------------------------------------------------------
 
+// A job that runs while a migration drops its table crashes the database server (rmx-server-app#251).
+func TestNoTimescaleJobRunsDuringMigrations(t *testing.T) {
+	t.Parallel()
+	pool := newDatabase(t)
+	ctx := context.Background()
+	schedulers := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND backend_type LIKE 'TimescaleDB Background Worker Scheduler%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The scheduler, which starts the jobs, began after the last migration.
+	eventuallyLong(t, "the scheduler of the jobs", func() bool { return schedulers() == 1 })
+	var after bool
+	if err := pool.QueryRow(ctx, `SELECT backend_start > (SELECT max(tstamp) FROM goose_db_version)::timestamptz FROM pg_stat_activity
+		WHERE datname = current_database() AND backend_type LIKE 'TimescaleDB Background Worker Scheduler%'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if !after {
+		t.Error("the jobs ran during the migrations")
+	}
+	// A migration run that ended too early left them stopped. The next one starts them again.
+	if _, err := pool.Exec(ctx, `SELECT _timescaledb_functions.stop_background_workers()`); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, schedulers(), 0)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyLong(t, "the scheduler of the jobs", func() bool { return schedulers() == 1 })
+}
+
 func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 	t.Parallel()
 	pool := newDatabase(t) // fully migrated by goose

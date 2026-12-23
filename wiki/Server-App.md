@@ -73,6 +73,14 @@ A database the earlier Rust version migrated with sqlx is adopted on the first
 start: its versions are copied from `_sqlx_migrations` into goose's table, which
 stays, so nothing runs twice.
 
+The background jobs of TimescaleDB (compression and retention) stand still while
+migrations run, and start again after them. A retention job that reads its table while a
+migration drops it crashes with a segmentation fault. PostgreSQL then
+closes all connections of all databases and restarts. TimescaleDB 2.30.2 and 2.32.3 have this fault
+(https://github.com/rmx-lt/rmx-server-app/issues/251). So drop a table that has a policy
+only in a migration, never by hand while the jobs run. The user of `DATABASE_URL`
+must be a superuser, because only a superuser can stop the jobs.
+
 | Table | Kind | Columns |
 |---|---|---|
 | `users` | plain table | `id`, `username` (lower case, unique), `password_hash` (Argon2id PHC string), `created_at`, `password_changed_at` |
