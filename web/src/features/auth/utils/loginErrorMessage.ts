@@ -1,4 +1,5 @@
 import type { ApiError } from "@/data/api/auth";
+import { formatWait } from "@/utils/formatWait";
 
 /** The message shown when a login attempt fails. */
 export function loginErrorMessage(status: number, body: ApiError | null, retryAfter: string | null): string {
@@ -11,9 +12,4 @@ export function loginErrorMessage(status: number, body: ApiError | null, retryAf
   }
   if (status === 403) return "This page's address is not allowed to log in (check ALLOWED_ORIGINS).";
   return body?.message ?? `Login failed (HTTP ${status}).`;
-}
-
-function formatWait(seconds: number): string {
-  if (seconds < 90) return `${Math.ceil(seconds)} s`;
-  return `${Math.ceil(seconds / 60)} min`;
 }

@@ -44,7 +44,7 @@ type apState struct {
 	Recording  *string            `json:"recording"`
 	Fault      *faultInfo         `json:"fault"`
 	SpeedLimit map[string]float64 `json:"speed_limit"`
-	CertUntil  *float64           `json:"cert_until"` // null: no direct link in the simulator
+	CertUntil  *int64             `json:"cert_until"`
 	Time       *float64           `json:"time"`
 }
 
@@ -129,6 +129,7 @@ type autopilot struct {
 	onlineAt   time.Time // since when it is online or offline
 	logLevel   string    // §19.2
 	logUntil   time.Time // when the level is warning again; zero: it holds
+	logs       logBuffer
 	confirm    *pendingOTA
 
 	// live driving (§9)
@@ -178,6 +179,7 @@ func newAutopilot(cfg simConfig, sw *switches, sv *store, out sink) *autopilot {
 	a.pathDL = newDownloader(func(p []byte) { a.out("path/req", 1, false, p) })
 	a.fwDL = newDownloader(func(p []byte) { a.out("fw/req", 1, false, p) })
 	a.pathDL.timeout, a.fwDL.timeout = cfg.dlTimeout, cfg.dlTimeout
+	a.fwDL.delay = func() time.Duration { return sw.downloadDelay }
 	a.confirm = a.st.PendingOTA
 	a.startUp(cfg.clock(), "power_on")
 	return a
@@ -206,6 +208,8 @@ func (a *autopilot) startUp(now time.Time, reason string) {
 	a.recv.reset()
 	a.bootReason = reason
 	a.onlineAt, a.logLevel, a.logUntil = now, "warning", time.Time{}
+	a.logs = logBuffer{}
+	a.logf("warning", "main", "started: %s, firmware %s", reason, a.version)
 	a.event("boot", map[string]any{"firmware": a.version, "reason": reason})
 }
 
@@ -274,6 +278,7 @@ func (a *autopilot) onCommand(payload []byte, now time.Time) {
 		return
 	}
 	slog.Info("<- cmd", "id", env.id, "cmd", env.cmd, "mode", a.mode)
+	a.logf("debug", "command", "command %s in mode %s", env.cmd, a.mode)
 	r := a.recv
 	if !slices.Contains(autopilotCmds, env.cmd) || (a.sw.oldFirmware && slices.Contains(oldFirmwareLacks, env.cmd)) {
 		r.fail(env, "unknown_cmd", "unknown command "+env.cmd)
@@ -775,6 +780,7 @@ func (a *autopilot) enterFault(code string, now time.Time) {
 	a.setMode("fault")
 	a.fault = &faultInfo{Code: code, Message: faultMessages[code]}
 	a.blade, a.speed, a.omega = false, 0, 0
+	a.logf("error", "motion", "fault %s: %s", code, faultMessages[code])
 	a.event("fault", map[string]any{"code": code, "message": faultMessages[code]})
 }
 
@@ -786,7 +792,7 @@ func (a *autopilot) publishState(now time.Time) {
 		control = &a.control
 	}
 	s := apState{Protocol: protocolVersion, Boot: a.st.Boot, Firmware: a.version, Previous: a.st.Previous,
-		Partition: a.st.Partition, Mode: a.mode, Control: control, Paused: a.paused, Path: a.pathID, Recording: a.recording, Fault: a.fault, SpeedLimit: a.limits()}
+		Partition: a.st.Partition, Mode: a.mode, Control: control, Paused: a.paused, Path: a.pathID, Recording: a.recording, Fault: a.fault, SpeedLimit: a.limits(), CertUntil: a.cfg.certUntil}
 	key, _ := json.Marshal(s)
 	if string(key) == a.lastState {
 		return

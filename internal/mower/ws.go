@@ -8,7 +8,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/ws"
 )
 
-// RegisterWS adds the mower requests (devices, device, metric_history, drive,
+// RegisterWS adds the mower requests (devices, device, metric_history, command, mower_link, drive,
 // monitor_watch, monitor_unwatch) to the WebSocket. The pushes (device_changed, telemetry) go out through the Pusher
 // the Service was created with, which is the same ws.Server.
 func RegisterWS(s *ws.Server, svc *Service) {
@@ -20,6 +20,13 @@ func RegisterWS(s *ws.Server, svc *Service) {
 	})
 	ws.Handle(s, func(ctx context.Context, _ core.CurrentUser, req api.RequestMetricHistory) (any, error) {
 		return svc.History(ctx, req)
+	})
+	ws.Handle(s, func(ctx context.Context, user core.CurrentUser, req api.RequestCommand) (any, error) {
+		c, err := svc.SendCommand(ctx, user, req.Device, api.CommandRequest{Cmd: req.Cmd, Params: req.Params})
+		return api.RpcCommand{Command: c}, err
+	})
+	ws.Handle(s, func(ctx context.Context, _ core.CurrentUser, req api.RequestMowerLink) (any, error) {
+		return svc.Link(ctx, req.Device)
 	})
 	// A setpoint is not answered unless it failed: at 10 Hz, an answer to each is noise.
 	ws.Handle(s, func(ctx context.Context, _ core.CurrentUser, req api.RequestDrive) (any, error) {

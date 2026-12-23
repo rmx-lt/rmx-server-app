@@ -36,7 +36,7 @@ type contract struct {
 // contracts holds every domain, by its name below internal/.
 var contracts = map[string]contract{
 	"auth": {
-		tables: []string{"users", "sessions"},
+		tables: []string{"users", "sessions", "upload_tokens"},
 		api:    []string{"auth.go"},
 	},
 	"planning": {
@@ -44,13 +44,14 @@ var contracts = map[string]contract{
 		api:    []string{"planning.go"},
 	},
 	"mower": {
-		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent", "mower_certs", "mower_codes"},
-		api:     []string{"mower.go", "command.go", "enroll.go"},
-		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"},
-		mqttOut: []string{"cmd", "drive"},
+		tables:  []string{"devices", "catalogue_parts", "catalogues", "device_events", "metric_latest", "telemetry", "commands", "ntrip_sent", "mower_certs", "mower_codes", "mower_logs", "crash_reports", "mower_geometry"},
+		api:     []string{"mower.go", "command.go", "enroll.go", "logs.go", "geometry.go"},
+		mqttIn:  []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#", "log", "crash/info", "crash/chunk", "crash/res"},
+		mqttOut: []string{"cmd", "drive", "crash/req", "crash/done"},
 	},
 	"transfer": {
-		tables:  []string{"paths"},
+		tables:  []string{"paths", "firmware_images"},
+		api:     []string{"firmware.go"},
 		mqttIn:  []string{"fw/req", "path/req"},
 		mqttOut: []string{"fw/chunk", "fw/res", "path/chunk", "path/res"},
 	},
@@ -88,7 +89,7 @@ var mqttRegister = map[string]func(*mqtt.Client){
 // hand; TestPublishSuffixesComeFromMQTTGo keeps every builder in that one file.
 var mqttPublished = map[string]func() []string{
 	"mower": func() []string {
-		return []string{mower.CommandTopic, mower.DriveTopic}
+		return []string{mower.CommandTopic, mower.DriveTopic, mower.CrashRequestTopic, mower.CrashDoneTopic}
 	},
 	"transfer": func() []string {
 		var out []string

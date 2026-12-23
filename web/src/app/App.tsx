@@ -6,6 +6,8 @@ import { useAuthStore } from "@/features/auth/stores/authStore";
 import { useGeoAnchorStore } from "@/model/geoAnchorStore";
 import { useUiUnitOfMeasureStore } from "@/features/ui-manager/stores/uiUnitOfMeasureStore";
 import { openStartMap } from "@/features/map-manager/data/mapBridge";
+import ApproveWindow from "@/layouts/approve-window/ApproveWindow";
+import UpdateWindow from "@/layouts/update-window/UpdateWindow";
 import HomeWindow from "@/layouts/home-window/HomeWindow";
 import WorkbenchWindow from "@/layouts/workbench-window/WorkbenchWindow";
 import { usePageStore } from "@/model/pageStore";
@@ -36,7 +38,7 @@ export function App() {
   return <Workbench />;
 }
 
-/** Home or the workbench; mounted only while logged in. */
+/** Home, the workbench or a page for a mower; mounted only while logged in. */
 function Workbench() {
   const page = usePageStore((s) => s.page);
   useEffect(() => {
@@ -45,7 +47,8 @@ function Workbench() {
     resetSettings();
     useUiUnitOfMeasureStore.getState().initialize().catch(console.error);
     useGeoAnchorStore.getState().loadSystemGeoAnchor().catch(console.error);
-    openStartMap().catch(console.error);
+    // It ends on Home or the workbench. The pages for a mower stay.
+    if (!["approve", "update"].includes(usePageStore.getState().page)) openStartMap().catch(console.error);
     return () => {
       stopConnections();
     };
@@ -54,7 +57,7 @@ function Workbench() {
   return (
     <>
       <ShortcutManager />
-      {page === "home" ? <HomeWindow /> : <WorkbenchWindow />}
+      {page === "approve" ? <ApproveWindow /> : page === "update" ? <UpdateWindow /> : page === "home" ? <HomeWindow /> : <WorkbenchWindow />}
     </>
   );
 }

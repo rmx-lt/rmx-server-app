@@ -36,6 +36,8 @@ export class ApiRequestError extends Error {
         readonly status: number,
         readonly code: ErrorCode | "unreachable",
         message: string,
+        /** Seconds to wait (429), when the server says so. */
+        readonly retryAfter: number | null = null,
     ) {
         super(message);
         this.name = "ApiRequestError";
@@ -47,13 +49,14 @@ export function isConflict(err: unknown): boolean {
     return err instanceof ApiRequestError && err.code === "conflict";
 }
 
+/** The body goes out as JSON, or as it is when it is a file. */
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     let res: Response;
     try {
         res = await fetch(`/api${path}`, {
             method,
-            headers: body === undefined ? undefined : { "content-type": "application/json" },
-            body: body === undefined ? undefined : JSON.stringify(body),
+            headers: body === undefined || body instanceof Blob ? undefined : { "content-type": "application/json" },
+            body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
             cache: "no-store",
         });
     } catch {
@@ -61,7 +64,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
     }
     if (!res.ok) {
         const err = (await res.json().catch(() => null)) as ApiError | null;
-        throw new ApiRequestError(res.status, err?.code ?? "internal", err?.message ?? `HTTP ${res.status}`);
+        throw new ApiRequestError(res.status, err?.code ?? "internal", err?.message ?? `HTTP ${res.status}`, Number(res.headers.get("retry-after")) || null);
     }
     if (res.status === 204) return undefined as T;
     return (await res.json()) as T;

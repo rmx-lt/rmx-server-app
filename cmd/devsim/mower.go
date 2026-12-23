@@ -17,6 +17,7 @@ type simConfig struct {
 	version      string
 	statePath    string
 	clock        func() time.Time
+	certUntil    *int64 // the end of the link certificate in the state; null: none stored
 
 	usagePeriod time.Duration // telemetry period of the data usage and the signal (60 s in the contract)
 	restart     time.Duration // how long the mower is away on restart
@@ -59,7 +60,12 @@ type switches struct {
 	fault       string // a fault cause the mower detects until it is cleared
 	signal      int    // dBm
 	otaRollback bool
-	oldFirmware bool // the commands of oldFirmwareLacks are unknown
+	// downloadDelay is how long the mower waits before it asks for the next part of an image.
+	downloadDelay time.Duration
+	oldFirmware   bool // the commands of oldFirmwareLacks are unknown
+
+	// How many of the next messages go wrong (§19).
+	dropLogs, dropChunks, repeatChunks, damageChunks, cutChunks int
 }
 
 // mower is the simulated device. Every entry point takes the lock.
@@ -80,12 +86,12 @@ func newMower(cfg simConfig, out sink) *mower {
 	return m
 }
 
-// subscriptions are the topics the mower needs from the broker: its own six (§3)
+// subscriptions are the topics the mower needs from the broker: its own (§3)
 // and the server's status.
 func (m *mower) subscriptions() []string {
 	base := m.cfg.prefix + "/" + m.cfg.name + "/"
 	subs := []string{m.cfg.prefix + "/status/server"}
-	for _, t := range []string{"cmd", "drive", "path/chunk", "path/res", "fw/chunk", "fw/res"} {
+	for _, t := range []string{"cmd", "drive", "path/chunk", "path/res", "fw/chunk", "fw/res", "crash/req", "crash/done"} {
 		subs = append(subs, base+t)
 	}
 	return subs
@@ -123,7 +129,16 @@ func (m *mower) setMQTT(up bool) {
 //	battery <pct>       set the battery level
 //	signal <dBm>        the modem's signal; below -105 an ota is refused with low_signal
 //	ota-rollback on|off the next update does not confirm and is rolled back
+//	download-delay <ms> the wait between two parts of an image; 370 is about the speed of LTE
 //	old-firmware on|off the newer commands (geometry, status, …) get unknown_cmd
+//	log <text>          the mower writes a log line with the level warning
+//	log-flood N         N full log messages at once, against the limits
+//	drop-logs N         the next N log messages are lost
+//	crash <bytes>       the firmware crashes: a report of that size (1024 to 262144), and a restart
+//	drop-chunks N       the next N parts of a crash report are lost
+//	repeat-chunks N     the next N parts are sent twice
+//	cut-chunks N        half of the next N parts is missing
+//	damage-chunks N     a byte in the next N parts is wrong, which only the SHA-256 of the report shows
 func (m *mower) set(name, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -137,7 +152,39 @@ func (m *mower) set(name, value string) error {
 		}
 		return false, fmt.Errorf("%s: want on/off, got %q", name, value)
 	}
+	count := func(p *int) error {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			return fmt.Errorf("%s: want a number, got %q", name, value)
+		}
+		*p = n
+		return nil
+	}
 	switch name {
+	case "log":
+		m.ap.logf("warning", "switch", "%s", value)
+	case "log-flood":
+		var n int
+		if err := count(&n); err != nil {
+			return err
+		}
+		m.ap.floodLogs(min(n, 1000))
+	case "drop-logs":
+		return count(&m.sw.dropLogs)
+	case "drop-chunks":
+		return count(&m.sw.dropChunks)
+	case "repeat-chunks":
+		return count(&m.sw.repeatChunks)
+	case "cut-chunks":
+		return count(&m.sw.cutChunks)
+	case "damage-chunks":
+		return count(&m.sw.damageChunks)
+	case "crash":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < minCrash || n > maxCrash {
+			return fmt.Errorf("crash: want %d-%d bytes, got %q", minCrash, maxCrash, value)
+		}
+		m.ap.crash(n, now)
 	case "drop-acks":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 0 {
@@ -196,6 +243,12 @@ func (m *mower) set(name, value string) error {
 			return err
 		}
 		m.sw.otaRollback = on
+	case "download-delay":
+		var ms int
+		if err := count(&ms); err != nil {
+			return err
+		}
+		m.sw.downloadDelay = time.Duration(ms) * time.Millisecond
 	case "old-firmware":
 		on, err := onOff()
 		if err != nil {
@@ -208,5 +261,15 @@ func (m *mower) set(name, value string) error {
 	return nil
 }
 
+// now is what the mower does at this moment, for tests.
+func (m *mower) now() map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return map[string]any{
+		"mode": m.ap.mode, "control": m.ap.control, "left": m.ap.vl, "right": m.ap.vr, "blade": m.ap.blade,
+	}
+}
+
 // switchNames lists them for the help text.
-const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback old-firmware"
+const switchNames = "drop-acks link direct-link fix fault battery signal ota-rollback download-delay old-firmware " +
+	"log log-flood drop-logs crash drop-chunks repeat-chunks cut-chunks damage-chunks"

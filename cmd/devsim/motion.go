@@ -11,12 +11,10 @@ import (
 // follower, recording, a simple motion and battery model, telemetry.
 
 const (
-	maxSpeed     = 0.6   // the autopilot's own maximum, m/s
-	maxTurn      = 1.5   // rad/s
-	trackWidth   = 0.4   // m between the wheels
-	wheelCirc    = 0.628 // m
-	reachRadius  = 0.12  // m: a path point is reached within this
-	accelUp      = 1.5   // m/s²
+	maxSpeed     = 0.6  // the autopilot's own maximum, m/s
+	maxTurn      = 1.5  // rad/s
+	reachRadius  = 0.12 // m: a path point is reached within this
+	accelUp      = 1.5  // m/s²
 	accelDown    = 4.0
 	metresPerDeg = 111320.0
 	capacityWh   = 150.0
@@ -130,6 +128,7 @@ func (a *autopilot) step(now time.Time) {
 		a.confirmUpdate()
 	}
 	a.stepTelemetry(now)
+	a.stepLogs(now)
 	a.mon.step(now)
 	a.pathDL.tick(now)
 	a.fwDL.tick(now)
@@ -153,11 +152,14 @@ func (a *autopilot) stepLink(now time.Time) {
 		a.rawUp, a.linkSeen, a.lost, a.downSince = true, true, false, time.Time{}
 		a.lastState = ""
 		a.publishCatalogue()
+		a.offerCrash()
+		a.logf("info", "link_server", "the server link is up")
 	case !raw && a.rawUp:
 		a.rawUp, a.downSince = false, now
 	}
 	if !raw && !a.lost && !a.downSince.IsZero() && now.Sub(a.downSince) >= a.cfg.linkLost {
 		a.lost = true
+		a.logf("warning", "link_server", "the server link is lost")
 		a.onLinkLost(now)
 	}
 }
@@ -305,8 +307,8 @@ func (a *autopilot) integrate(dt float64) {
 	rad := a.heading * math.Pi / 180
 	a.x += a.speed * math.Sin(rad) * dt
 	a.y += a.speed * math.Cos(rad) * dt
-	a.vl = a.speed - a.omega*trackWidth/2
-	a.vr = a.speed + a.omega*trackWidth/2
+	a.vl = a.speed - a.omega*wheels.TrackWidth/2
+	a.vr = a.speed + a.omega*wheels.TrackWidth/2
 	target := 0.0
 	if a.blade {
 		target = a.bladeSet
@@ -503,9 +505,9 @@ func (a *autopilot) value(name string) any {
 	case "drive.right.speed":
 		return roundTo(a.vr, 2)
 	case "drive.left.rpm":
-		return int(math.Round(a.vl / wheelCirc * 60))
+		return int(math.Round(a.vl / (math.Pi * wheels.Diameter) * 60))
 	case "drive.right.rpm":
-		return int(math.Round(a.vr / wheelCirc * 60))
+		return int(math.Round(a.vr / (math.Pi * wheels.Diameter) * 60))
 	case "blade.on":
 		return a.blade
 	case "blade.rpm":

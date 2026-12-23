@@ -16,7 +16,7 @@ import (
 
 // All SQL of the mower domain, which owns the devices,
 // catalogue_parts, catalogues, device_events, metric_latest, telemetry,
-// commands, ntrip_sent, mower_certs and mower_codes tables. Each function runs on q: the pool, or a transaction from db.InTx.
+// commands, ntrip_sent, mower_certs, mower_codes, mower_logs, crash_reports and mower_geometry tables. Each function runs on q: the pool, or a transaction from db.InTx.
 
 var errNoDevice = errors.New("no such device")
 
@@ -257,6 +257,19 @@ func listDevices(ctx context.Context, q db.DBTX) ([]deviceRow, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (deviceRow, error) { return scanDevice(row) })
 }
 
+// firmwareInUse lists the versions that the mowers report, and those of the open updates.
+func firmwareInUse(ctx context.Context, q db.DBTX) ([]string, error) {
+	rows, err := q.Query(ctx,
+		`SELECT v FROM (
+		   SELECT state->>'firmware' AS v FROM devices
+		   UNION SELECT params->>'version' FROM commands WHERE cmd = 'ota' AND state IN ('sent', 'accepted')
+		 ) x WHERE v IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 func getDevice(ctx context.Context, q db.DBTX, device core.DeviceID) (deviceRow, error) {
 	d, err := scanDevice(q.QueryRow(ctx, deviceSelect+` WHERE name = $1`, string(device)))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -290,9 +303,9 @@ func getCommand(ctx context.Context, q db.DBTX, id string) (api.Command, error) 
 	return c, err
 }
 
-func listCommands(ctx context.Context, q db.DBTX, device core.DeviceID, limit int) ([]api.Command, error) {
+func listCommands(ctx context.Context, q db.DBTX, device core.DeviceID, cmd string, limit int) ([]api.Command, error) {
 	rows, err := q.Query(ctx,
-		`SELECT `+commandColumns+` FROM commands WHERE device = $1 ORDER BY created_at DESC, id LIMIT $2`, string(device), limit)
+		`SELECT `+commandColumns+` FROM commands WHERE device = $1 AND ($2 = '' OR cmd = $2) ORDER BY created_at DESC, id LIMIT $3`, string(device), cmd, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -516,4 +529,175 @@ func listRevoked(ctx context.Context, q db.DBTX) ([]deviceca.Revoked, error) {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[deviceca.Revoked])
+}
+
+// ---- Logs and crash reports (logs.go, crash.go) --------------------------------------------
+
+// saveLog stores the lines that are not stored yet and reports whether there were any.
+func saveLog(ctx context.Context, q db.DBTX, device core.DeviceID, boot int64, lines []storedLine, arrived time.Time) (bool, error) {
+	n := len(lines)
+	if n == 0 {
+		return false, nil
+	}
+	numbers, uptimes, times, estimated := make([]int64, n), make([]float64, n), make([]time.Time, n), make([]bool, n)
+	levels, parts, texts := make([]string, n), make([]string, n), make([]string, n)
+	for i, l := range lines {
+		numbers[i], uptimes[i], times[i], estimated[i] = l.Number, l.Uptime, l.at, l.estimated
+		levels[i], parts[i], texts[i] = l.Level, l.Part, l.Text
+	}
+	tag, err := q.Exec(ctx,
+		`INSERT INTO mower_logs (device, boot, line, uptime, time, estimated, level, part, text, received_at)
+		 SELECT $1::text, $2::bigint, l.*, $10::timestamptz
+		 FROM unnest($3::bigint[], $4::float8[], $5::timestamptz[], $6::boolean[], $7::text[], $8::text[], $9::text[]) AS l
+		 ON CONFLICT (device, boot, line) DO NOTHING`,
+		string(device), boot, numbers, uptimes, times, estimated, levels, parts, texts, arrived)
+	return tag.RowsAffected() > 0, err
+}
+
+// listLog returns the newest limit lines that match, newest first.
+func listLog(ctx context.Context, q db.DBTX, device core.DeviceID, from, to *time.Time, levels []string, limit int) ([]api.MowerLogLine, error) {
+	rows, err := q.Query(ctx,
+		`SELECT l.boot, l.line, l.uptime, l.time, l.estimated, l.level, l.part, l.text,
+		        l.line - 1 - COALESCE((SELECT p.line FROM mower_logs p
+		          WHERE p.device = l.device AND p.boot = l.boot AND p.line < l.line ORDER BY p.line DESC LIMIT 1), -1)
+		 FROM mower_logs l
+		 WHERE l.device = $1 AND ($2::timestamptz IS NULL OR l.time >= $2) AND ($3::timestamptz IS NULL OR l.time <= $3)
+		   AND l.level = ANY($4)
+		 ORDER BY l.time DESC, l.boot DESC, l.line DESC LIMIT $5`,
+		string(device), from, to, levels, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (api.MowerLogLine, error) {
+		var l api.MowerLogLine
+		err := row.Scan(&l.Boot, &l.Line, &l.Uptime, &l.Time, &l.TimeEstimated, &l.Level, &l.Part, &l.Text, &l.MissingBefore)
+		return l, err
+	})
+}
+
+// deleteOldLogs deletes the lines before a time, and per mower the oldest over about limit.
+func deleteOldLogs(ctx context.Context, q db.DBTX, before time.Time, limit int) error {
+	if _, err := q.Exec(ctx, `DELETE FROM mower_logs WHERE time < $1`, before); err != nil {
+		return err
+	}
+	_, err := q.Exec(ctx,
+		`DELETE FROM mower_logs l USING (
+		   SELECT d.name, x.time FROM devices d CROSS JOIN LATERAL (
+		     SELECT time FROM mower_logs WHERE device = d.name ORDER BY time DESC OFFSET $1 LIMIT 1) x) c
+		 WHERE l.device = c.name AND l.time <= c.time`, limit)
+	return err
+}
+
+// saveOffer records a report that a mower holds and reports whether the server has it already.
+func saveOffer(ctx context.Context, q db.DBTX, device core.DeviceID, info CrashInfo, at time.Time) (stored bool, err error) {
+	err = q.QueryRow(ctx,
+		`INSERT INTO crash_reports (device, sha256, size, elf_sha256, task, reason, boot, reported_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		 ON CONFLICT (device, sha256) DO UPDATE SET device = EXCLUDED.device
+		 RETURNING received_at IS NOT NULL`,
+		string(device), info.SHA256, info.Size, info.ELFSHA256, info.Task, info.Reason, info.Boot, at).Scan(&stored)
+	return stored, err
+}
+
+// countDownload notes that a download begins, unless maxDownloads began in the last 24 hours.
+func countDownload(ctx context.Context, q db.DBTX, device core.DeviceID, sha string, now time.Time) (bool, error) {
+	since := now.Add(-downloadWindow)
+	tag, err := q.Exec(ctx,
+		`UPDATE crash_reports SET downloads = array_append(ARRAY(SELECT t FROM unnest(downloads) t WHERE t > $3), $4::timestamptz)
+		 WHERE device = $1 AND sha256 = $2
+		   AND (SELECT count(*) FROM crash_reports r, unnest(r.downloads) t WHERE r.device = $1 AND t > $3) < $5`,
+		string(device), sha, since, now, maxDownloads)
+	return tag.RowsAffected() == 1, err
+}
+
+func saveReport(ctx context.Context, q db.DBTX, device core.DeviceID, sha string, data []byte, removed int, at time.Time) error {
+	tag, err := q.Exec(ctx,
+		`UPDATE crash_reports SET data = $3, secrets_removed = $4, received_at = $5 WHERE device = $1 AND sha256 = $2`,
+		string(device), sha, data, removed, at)
+	if err == nil && tag.RowsAffected() == 0 {
+		return errNoReport
+	}
+	return err
+}
+
+// deleteOldReports keeps the newest reports of a mower, and fewer of those that
+// only the mower has. A row that counts for the limit of downloads stays.
+func deleteOldReports(ctx context.Context, q db.DBTX, device core.DeviceID, now time.Time) error {
+	_, err := q.Exec(ctx,
+		`DELETE FROM crash_reports r USING (
+		   SELECT sha256, row_number() OVER (PARTITION BY data IS NULL ORDER BY reported_at DESC, sha256) AS n
+		   FROM crash_reports WHERE device = $1) k
+		 WHERE r.device = $1 AND r.sha256 = k.sha256 AND k.n > CASE WHEN r.data IS NULL THEN $2::int ELSE $3::int END
+		   AND NOT EXISTS (SELECT FROM unnest(r.downloads) t WHERE t > $4)`,
+		string(device), keepOffers, keepReports, now.Add(-downloadWindow))
+	return err
+}
+
+func listReports(ctx context.Context, q db.DBTX, device core.DeviceID) ([]api.CrashReport, error) {
+	rows, err := q.Query(ctx,
+		`SELECT sha256, size, elf_sha256, task, reason, boot, reported_at, received_at, secrets_removed
+		 FROM crash_reports WHERE device = $1 ORDER BY reported_at DESC, sha256`, string(device))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (api.CrashReport, error) {
+		var c api.CrashReport
+		err := row.Scan(&c.SHA256, &c.Size, &c.ELFSHA256, &c.Task, &c.Reason, &c.Boot, &c.ReportedAt, &c.ReceivedAt, &c.SecretsRemoved)
+		return c, err
+	})
+}
+
+func reportData(ctx context.Context, q db.DBTX, device core.DeviceID, sha string) ([]byte, error) {
+	var data []byte
+	err := q.QueryRow(ctx, `SELECT data FROM crash_reports WHERE device = $1 AND sha256 = $2 AND data IS NOT NULL`, string(device), sha).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, errNoReport
+	}
+	return data, err
+}
+
+// ---- Geometry (geometry.go) ----------------------------------------------------------------
+
+var errNoGeometry = errors.New("no geometry of this mower")
+
+func getGeometry(ctx context.Context, q db.DBTX, device core.DeviceID) (api.DeviceGeometry, error) {
+	var g api.DeviceGeometry
+	var doc []byte
+	err := q.QueryRow(ctx,
+		`SELECT source, doc, firmware, updated_at, edited_by FROM mower_geometry WHERE device = $1`, string(device)).
+		Scan(&g.Source, &doc, &g.Firmware, &g.UpdatedAt, &g.EditedBy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return g, errNoGeometry
+	}
+	if err != nil {
+		return g, err
+	}
+	return g, json.Unmarshal(doc, &g.Geometry)
+}
+
+func saveMowerGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, firmware string, at time.Time) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO mower_geometry (device, source, doc, firmware, updated_at) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (device) DO UPDATE SET source = EXCLUDED.source, doc = EXCLUDED.doc, firmware = EXCLUDED.firmware,
+		   updated_at = EXCLUDED.updated_at, edited_by = NULL`,
+		string(device), fromMower, geometryDoc(g), firmware, at)
+	return err
+}
+
+// saveDefaultGeometry gives a mower the default values. Values that it has
+// already stay: edited ones, and its own from another firmware.
+func saveDefaultGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, firmware string, at time.Time) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO mower_geometry (device, source, doc, firmware, updated_at) VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (device) DO UPDATE SET firmware = EXCLUDED.firmware`,
+		string(device), fromDefault, geometryDoc(g), firmware, at)
+	return err
+}
+
+// editGeometry replaces default values and reports whether it did.
+func editGeometry(ctx context.Context, q db.DBTX, device core.DeviceID, g api.Geometry, by string, at time.Time) (bool, error) {
+	tag, err := q.Exec(ctx,
+		`UPDATE mower_geometry SET doc = $2, edited_by = $3, updated_at = $4 WHERE device = $1 AND source = $5`,
+		string(device), geometryDoc(g), by, at, fromDefault)
+	return tag.RowsAffected() == 1, err
 }

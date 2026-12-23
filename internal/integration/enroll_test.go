@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
@@ -324,7 +325,8 @@ func (b *tlsBroker) login(c collected, key *ecdsa.PrivateKey) (*paho.Client, err
 	if err != nil {
 		return nil, err
 	}
-	m := paho.NewClient(paho.ClientConfig{Conn: conn, ClientID: c.Name})
+	// A tls.Conn is not safe for two writers, and the keep-alive writes too.
+	m := paho.NewClient(paho.ClientConfig{Conn: packets.NewThreadSafeConn(conn), ClientID: c.Name})
 	ack, err := m.Connect(ctx, &paho.Connect{ClientID: c.Name, KeepAlive: 30, CleanStart: true})
 	if err != nil {
 		conn.Close()
@@ -369,6 +371,11 @@ func TestMowerGetsCertificatesThatTheBrokerAccepts(t *testing.T) {
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(old)
+	defer func() {
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	}()
 
 	ca := newTestCA(t)
 	linkEnd := time.Now().AddDate(0, 0, 60).Truncate(time.Second)
@@ -465,8 +472,12 @@ func TestMowerGetsCertificatesThatTheBrokerAccepts(t *testing.T) {
 	if m1, err = broker.login(certs1, one.key); err != nil {
 		t.Fatal("the old certificate is refused too early: ", err)
 	}
-	_ = broker.publish(m1, "mower/mower-01/status", "online", true)
-	_ = broker.publish(m1, "mower/mower-01/state", state(2, linkEnd), true)
+	if err := broker.publish(m1, "mower/mower-01/status", "online", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.publish(m1, "mower/mower-01/state", state(2, linkEnd), true); err != nil {
+		t.Fatal(err)
+	}
 	a.waitDevice("mower-01", "the state after the login with the old one", func(d api.DeviceDetail) bool { return d.Boot != nil && *d.Boot == 2 })
 	eq(t, revoked(), 0)
 
@@ -474,8 +485,12 @@ func TestMowerGetsCertificatesThatTheBrokerAccepts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = broker.publish(m2, "mower/mower-01/status", "online", true)
-	_ = broker.publish(m2, "mower/mower-01/state", state(3, newEnd), true)
+	if err := broker.publish(m2, "mower/mower-01/status", "online", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.publish(m2, "mower/mower-01/state", state(3, newEnd), true); err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, "the second certificate is in use", func() bool { _, s := a.lookup(code2.UserCode); return s.State == api.CodeInUse })
 	eventually(t, "the first one is revoked", func() bool {
 		text, _ := os.ReadFile(filepath.Join(ca.dir, "crl.pem"))

@@ -12,59 +12,6 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/config"
 )
 
-func TestDriveSetpoints(t *testing.T) {
-	var d driving
-	d.init()
-	t0 := time.Unix(1794650000, 250_000_000)
-	if _, ok := d.step("m1", t0); ok {
-		t.Fatal("a setpoint with no input")
-	}
-	d.devs["m1"] = &driveState{v: 0.5, w: -0.2, last: t0, running: true}
-	a, ok := d.step("m1", t0.Add(50*time.Millisecond))
-	if !ok || a.V != 0.5 || a.W != -0.2 || a.Time != 1794650000.3 {
-		t.Fatalf("%+v %v", a, ok)
-	}
-	b, _ := d.step("m1", t0.Add(150*time.Millisecond))
-	if b.Seq != a.Seq+1 {
-		t.Fatalf("seq %d then %d: it grows by one per setpoint", a.Seq, b.Seq)
-	}
-	// Another mower between them has its own counter.
-	d.devs["m2"] = &driveState{last: t0, running: true}
-	d.step("m2", t0)
-	if c, _ := d.step("m1", t0.Add(200*time.Millisecond)); c.Seq != b.Seq+1 {
-		t.Fatalf("seq %d after %d, with another mower between them", c.Seq, b.Seq)
-	}
-	// The browser went quiet: the server falls silent, and the loop ends.
-	if _, ok := d.step("m1", t0.Add(driveFresh+time.Millisecond)); ok {
-		t.Fatal("a stale setpoint was published")
-	}
-	if d.devs["m1"].running {
-		t.Fatal("the loop of a quiet browser keeps running")
-	}
-	// The wire form of §9.
-	body, _ := json.Marshal(Setpoint{Seq: 1041, Time: 1794650000.25, V: 0.5, W: -0.2})
-	if string(body) != `{"seq":1041,"time":1794650000.25,"v":0.5,"w":-0.2}` {
-		t.Fatalf("%s", body)
-	}
-}
-
-func TestDriveRejectsBadInput(t *testing.T) {
-	r := newRig(t)
-	for _, req := range []api.RequestDrive{
-		{Device: "status", V: 0, W: 0},
-		{Device: "a b", V: 0, W: 0},
-	} {
-		if e := apperr.From(r.Drive(context.Background(), req)); e.Code != api.CodeNotFound {
-			t.Errorf("%+v: %v", req, e)
-		}
-	}
-	nan := 0.0
-	nan /= nan
-	if e := apperr.From(r.Drive(context.Background(), api.RequestDrive{Device: "m1", V: nan})); e.Code != api.CodeBadRequest {
-		t.Errorf("NaN: %v", e)
-	}
-}
-
 func TestParseSamples(t *testing.T) {
 	s, err := ParseSamples([]byte(`{"session":"m-3","index":1200,"time":1794650012.000,"rate":100,
 		"metrics":["battery.v","blade.on"],"samples":[[25.31,true],[25.30,null],[25.3,false]]}`))

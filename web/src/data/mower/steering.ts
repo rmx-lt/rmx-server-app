@@ -1,5 +1,5 @@
 /** Between the tire centers (wiki Mower-Hardware). */
-const WHEEL_DISTANCE_M = 0.37;
+const WHEEL_DISTANCE_M = 0.375;
 
 export interface Setpoint {
     /** Forward speed, m/s. */

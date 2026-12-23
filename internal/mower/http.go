@@ -26,6 +26,11 @@ func (s *Service) Routes(r *httpx.Router) {
 	p.HandleFunc("GET /api/devices/{name}/commands/{id}", s.handleCommand)
 	p.HandleFunc("GET /api/devices/{name}/monitor", s.handleMonitor)
 	p.HandleFunc("GET /api/devices/{name}/direct-cert", s.handleDirectCert)
+	p.HandleFunc("GET /api/devices/{name}/geometry", s.handleGeometry)
+	p.HandleFunc("PUT /api/devices/{name}/geometry", s.handleEditGeometry)
+	p.HandleFunc("GET /api/devices/{name}/logs", s.handleLogs)
+	p.HandleFunc("GET /api/devices/{name}/crash-reports", s.handleCrashReports)
+	p.HandleFunc("GET /api/devices/{name}/crash-reports/{sha256}", s.handleCrashReport)
 	p.HandleFunc("GET /api/ntrip", s.handleNTRIP)
 }
 
@@ -113,6 +118,58 @@ func (s *Service) handleEvents(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, list)
 }
 
+// handleLogs reads ?from=&to=&level=&limit= (from and to are RFC 3339).
+func (s *Service) handleLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	req := logQuery{level: q.Get("level")}
+	var err error
+	if req.from, err = queryTime(q.Get("from"), "from"); err == nil {
+		req.to, err = queryTime(q.Get("to"), "to")
+	}
+	if v := q.Get("limit"); err == nil && v != "" {
+		if req.limit, err = strconv.Atoi(v); err != nil || req.limit < 1 {
+			err = apperr.BadRequest("limit must be 1 to %d", maxLogLines)
+		}
+	}
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	list, err := s.Logs(r.Context(), r.PathValue("name"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, list)
+}
+
+func (s *Service) handleCrashReports(w http.ResponseWriter, r *http.Request) {
+	list, err := s.CrashReports(r.Context(), r.PathValue("name"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, list)
+}
+
+// handleCrashReport sends the bytes of one report. A stack in it can hold a
+// secret by chance, so no cache may keep it.
+func (s *Service) handleCrashReport(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	name, sum := r.PathValue("name"), r.PathValue("sha256")
+	data, err := s.CrashReport(r.Context(), name, sum)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Both names are checked: CrashReport found them.
+	w.Header().Set("Content-Disposition", `attachment; filename="crash-`+name+`-`+sum[:12]+`.bin"`)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+
 // handleSendCommand sends a command to the device and answers 202 with the command in state "sent".
 func (s *Service) handleSendCommand(w http.ResponseWriter, r *http.Request) {
 	var req api.CommandRequest
@@ -138,7 +195,7 @@ func (s *Service) handleCommands(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	list, err := s.Commands(r.Context(), r.PathValue("name"), limit)
+	list, err := s.Commands(r.Context(), r.PathValue("name"), r.URL.Query().Get("cmd"), limit)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

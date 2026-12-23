@@ -23,6 +23,18 @@ var geometry = json.RawMessage(`{"outline":[[-0.15,0.1375],[-0.15,-0.1375],[0.20
 	`"wheels":{"track_width":0.375,"diameter":0.3,"width":0.05},"antenna":[0.18,0],` +
 	`"blades":[{"centre":[0.18,0],"diameter":0.22}],"cut_width":0.22}`)
 
+// wheels are the ones of geometry, so the movement fits what the mower tells.
+var wheels = func() (w struct {
+	TrackWidth float64 `json:"track_width"`
+	Diameter   float64 `json:"diameter"`
+}) {
+	g := struct{ Wheels any }{&w}
+	if err := json.Unmarshal(geometry, &g); err != nil {
+		panic(err)
+	}
+	return w
+}()
+
 // condTasks lists the tasks with the least free stack first; core null: it can run on both.
 var condTasks = json.RawMessage(`{"count":6,"tasks":[` +
 	`{"name":"IDLE0","core":0,"priority":0,"cpu":88,"stack_free":620},` +
@@ -36,7 +48,7 @@ func (a *autopilot) condStatus(now time.Time) map[string]any {
 	return map[string]any{
 		"uptime": int(a.uptime()), "reset": a.bootReason, "clock": a.clockSet,
 		"temperature": a.value("system.temperature"), "load": []any{a.value("system.core0"), a.value("system.core1")},
-		"gateway": "rmx-mower-gateway,1.0.0,0000000", "log_level": a.logLevelAt(now), "crash_report": false,
+		"gateway": "rmx-mower-gateway,1.0.0,0000000", "log_level": a.logLevelAt(now), "crash_report": a.st.Crash != nil,
 		"parts": map[string]bool{"motors": true, "gnss": true, "gateway": true, "modem": true, "wifi": true},
 	}
 }
@@ -103,6 +115,7 @@ func (a *autopilot) cmdLogLevel(env cmdEnv, now time.Time) (func(), string) {
 		if seconds != nil {
 			a.logUntil = now.Add(time.Duration(*seconds) * time.Second)
 		}
+		a.logf("info", "log", "log level %s", level)
 		a.recv.done(env, map[string]any{"level": level, "seconds": seconds})
 	}, ""
 }

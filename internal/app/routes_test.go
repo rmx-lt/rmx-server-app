@@ -10,6 +10,7 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/config"
 	"github.com/rmx-lt/rmx-server-app/internal/mower"
 	"github.com/rmx-lt/rmx-server-app/internal/planning"
+	"github.com/rmx-lt/rmx-server-app/internal/transfer"
 	"github.com/rmx-lt/rmx-server-app/internal/ws"
 )
 
@@ -26,6 +27,8 @@ var publicRoutes = []string{
 	// the secret of the first. Both have a budget per address.
 	"POST /api/mower-codes",
 	"POST /api/mower-codes/collect",
+	// A script has no session: it needs an upload token, which opens only this.
+	"POST /api/firmware/upload",
 }
 
 func testApp(staticDir string) *app {
@@ -34,6 +37,7 @@ func testApp(staticDir string) *app {
 		auth:     auth.New(nil),
 		planning: planning.New(nil),
 		mower:    mower.New(nil, nil),
+		files:    transfer.New(nil, nil, nil),
 		ws:       ws.New(context.Background(), nil),
 	}
 	if staticDir != "" {
@@ -57,6 +61,7 @@ func TestPublicRoutes(t *testing.T) {
 func TestProtectedRoutes(t *testing.T) {
 	got := testApp("").router().ProtectedRoutes()
 	want := []string{
+		"DELETE /api/firmware/{version}",
 		"DELETE /api/maps/{id}",
 		"DELETE /api/settings/{key}",
 		"GET /api/auth/me",
@@ -65,10 +70,15 @@ func TestProtectedRoutes(t *testing.T) {
 		"GET /api/devices/{name}",
 		"GET /api/devices/{name}/commands",
 		"GET /api/devices/{name}/commands/{id}",
+		"GET /api/devices/{name}/crash-reports",
+		"GET /api/devices/{name}/crash-reports/{sha256}",
 		"GET /api/devices/{name}/direct-cert",
 		"GET /api/devices/{name}/events",
+		"GET /api/devices/{name}/geometry",
 		"GET /api/devices/{name}/history",
+		"GET /api/devices/{name}/logs",
 		"GET /api/devices/{name}/monitor",
+		"GET /api/firmware", "GET /api/firmware/downloads/{name}",
 		"GET /api/maps",
 		"GET /api/maps/{id}",
 		"GET /api/ntrip",
@@ -76,10 +86,12 @@ func TestProtectedRoutes(t *testing.T) {
 		"GET /ws",
 		"POST /api/auth/logout-all",
 		"POST /api/devices/{name}/commands",
+		"POST /api/firmware",
 		"POST /api/maps",
 		"POST /api/mower-codes/approve",
 		"POST /api/mower-codes/lookup",
 		"PUT /api/device-ca/certificate",
+		"PUT /api/devices/{name}/geometry",
 		"PUT /api/maps/{id}",
 		"PUT /api/settings/{key}",
 	}

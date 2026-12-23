@@ -8,14 +8,10 @@
 package integration
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -35,11 +31,11 @@ type simMower struct {
 	set  func(name, value string)
 }
 
-func newSimMower(t *testing.T, app *testApp) *simMower {
+func newSimMower(t *testing.T, app *testApp, sets ...string) *simMower {
 	t.Helper()
 	a := *app // the same server, but failures go to this test
 	a.t = t
-	name, set := startDevsimSwitches(t, &a)
+	name, set := startDevsimSwitches(t, &a, sets...)
 	return &simMower{testApp: &a, name: name, set: set}
 }
 
@@ -123,37 +119,26 @@ func (m *simMower) waitMode(mode string) {
 
 func sha(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
-// image is a file with the header of an ESP-IDF image that names its version.
-func image(version string, size int) []byte {
-	b := bytes.Repeat([]byte{0x5A}, size)
-	b[0] = 0xE9
-	binary.LittleEndian.PutUint32(b[0x20:], 0xABCD5432)
-	copy(b[0x30:], append([]byte(version), 0))
-	return b
-}
-
 const originLat, originLon = 54.687157, 25.279652
 
 func at(north float64) [2]float64 { return [2]float64{originLat + north/111320, originLon} }
 
 // commandsApp is a server with firmware images, two paths and caster settings.
 func commandsApp(t *testing.T) (app *testApp, path []byte) {
-	fw := filepath.Join(t.TempDir(), "autopilot")
-	if err := os.Mkdir(fw, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, data := range map[string][]byte{"2.0.0.bin": image("2.0.0", 9000), "big.bin": image("3.0.0", 12<<20)} {
-		if err := os.WriteFile(filepath.Join(fw, name), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	fw := newSigner(t)
 	pool := newDatabase(t)
 	path, _ = json.Marshal(params{"path": "p-1", "segments": []any{params{"type": "transit", "points": [][2]float64{at(0), at(0.3)}}}})
 	if err := transfer.StorePath(context.Background(), pool, "p-1", path); err != nil {
 		t.Fatal(err)
 	}
-	return startAppOptions(t, pool, appOptions{firmwareDir: filepath.Dir(fw), env: map[string]string{
-		"NTRIP_HOST": "caster.example", "NTRIP_MOUNTPOINT": "MOUNT", "NTRIP_USER": "rover", "NTRIP_PASSWORD": "caster-secret-for-the-test"}}), path
+	app = startAppOptions(t, pool, appOptions{env: map[string]string{"FIRMWARE_KEY_SHA256": fw.key,
+		"NTRIP_HOST": "caster.example", "NTRIP_MOUNTPOINT": "MOUNT", "NTRIP_USER": "rover", "NTRIP_PASSWORD": "caster-secret-for-the-test"}})
+	for _, version := range []string{"2.0.0", "3.0.0"} {
+		if status, body := app.upload(app.http, "/api/firmware", fw.image(version, 12000)); status != 201 {
+			t.Fatalf("upload %s: %d %s", version, status, body)
+		}
+	}
+	return app, path
 }
 
 func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
@@ -198,26 +183,14 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		}
 
 		// Driving by hand.
-		m.done("manual_start", nil)
+		page := openBrowser(t, m.testApp, m.name)
+		page.command("manual_start")
 		m.waitMode("manual")
-		stop := make(chan struct{})
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			for {
-				select {
-				case <-stop:
-					return
-				case <-time.After(100 * time.Millisecond):
-					socket.send("d", api.RequestDrive{Device: m.name})
-				}
-			}
-		}()
+		page.hold(0)
 		time.Sleep(500 * time.Millisecond)
 		m.done("blade", params{"on": true, "rpm": 1000})
 		m.done("blade", params{"on": false})
-		close(stop)
-		<-stopped
+		page.freeze()
 		m.done("manual_stop", nil)
 		m.waitMode("idle")
 		m.done("record_start", params{"session": "r-1", "spacing": 0.1})
@@ -250,7 +223,7 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		m.done("restart", nil)
 		m.waitFor("the restart", func() bool { return m.state().Boot == boot+1 })
 		eq(t, m.done("status", nil)["reset"].(string), "restart")
-		if r := m.done("ota", params{"version": "2.0.0", "size": 9000}); r["version"] != "2.0.0" || r["previous"] != "0.0.0-sim" {
+		if r := m.done("ota", params{"version": "2.0.0", "size": 12288}); r["version"] != "2.0.0" || r["previous"] != "0.0.0-sim" {
 			t.Errorf("ota %v", r)
 		}
 
@@ -335,7 +308,8 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		m.set("signal", "-71")
 
 		// While an update runs, only stop and the commands that read the condition work.
-		update := m.start("ota", params{"version": "3.0.0", "file": "big.bin"})
+		m.set("download-delay", "60000")
+		update := m.start("ota", params{"version": "3.0.0"})
 		eq(t, update.State, api.CommandAccepted)
 		m.done("status", nil)
 		for cmd, p := range map[string]params{"manual_start": nil, "geometry": nil, "log_level": {"level": "info"}} {
@@ -343,6 +317,7 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		}
 		m.done("stop", nil)
 		m.hasFailed(m.finish(update), "cancelled")
+		m.set("download-delay", "0")
 
 		m.set("ota-rollback", "on")
 		m.fails("ota", params{"version": "2.0.0"}, "rolled_back")
@@ -391,7 +366,7 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 			}
 		}
 		for _, c := range m.commands() {
-			if c.Cmd != "ntrip_set" { // the server's own
+			if c.Cmd != "ntrip_set" && c.Cmd != "geometry" { // the server's own
 				t.Errorf("%s was sent", c.Cmd)
 			}
 		}

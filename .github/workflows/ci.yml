@@ -98,8 +98,31 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # For the browser tests: the driving screen, and the pages that approve and update a mower.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - run: bun install --frozen-lockfile
+        working-directory: web
       # The settings come from the .env copied above (the tests load it).
       - run: go test -tags integration -count=1 ./...
+      # The page that gives a mower its access, in the runner's Chrome, with the
+      # real server and the simulated mower.
+      - run: bun run e2e:approve
+        working-directory: web
+      # The page that updates a mower, the same way.
+      - run: bun run e2e:update
+        working-directory: web
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-server-screenshots
+          path: web/e2e/screenshots
       - name: Service logs
         if: failure()
         run: docker compose -f compose.dev.yaml logs

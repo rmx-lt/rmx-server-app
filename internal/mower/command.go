@@ -41,6 +41,8 @@ const (
 	maxExpiresIn = 3600
 	// tickInterval is how often the open commands and the monitor streams are looked at.
 	tickInterval = 250 * time.Millisecond
+	// orderWait is how long a command waits for the one before it to go out.
+	orderWait = 300 * time.Millisecond
 )
 
 // errUnknownCmd is the mower's answer when its firmware is older than the command (§2).
@@ -59,6 +61,8 @@ type Publisher interface {
 	Publish(ctx context.Context, device core.DeviceID, suffix string, payload []byte) error
 	// PublishFast sends with QoS 0.
 	PublishFast(ctx context.Context, device core.DeviceID, suffix string, payload []byte) error
+	// Connected reports whether messages go out now.
+	Connected() bool
 }
 
 // ---- Acks -----------------------------------------------------------------------------
@@ -321,13 +325,42 @@ func (s *Service) dispatch(ctx context.Context, o outgoing) (api.Command, error)
 		sends: 1, nextAt: now.Add(AckTimeout), persist: o.persist, hook: o.hook,
 	}
 	s.cmds.mu.Lock()
+	for _, q := range s.cmds.open {
+		if q.device == o.device && outdates(o.cmd, q.cmd) {
+			q.sends = 1 + MaxResends
+		}
+	}
 	s.cmds.open[id] = p
+	before, sent := s.cmds.last[o.device], make(chan struct{})
+	s.cmds.last[o.device] = sent
 	s.cmds.mu.Unlock()
 	if o.persist {
 		s.send(api.MsgCommand{Command: cmd})
 	}
-	go s.transmit(p)
+	go func() {
+		defer close(sent)
+		if before != nil {
+			select {
+			case <-before:
+			case <-time.After(orderWait):
+			}
+		}
+		s.transmit(p)
+	}()
 	return cmd, nil
+}
+
+// outdates reports whether a new command makes sending an older one again
+// wrong: a repeated manual_start or blade must not start what the user has
+// stopped since.
+func outdates(cmd, older string) bool {
+	switch older {
+	case "blade":
+		return cmd == "blade" || cmd == "stop"
+	case "manual_start", "follow", "record_start", "path_start", "resume":
+		return cmd == "stop"
+	}
+	return false
 }
 
 // transmit publishes a pending command once (QoS 1). A failure is logged and
@@ -344,7 +377,7 @@ func (s *Service) transmit(p *pending) {
 
 // tick looks at the open commands: one with no ack after 5 s is sent again
 // with the same id, up to 3 times; after the last resend and another 5 s its
-// outcome is unknown. It also runs the monitor keep-alives.
+// outcome is unknown. It also runs the monitor keep-alives and the crash report downloads.
 func (s *Service) tick(ctx context.Context, now time.Time) {
 	var resend, lost, restarted []*pending
 	s.cmds.mu.Lock()
@@ -395,6 +428,7 @@ func (s *Service) tick(ctx context.Context, now time.Time) {
 		s.failRestarted(ctx, p.id, now)
 	}
 	s.monitorTick(ctx, now)
+	s.crashTick(ctx, now)
 }
 
 func (s *Service) finishLost(ctx context.Context, p *pending, now time.Time) {
@@ -780,6 +814,9 @@ func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device
 	if err != nil {
 		return api.Command{}, err
 	}
+	if req.Cmd == "stop" {
+		s.drv.stop(id) // does not wait for the database or the mower
+	}
 	expires := 0
 	if req.ExpiresIn != nil {
 		if *req.ExpiresIn < 1 || *req.ExpiresIn > maxExpiresIn {
@@ -798,14 +835,24 @@ func (s *Service) SendCommand(ctx context.Context, user core.CurrentUser, device
 		return api.Command{}, err
 	}
 	by := user.Username
-	return s.dispatch(ctx, outgoing{
+	o := outgoing{
 		device: id, cmd: req.Cmd, params: params, expiresIn: expires,
 		by: &by, persist: true,
-	})
+	}
+	// Recording that a script starts leaves the setpoints with the screen that drives.
+	socket := core.SocketFrom(ctx)
+	if req.Cmd == "manual_start" || (req.Cmd == "record_start" && socket != nil) {
+		o.hook = func(a Ack) {
+			if a.State == "done" {
+				s.drv.take(id, socket, a.ID)
+			}
+		}
+	}
+	return s.dispatch(ctx, o)
 }
 
-// Commands lists a device's newest commands, newest first.
-func (s *Service) Commands(ctx context.Context, name string, limit int) (api.CommandList, error) {
+// Commands lists a device's newest commands, newest first; only those with the name cmd, if it is set.
+func (s *Service) Commands(ctx context.Context, name, cmd string, limit int) (api.CommandList, error) {
 	id, ok := core.ParseDeviceID(name)
 	if !ok {
 		return api.CommandList{}, apperr.NotFound("device not found")
@@ -821,7 +868,7 @@ func (s *Service) Commands(ctx context.Context, name string, limit int) (api.Com
 	} else if err != nil {
 		return api.CommandList{}, apperr.DB(err)
 	}
-	cmds, err := listCommands(ctx, s.pool, id, limit)
+	cmds, err := listCommands(ctx, s.pool, id, cmd, limit)
 	if err != nil {
 		return api.CommandList{}, apperr.DB(err)
 	}
@@ -850,7 +897,9 @@ func (s *Service) Command(ctx context.Context, name, cmdID string) (api.Command,
 // ---- The loop ----------------------------------------------------------------------------
 
 type commander struct {
-	mu     sync.Mutex
-	open   map[string]*pending
+	mu   sync.Mutex
+	open map[string]*pending
+	// last is closed when the newest command of the device went out.
+	last   map[core.DeviceID]chan struct{}
 	ledger ledger
 }

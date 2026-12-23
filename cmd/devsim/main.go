@@ -10,6 +10,9 @@
 //	go run ./cmd/devsim ctl fix none           # flip a switch of the running one
 //	go run ./cmd/devsim send manual_start
 //	go run ./cmd/devsim send follow 'points=[[54.687157,25.279652]]'
+//	go run ./cmd/devsim ca                     # test certificates for the local server
+//	go run ./cmd/devsim firmware 1.1.0 1.2.0   # signed test images for the update page
+//	go run ./cmd/devsim enroll                 # a new mower that needs a one-time code
 //
 // Settings come from .env like the server's: MQTT_HOST, MQTT_PORT,
 // MQTT_TOPIC_PREFIX, TEST_DEVICE_PASSWORD (device login test-device) and
@@ -73,6 +76,12 @@ func run(args []string) int {
 			return send(b, args[1:])
 		case "ctl":
 			return ctl(args[1:])
+		case "ca":
+			return ca(args[1:])
+		case "firmware":
+			return firmware(args[1:])
+		case "enroll":
+			return enroll(b, args[1:])
 		}
 	}
 	fs := flag.NewFlagSet("devsim", flag.ContinueOnError)
@@ -224,12 +233,21 @@ func serveControl(ctx context.Context, addr string, m *mower) {
 		slog.Info("switch", "name", r.FormValue("name"), "value", r.FormValue("value"))
 		fmt.Fprintln(w, "ok")
 	})
+	// What the mower does now, for tests that measure how fast it stops.
+	mux.HandleFunc("GET /now", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(m.now())
+	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "switches: "+switchNames)
 	})
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
-	if err := srv.ListenAndServe(); err != nil && ctx.Err() == nil {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		slog.Info("control endpoint ready", "addr", ln.Addr().String()) // the tests ask for port 0 and read it here
+		err = srv.Serve(ln)
+	}
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("control endpoint not available (devsim ctl will not work)", "addr", addr, "error", err)
 	}
 }

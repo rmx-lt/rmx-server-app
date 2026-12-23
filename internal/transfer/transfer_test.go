@@ -4,15 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 )
 
@@ -25,6 +23,15 @@ func (f fakePaths) get(_ context.Context, id string) ([]byte, [32]byte, error) {
 		return nil, [32]byte{}, ErrNotFound
 	}
 	return doc, sha256.Sum256(doc), nil
+}
+
+// chunk makes the same map the firmware table: version -> image.
+func (f fakePaths) chunk(ctx context.Context, version string, index uint32) (Meta, []byte, error) {
+	doc, sum, err := f.get(ctx, version)
+	if err != nil {
+		return Meta{}, nil, err
+	}
+	return sliceChunk(version, doc, sum, index)
 }
 
 func TestValidFileName(t *testing.T) {
@@ -79,175 +86,6 @@ func TestParseRequest(t *testing.T) {
 	}
 }
 
-// The header is the one of wiki Mower-Protocol §12.2, byte for byte.
-func TestFrameLayout(t *testing.T) {
-	sum := sha256.Sum256([]byte("image"))
-	frame, err := EncodeFrame(Frame{
-		ChunkIndex: 1, ChunkCount: 3, FileSize: 9000,
-		RequestID: "req-1", SHA256: sum, Payload: []byte("abc"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(frame) != 64+3 {
-		t.Fatalf("len %d", len(frame))
-	}
-	if !bytes.Equal(frame[0:4], []byte{0x52, 0x4D, 0x46, 0x57}) {
-		t.Fatalf("magic %x", frame[0:4])
-	}
-	if frame[4] != 1 || frame[5] != 1 {
-		t.Fatalf("version %d flags %d", frame[4], frame[5])
-	}
-	le := binary.LittleEndian
-	for _, c := range []struct {
-		name      string
-		got, want uint64
-	}{
-		{"header length", uint64(le.Uint16(frame[6:8])), 64},
-		{"chunk number", uint64(le.Uint32(frame[8:12])), 1},
-		{"chunk count", uint64(le.Uint32(frame[12:16])), 3},
-		{"file size", uint64(le.Uint32(frame[16:20])), 9000},
-		{"chunk length", uint64(le.Uint16(frame[20:22])), 3},
-		{"reserved", uint64(le.Uint16(frame[22:24])), 0},
-	} {
-		if c.got != c.want {
-			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
-		}
-	}
-	id := sha256.Sum256([]byte("req-1"))
-	if !bytes.Equal(frame[24:32], id[:8]) {
-		t.Error("request id hash is not the first 8 bytes of SHA-256 over the request id")
-	}
-	if !bytes.Equal(frame[32:64], sum[:]) {
-		t.Error("file hash")
-	}
-	if string(frame[64:]) != "abc" {
-		t.Error("chunk bytes")
-	}
-
-	got, err := ParseFrame(frame)
-	if err != nil || got.ChunkIndex != 1 || got.ChunkCount != 3 || got.FileSize != 9000 || got.SHA256 != sum || string(got.Payload) != "abc" {
-		t.Fatalf("%v %+v", err, got)
-	}
-	for name, mutate := range map[string]func([]byte){
-		"magic":    func(b []byte) { b[0] = 'X' },
-		"version":  func(b []byte) { b[4] = 2 },
-		"flags":    func(b []byte) { b[5] = 0 },
-		"header":   func(b []byte) { b[6] = 65 },
-		"length":   func(b []byte) { b[20] = 4 },
-		"reserved": func(b []byte) { b[22] = 1 },
-	} {
-		bad := bytes.Clone(frame)
-		mutate(bad)
-		if _, err := ParseFrame(bad); err == nil {
-			t.Errorf("a frame with a wrong %s was accepted", name)
-		}
-	}
-}
-
-func TestChunkingResumeAndLastPartial(t *testing.T) {
-	dir := t.TempDir()
-	// 10_000 bytes, 4096-byte chunks: 4096 + 4096 + 1808.
-	body := bytes.Repeat([]byte{0x5a}, 10000)
-	if err := os.WriteFile(filepath.Join(dir, "mower.bin"), body, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-
-	if n := ChunkCount(int64(len(body))); n != 3 {
-		t.Fatalf("chunks %d", n)
-	}
-	var assembled []byte
-	var first Meta
-	// Resume from the middle, then the tail, then the start.
-	for _, index := range []uint32{1, 2, 0} {
-		meta, chunk, err := d.ReadChunk("mower.bin", index)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if index == 1 {
-			first = meta
-			if len(chunk) != ChunkBytes {
-				t.Fatalf("middle chunk %d", len(chunk))
-			}
-		}
-		if meta.Sum != first.Sum || meta.Size != int64(len(body)) || meta.Chunks != 3 {
-			t.Fatalf("%+v", meta)
-		}
-		if index == 2 && len(chunk) != 10000-2*ChunkBytes {
-			t.Fatalf("last chunk %d", len(chunk))
-		}
-		off := int(index) * ChunkBytes
-		if end := off + len(chunk); end > len(assembled) {
-			assembled = append(assembled, make([]byte, end-len(assembled))...)
-		}
-		copy(assembled[off:], chunk)
-	}
-	if !bytes.Equal(assembled, body) || sha256.Sum256(assembled) != first.Sum {
-		t.Fatal("assembled file differs")
-	}
-
-	if _, _, err := d.ReadChunk("mower.bin", 3); err != ErrBadIndex {
-		t.Fatalf("chunk 3: %v", err)
-	}
-	if _, err := d.Stat("missing.bin"); err != ErrNotFound {
-		t.Fatalf("missing: %v", err)
-	}
-	if _, err := d.Stat("../mower.bin"); err != ErrBadName {
-		t.Fatalf("traversal: %v", err)
-	}
-	if _, _, err := d.ReadChunk(`dir\mower.bin`, 0); err != ErrBadName {
-		t.Fatalf("backslash: %v", err)
-	}
-}
-
-func TestEmptyFileIsOneChunk(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "empty.bin"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	meta, chunk, err := d.ReadChunk("empty.bin", 0)
-	if err != nil || len(chunk) != 0 || meta.Chunks != 1 || meta.Size != 0 || meta.Sum != sha256.Sum256(nil) {
-		t.Fatalf("%+v %d %v", meta, len(chunk), err)
-	}
-	if _, _, err := d.ReadChunk("empty.bin", 1); err != ErrBadIndex {
-		t.Fatal(err)
-	}
-}
-
-func TestSizeLimitAndNonFiles(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "nested.bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "big.json"), make([]byte, 101), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if _, err := d.Stat("nested.bin"); err != ErrNotFound {
-		t.Fatalf("directory: %v", err)
-	}
-	if _, err := d.Stat("big.json"); err != ErrTooLarge {
-		t.Fatalf("over the limit: %v", err)
-	}
-	if _, err := OpenDir(filepath.Join(dir, "missing"), 100); err == nil {
-		t.Fatal("missing directory opened")
-	}
-}
-
 // ---- The handler ---------------------------------------------------------------
 
 type sent struct {
@@ -291,16 +129,8 @@ func setup(t *testing.T, pub *fakePub) (*mqttHandler, map[Set][]byte) {
 		Firmware: bytes.Repeat([]byte("g"), 5000),
 		Path:     []byte(`{"path":"j-1"}`),
 	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "x.bin"), files[Firmware], 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := OpenDir(dir, MaxFirmwareBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-	return &mqttHandler{pub: pub, svc: &Service{firmware: d, path: fakePaths{"x": files[Path]}.get}}, files
+	images := fakePaths{"x": files[Firmware]}
+	return &mqttHandler{pub: pub, svc: &Service{firmware: images.chunk, path: fakePaths{"x": files[Path]}.get}}, files
 }
 
 func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
@@ -318,15 +148,15 @@ func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
 		if out[i].suffix != string(set)+"/chunk" || out[i].device != "m1" {
 			t.Fatalf("answer %d went to %s %s", i, out[i].device, out[i].suffix)
 		}
-		f, err := ParseFrame(out[i].payload)
+		f, err := chunk.Parse(out[i].payload)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body := files[set]
-		if f.FileSize != uint32(len(body)) || f.SHA256 != sha256.Sum256(body) || !bytes.Equal(f.Payload, body[:min(len(body), ChunkBytes)]) {
+		if f.FileSize != uint32(len(body)) || f.SHA256 != sha256.Sum256(body) || !bytes.Equal(f.Payload, body[:min(len(body), chunk.Bytes)]) {
 			t.Fatalf("%s: wrong file served", set)
 		}
-		if f.IDHash != RequestIDHash("q") {
+		if f.IDHash != chunk.RequestIDHash("q") {
 			t.Fatalf("%s: request id hash", set)
 		}
 	}
@@ -335,7 +165,7 @@ func TestHandlerAnswersChunkOnItsOwnSetOnly(t *testing.T) {
 func TestHandlerErrors(t *testing.T) {
 	pub := &fakePub{}
 	h, _ := setup(t, pub)
-	ask := func(set Set, body string) ErrorMessage {
+	ask := func(set Set, body string) chunk.ErrorMessage {
 		t.Helper()
 		before := len(pub.sent())
 		h.handle(context.Background(), set, "m1", []byte(body))
@@ -343,7 +173,7 @@ func TestHandlerErrors(t *testing.T) {
 		if len(out) != before+1 || out[before].suffix != string(set)+"/res" {
 			t.Fatalf("expected one answer on %s/res, got %v", set, out[before:])
 		}
-		var e ErrorMessage
+		var e chunk.ErrorMessage
 		if err := json.Unmarshal(out[before].payload, &e); err != nil {
 			t.Fatal(err)
 		}
@@ -373,15 +203,16 @@ func TestHandlerErrors(t *testing.T) {
 	if e := ask(Path, `{"request_id":"e5","file":"x.json","chunk":1}`); e.Error.Code != "bad_request" {
 		t.Errorf("path chunk past the end: %+v", e)
 	}
-	// Without a firmware directory there are no images.
-	h.svc.firmware = nil
-	if e := ask(Firmware, `{"request_id":"e6","file":"x.bin","chunk":0}`); e.Error.Code != "not_found" {
-		t.Errorf("unconfigured set: %+v", e)
+	// A firmware file is "<version>.bin" only.
+	for _, file := range []string{"x", "x.json"} {
+		if e := ask(Firmware, `{"request_id":"e6","file":"`+file+`","chunk":0}`); e.Error.Code != "not_found" {
+			t.Errorf("firmware file %s: %+v", file, e)
+		}
 	}
 }
 
-// One request is open per topic set: a second one on the same set is ignored
-// while the first is being answered, and another set is answered side by side.
+// One request is open per topic set: while the first is being answered, the
+// newest one on the same set waits, and another set is answered side by side.
 func TestOneRequestPerTopicSet(t *testing.T) {
 	pub := &fakePub{hold: make(chan struct{}), seen: make(chan struct{}, 8)}
 	h, _ := setup(t, pub)
@@ -402,8 +233,10 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 			t.Fatal("the two sets were not answered side by side")
 		}
 	}
-	// A second request on a busy set is dropped without an answer.
-	h.handle(ctx, Path, "m1", body)
+	// More requests on a busy set wait. The newest one replaces the others.
+	for _, id := range []string{"old", "newest"} {
+		h.handle(ctx, Path, "m1", []byte(`{"request_id":"`+id+`","file":"x.json","chunk":0}`))
+	}
 	select {
 	case <-pub.seen:
 		t.Fatal("a second request on the same set was answered")
@@ -420,65 +253,25 @@ func TestOneRequestPerTopicSet(t *testing.T) {
 	close(pub.hold)
 	wg.Wait()
 	<-run2
+	var chunks []chunk.Frame
+	for _, m := range pub.sent() {
+		if m.device == "m1" && m.suffix == Path.Chunk() {
+			f, err := chunk.Parse(m.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunks = append(chunks, f)
+		}
+	}
+	if len(chunks) != 1 || chunks[0].IDHash != chunk.RequestIDHash("newest") {
+		t.Fatalf("the request that waited: %d answers", len(chunks))
+	}
 	// Once answered, the set takes the next request.
 	pub.hold = nil
 	before := len(pub.sent())
 	h.handle(ctx, Path, "m1", body)
 	if len(pub.sent()) != before+1 {
 		t.Fatal("the set did not take a request after the first was answered")
-	}
-}
-
-func TestGate(t *testing.T) {
-	var g gate
-	if !g.acquire("m1", Path) || g.acquire("m1", Path) {
-		t.Fatal("one acquire per device and set")
-	}
-	if !g.acquire("m1", Firmware) || !g.acquire("m2", Path) {
-		t.Fatal("another set or device was blocked")
-	}
-	g.release("m1", Path)
-	if !g.acquire("m1", Path) {
-		t.Fatal("acquire after release")
-	}
-	g.release("m9", Firmware) // a spare release must not panic
-}
-
-func TestOpenDirectories(t *testing.T) {
-	fw := t.TempDir()
-	if err := os.Mkdir(filepath.Join(fw, "autopilot"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fw, "autopilot", "1.0.0.bin"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	svc, err := Open(Config{FirmwareDir: fw}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer svc.Close()
-	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != nil {
-		t.Fatal(err)
-	}
-	// The same name in another set does not leak across.
-	if _, _, err := svc.ReadChunk(ctx, Path, "1.0.0.bin", 0); err != ErrNotFound {
-		t.Fatalf("path set: %v", err)
-	}
-	if _, _, err := svc.ReadChunk(ctx, Firmware, "1.json", 0); err != ErrNotFound {
-		t.Fatalf("a path in a firmware set: %v", err)
-	}
-	if _, err := Open(Config{FirmwareDir: filepath.Join(fw, "nope")}, nil); err == nil {
-		t.Fatal("a missing FIRMWARE_DIR opened")
-	}
-	// Without the subdirectory no firmware is served, which is not an error.
-	empty, err := Open(Config{FirmwareDir: t.TempDir()}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer empty.Close()
-	if _, _, err := empty.ReadChunk(ctx, Firmware, "1.0.0.bin", 0); err != ErrNotFound {
-		t.Fatalf("no subdirectory: %v", err)
 	}
 }
 

@@ -532,3 +532,20 @@ func TestBootCounterSurvivesRestarts(t *testing.T) {
 		t.Fatalf("state file: %s", b)
 	}
 }
+
+func TestDownloadDelay(t *testing.T) {
+	r := newRig(t).online()
+	r.files["fw/0.4.0.bin"] = fwImage("0.4.0", 3*chunkSize)
+	if err := r.m.set("download-delay", "2000"); err != nil {
+		t.Fatal(err)
+	}
+	r.cmd("o", "ota", `"version":"0.4.0"`)
+	r.advance(time.Second)
+	if n := r.served["fw"]; n != 1 {
+		t.Fatalf("%d requests in the first second", n)
+	}
+	r.advance(4 * time.Second)
+	if n := r.served["fw"]; n != 3 {
+		t.Fatalf("%d requests after 5 s", n)
+	}
+}

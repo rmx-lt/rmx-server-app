@@ -19,6 +19,7 @@ import (
 
 	"github.com/rmx-lt/rmx-server-app/internal/api"
 	"github.com/rmx-lt/rmx-server-app/internal/apperr"
+	"github.com/rmx-lt/rmx-server-app/internal/chunk"
 	"github.com/rmx-lt/rmx-server-app/internal/core"
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 	"github.com/rmx-lt/rmx-server-app/internal/mqtt"
@@ -59,6 +60,11 @@ type Service struct {
 	certDir string
 	// enroll gives mowers their certificates (enroll.go).
 	enroll enrolling
+	// logs limits what a mower can store, crash fetches the reports (logs.go, crash.go).
+	logs  logLimits
+	crash crashes
+	// geometry holds the open questions for it (geometry.go).
+	geometry questions
 	// base is the context of Run, for work that outlives a request.
 	base atomic.Pointer[context.Context]
 }
@@ -68,12 +74,18 @@ type Service struct {
 func New(pool *db.Pool, push Pusher) *Service {
 	s := &Service{pool: pool, push: push, now: func() time.Time { return time.Now().UTC() }}
 	s.cmds.open = map[string]*pending{}
+	s.cmds.last = map[core.DeviceID]chan struct{}{}
 	if pool != nil {
 		s.cmds.ledger = dbLedger{pool}
 	}
 	s.mon.init()
 	s.drv.init()
 	s.enroll.init()
+	s.logs.init()
+	s.crash.fetches = map[core.DeviceID]*fetch{}
+	if pool != nil {
+		s.crash.store = dbReports{pool}
+	}
 	return s
 }
 
@@ -82,12 +94,14 @@ func New(pool *db.Pool, push Pusher) *Service {
 func (s *Service) Connect(pub Publisher) { s.pub = pub }
 
 // Run sends again the commands that get no ack, keeps the monitor streams
-// alive, renews the revocation list, and returns when ctx ends. Commands that were open when the server
+// alive, fetches crash reports, renews the revocation list, deletes old log
+// lines, and returns when ctx ends. Commands that were open when the server
 // last stopped are closed with an unknown outcome first.
 func (s *Service) Run(ctx context.Context) {
 	s.base.Store(&ctx)
 	s.recoverOpen(ctx)
 	s.maintainEnroll(ctx)
+	s.maintainLogs(ctx)
 	tick := time.NewTicker(tickInterval)
 	defer tick.Stop()
 	maintain := time.NewTicker(maintainEvery)
@@ -98,6 +112,7 @@ func (s *Service) Run(ctx context.Context) {
 			s.tick(ctx, s.now())
 		case <-maintain.C:
 			s.maintainEnroll(ctx)
+			s.maintainLogs(ctx)
 		case <-ctx.Done():
 			return
 		}
@@ -118,7 +133,7 @@ func (s *Service) send(msg any) {
 		return
 	}
 	switch m := msg.(type) {
-	case api.MsgDeviceChanged, api.MsgTelemetry, api.MsgCommand, api.MsgMonitor, api.MsgMonitorSamples:
+	case api.MsgDeviceChanged, api.MsgMowerState, api.MsgMowerEvent, api.MsgTelemetry, api.MsgCommand, api.MsgMonitor, api.MsgMonitorSamples:
 		s.push.Push(api.ServerMessage{V: m})
 	}
 }
@@ -138,7 +153,11 @@ func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffi
 		return // an emptied retained topic
 	}
 	log := slog.With("device", string(device), "topic", suffix)
-	if len(payload) > MaxPayloadBytes {
+	limit := MaxPayloadBytes
+	if suffix == "crash/chunk" {
+		limit = chunk.HeaderSize + chunk.Bytes
+	}
+	if len(payload) > limit {
 		log.Warn("dropping a message over the size limit", "bytes", len(payload))
 		return
 	}
@@ -156,6 +175,14 @@ func (s *Service) HandleMessage(ctx context.Context, device core.DeviceID, suffi
 		err = s.ingestAck(ctx, device, payload)
 	case "monitor":
 		err = s.ingestSamples(device, payload)
+	case "log":
+		err = s.ingestLog(ctx, device, payload)
+	case "crash/info":
+		err = s.ingestCrashInfo(ctx, device, payload)
+	case "crash/chunk":
+		err = s.ingestCrashChunk(device, payload)
+	case "crash/res":
+		err = s.ingestCrashError(device, payload)
 	default:
 		part, _ := strings.CutPrefix(suffix, "metrics/")
 		if !ValidPartName(part) {
@@ -227,7 +254,9 @@ func (s *Service) ingestState(ctx context.Context, device core.DeviceID, payload
 			s.changed(device, "boot")
 		}
 		s.changed(device, "state")
+		s.send(api.MsgMowerState{Device: string(device), State: json.RawMessage(payload)})
 		s.syncNTRIP(ctx, device, st)
+		s.syncGeometry(ctx, device, st)
 		if st.CertUntil != nil {
 			s.noteCertUntil(ctx, device, *st.CertUntil)
 		}
@@ -278,6 +307,7 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 		return bad(err)
 	}
 	now := s.now()
+	at := StoredTime(e.Time, now)
 	var fresh, restarted bool
 	err = db.InTx(ctx, s.pool, func(tx db.DBTX) error {
 		if err := touchDevice(ctx, tx, device, now); err != nil {
@@ -287,7 +317,7 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 		if restarted, err = noteBoot(ctx, tx, device, e.Boot, now); err != nil {
 			return err
 		}
-		fresh, err = saveEvent(ctx, tx, device, e, StoredTime(e.Time, now), now)
+		fresh, err = saveEvent(ctx, tx, device, e, at, now)
 		return err
 	})
 	if err != nil {
@@ -299,6 +329,9 @@ func (s *Service) ingestEvent(ctx context.Context, device core.DeviceID, payload
 	}
 	if fresh {
 		s.changed(device, "event")
+		s.send(api.MsgMowerEvent{Device: string(device), Event: api.DeviceEvent{
+			Boot: e.Boot, Seq: e.Seq, Time: at, Event: e.Name, Data: e.Data, ReceivedAt: now,
+		}})
 	} else {
 		slog.Debug("dropping an event already seen", "device", string(device), "boot", e.Boot, "seq", e.Seq)
 	}
@@ -572,4 +605,10 @@ func (s *Service) Events(ctx context.Context, name string, limit int) (api.Devic
 		events = []api.DeviceEvent{}
 	}
 	return api.DeviceEventList{Events: events}, nil
+}
+
+// FirmwareInUse lists the firmware versions that a mower runs or updates to:
+// the server must not delete them.
+func (s *Service) FirmwareInUse(ctx context.Context) ([]string, error) {
+	return firmwareInUse(ctx, s.pool)
 }

@@ -44,3 +44,13 @@ test("a last map that the server can't open shows Home and is forgotten", async 
     expect(usePageStore.getState().page).toBe("home");
     expect(readLastMapId()).toBeNull();
 });
+
+test("a page that the user opens while the maps load stays", async () => {
+    kept.clear();
+    usePageStore.setState({ page: "home" });
+    serve(() => Response.json({}));
+    const opening = openStartMap();
+    usePageStore.setState({ page: "update" });
+    await opening;
+    expect(usePageStore.getState().page).toBe("update");
+});

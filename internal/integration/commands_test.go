@@ -72,8 +72,20 @@ type cmdMsg struct {
 	Raw        json.RawMessage `json:"-"`
 }
 
-// nextCmd is the next command on the cmd topic.
+// nextCmd is the next command on the cmd topic. The question for the geometry,
+// which the server asks by itself, gets the answer of an older firmware here.
 func (s *sim) nextCmd(within time.Duration) (cmdMsg, bool) {
+	s.t.Helper()
+	for deadline := time.Now().Add(within); ; {
+		c, ok := s.anyCmd(time.Until(deadline))
+		if !ok || c.Cmd != "geometry" {
+			return c, ok
+		}
+		s.ack(c.ID, c.Cmd, "failed", `,"error":"unknown_cmd","message":"unknown command"`)
+	}
+}
+
+func (s *sim) anyCmd(within time.Duration) (cmdMsg, bool) {
 	s.t.Helper()
 	b, ok := s.dev.nextOnFor(s.dev.topic("cmd"), within)
 	if !ok {
@@ -173,7 +185,7 @@ func TestCommandIsAcknowledged(t *testing.T) {
 			t.Errorf("%s: %d %s", c.why, s, body)
 		}
 	}
-	if m.dev.nextOnNothing(m.dev.topic("cmd"), 300*time.Millisecond) {
+	if _, ok := m.nextCmd(300 * time.Millisecond); ok {
 		t.Fatal("a refused command was published")
 	}
 
@@ -222,11 +234,12 @@ func TestCommandIsAcknowledged(t *testing.T) {
 		t.Fatalf("%+v", failed)
 	}
 
-	// The list shows both, newest first.
+	// The list shows both, newest first, above the question for the geometry.
 	status, _, body = app.req(app.http, "GET", "/api/devices/"+name+"/commands", nil)
 	eq(t, status, 200)
 	list := decode[api.CommandList](t, body)
-	eq(t, len(list.Commands), 2)
+	eq(t, len(list.Commands), 3)
+	eq(t, list.Commands[2].Cmd, "geometry")
 	eq(t, list.Commands[0].ID, follow.ID)
 }
 
@@ -295,15 +308,15 @@ func TestNewBootFailsOpenCommands(t *testing.T) {
 	t.Logf("command %s: state %s, error %s", follow.ID, failed.State, *failed.Error)
 }
 
-// Live driving: the browser's setpoint goes to drive about 10 times
-// per second, with a counter that grows, for as long as the browser sends (§9).
+// Live driving: each setpoint of the browser goes to drive once, with a
+// counter that grows (§9), after the mower did the browser's manual_start.
 func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
 	m.listenForCommands()
-	m.online("manual")
+	m.online("idle")
 	socket := app.ws()
 	drive := m.dev.topic("drive")
 
@@ -313,11 +326,22 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		V    float64 `json:"v"`
 		W    float64 `json:"w"`
 	}
-	// The browser sends its setpoint every 150 ms for a second.
-	stop := time.Now().Add(1200 * time.Millisecond)
-	for i := 0; time.Now().Before(stop); i++ {
-		socket.send(fmt.Sprintf("d%d", i), api.RequestDrive{Device: name, V: 0.5, W: -0.2})
-		time.Sleep(150 * time.Millisecond)
+	began := time.Now()
+	send := func(id string) {
+		socket.send(id, api.RequestDrive{Device: name, V: 0.5, W: -0.2, At: float64(time.Since(began).Milliseconds())})
+	}
+	send("too early")
+	socket.send("start", api.RequestCommand{Device: name, Cmd: "manual_start"})
+	if isError(socket.await("start")) {
+		t.Fatal("manual_start was refused")
+	}
+	mc := m.mustCmd("manual_start")
+	m.ack(mc.ID, "manual_start", "done", "")
+	app.waitCommand(name, mc.ID, "the ack", func(c api.Command) bool { return c.State == api.CommandDone })
+	const sent = 8
+	for i := range sent {
+		send(fmt.Sprintf("d%d", i))
+		time.Sleep(100 * time.Millisecond)
 	}
 	var got []setpoint
 	for {
@@ -328,8 +352,8 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		sp := decode[setpoint](t, b)
 		got = append(got, sp)
 	}
-	if len(got) < 8 || len(got) > 16 {
-		t.Fatalf("%d setpoints in 1.2 s, want about 10 per second", len(got))
+	if len(got) != sent {
+		t.Fatalf("%d setpoints for the %d of the browser", len(got), sent)
 	}
 	for i, sp := range got {
 		if sp.V != 0.5 || sp.W != -0.2 || sp.Time < float64(time.Now().Add(-5*time.Second).Unix()) {
@@ -338,12 +362,6 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		if i > 0 && sp.Seq != got[i-1].Seq+1 {
 			t.Fatalf("seq %d after %d: it grows by one per setpoint", sp.Seq, got[i-1].Seq)
 		}
-	}
-	t.Logf("%d setpoints in 1.2 s, seq %d to %d, last %+v", len(got), got[0].Seq, got[len(got)-1].Seq, got[len(got)-1])
-
-	// The browser stopped: the stream has stopped too (the mower stops the motors on its own).
-	if m.dev.nextOnNothing(drive, 600*time.Millisecond) {
-		t.Fatal("setpoints keep coming after the browser stopped sending")
 	}
 	// A setpoint is not answered, unless it fails.
 	socket.send("bad", api.RequestDrive{Device: "status", V: 1, W: 0})
@@ -376,7 +394,7 @@ func TestMonitorRunsWhileWatched(t *testing.T) {
 	if !isError(socket.await("w1")) {
 		t.Fatal("an unknown metric was accepted")
 	}
-	if m.dev.nextOnNothing(m.dev.topic("cmd"), 200*time.Millisecond) {
+	if _, ok := m.nextCmd(200 * time.Millisecond); ok {
 		t.Fatal("a refused watch was sent to the mower")
 	}
 

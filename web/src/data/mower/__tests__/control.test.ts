@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { AutoChannel } from "@/data/mower/autoChannel";
 import type { ChannelHandlers, MowerChannel } from "@/data/mower/channel";
 import { MowerControl } from "@/data/mower/control";
-import { SimServerChannel } from "@/data/mower/simServerChannel";
+import { ServerChannel } from "@/data/mower/serverChannel";
+import { serveSimServer, SimServer } from "@/data/mower/testing/simServer";
 import { WifiChannel } from "@/data/mower/wifiChannel";
 import { serveSimMower, SimMower, type Side } from "@/testing/simMower";
-import { serveSimServer, SimServer } from "@/testing/simServer";
 
 // The control interface drives the simulated mower over a real WebSocket: the
-// same steps over the direct link and through the simulated server.
+// same steps over the direct link and through the server (a simulated one).
 
 interface Rig {
     connect(handlers: ChannelHandlers): MowerChannel;
@@ -45,16 +46,16 @@ const LINK: Kind = {
 };
 
 const SERVER: Kind = {
-    name: "the simulated server",
+    name: "the server",
     side: "server",
     other: "link",
     otherSide: "A phone on the mower's Wi-Fi",
     modeAfterLoss: "manual",
     serve(mower) {
-        const sim = new SimServer(mower);
+        const sim = (server = new SimServer(mower));
         const http = serveSimServer(sim);
         return {
-            connect: (handlers) => new SimServerChannel(`ws://127.0.0.1:${http.port}`, handlers),
+            connect: (handlers) => new ServerChannel(`ws://127.0.0.1:${http.port}`, "mower-01", handlers),
             lose: (silent) => sim.goDown(silent),
             restore: () => sim.goUp(),
             stop: async () => {
@@ -69,6 +70,7 @@ let kind: Kind;
 let mower: SimMower;
 let rig: Rig;
 let control: MowerControl;
+let server: SimServer;
 const others: MowerControl[] = [];
 
 const now = () => control.store.getState();
@@ -131,6 +133,28 @@ for (const k of [LINK, SERVER]) {
                 control.stop();
                 expect(now().driving).toBe(false);
                 await until("idle", () => now().state?.mode === "idle");
+            });
+
+            test("Start right after Stop drives, also when an old state comes in between", async () => {
+                let old = () => {};
+                control.close();
+                control = new MowerControl((handlers) => {
+                    old = () => handlers.onState(now().state!);
+                    return rig.connect(handlers);
+                });
+                control.open();
+                await drive();
+                control.stop();
+                expect(now().canStart).toBe(true);
+                const started = control.start();
+                old(); // the mower still says `manual`
+                expect(now().driving).toBe(false);
+                await started;
+                await until("driving", () => now().driving);
+                await sleep(300);
+                expect(now()).toMatchObject({ driving: true, otherDriver: null });
+                control.steer(0, 1);
+                await until("the wheels turn", () => mower.left > 0.4);
             });
 
             test("sends 10 setpoints per second, zeros too", async () => {
@@ -233,9 +257,23 @@ for (const k of [LINK, SERVER]) {
             });
 
             test("leaving the screen stops the mower", async () => {
-                await drive();
+                const calls: string[] = [];
                 control.close();
-                await until("stop", () => mower.commands.at(-1)?.cmd === "stop" && mower.mode === "idle");
+                control = new MowerControl((handlers) => {
+                    const channel = rig.connect(handlers);
+                    const { send, close } = channel;
+                    channel.send = (command) => (calls.push(command.cmd), send.call(channel, command));
+                    channel.close = () => (calls.push("close"), close.call(channel));
+                    return channel;
+                });
+                control.open();
+                await drive();
+                control.steer(0, 1);
+                await until("the wheels turn", () => mower.left > 0.4);
+                control.close();
+                // Not what arrives: the WebSocket of Bun can lose a message just before its close. Chrome does not.
+                expect(calls.slice(-2)).toEqual(["stop", "close"]);
+                await until("the wheels stand", () => mower.left === 0 && mower.right === 0, 1000);
             });
         });
 
@@ -306,6 +344,22 @@ for (const k of [LINK, SERVER]) {
             });
         });
 
+        test("the condition of the mower, also while it drives; an old firmware says so", async () => {
+            await until("connected", () => now().state !== null);
+            expect(await control.ask("network")).toMatchObject({ lte: { rssi: -71 } });
+            await drive();
+            for (const cmd of ["status", "tasks", "memory", "geometry"] as const) expect(Object.keys(await control.ask(cmd)).length).toBeGreaterThan(1);
+            expect(now().driving).toBe(true);
+            await expect(control.ask("restart")).rejects.toThrow("current mode");
+            mower.oldFirmware = true;
+            await expect(control.ask("status")).rejects.toThrow("The firmware of the mower is too old for this.");
+            control.stop();
+            await until("idle", () => now().state?.mode === "idle");
+            await control.ask("restart");
+            await until("it restarted", () => mower.boot === 2);
+            await until("connected again", () => now().state?.mode === "idle");
+        });
+
         test("after a stop, the old speeds and the blade are not shown any more", async () => {
             await drive();
             control.startBlade();
@@ -330,7 +384,7 @@ describe("only the direct link", () => {
         await drive();
         const other = openOther();
         await until("replaced", () => now().link === "waiting");
-        expect(now()).toMatchObject({ driving: false, reason: "Another device uses the mower" });
+        expect(now()).toMatchObject({ driving: false, detail: "Another device uses the mower" });
         control.setVisible(false);
         control.setVisible(true);
         await sleep(1800);
@@ -342,7 +396,7 @@ describe("only the direct link", () => {
     });
 });
 
-describe("only the simulated server: several screens share the connection", () => {
+describe("only the server: several screens share the connection", () => {
     beforeEach(setUp(SERVER));
 
     test("the second screen does not stop the first by itself, and takes over with Stop", async () => {
@@ -362,4 +416,130 @@ describe("only the simulated server: several screens share the connection", () =
         await until("the second one drives", () => other.store.getState().driving);
         expect(now().otherDriver).toBe("Another screen");
     });
+
+    test("two screens press Start together: one drives, and the other one does not stop it", async () => {
+        const other = openOther();
+        await until("both connected", () => now().state !== null && other.store.getState().state !== null);
+        const both = [control.start(), other.start()];
+        await Promise.all(both);
+        await until("the first one drives", () => now().driving);
+        expect(other.store.getState()).toMatchObject({ driving: false, canStart: false, otherDriver: "Another screen" });
+        other.setVisible(false);
+        await sleep(300);
+        expect(now().driving).toBe(true);
+    });
+
+    test("the drive that another screen took while the connection was lost is not ours any more", async () => {
+        await drive();
+        const other = openOther();
+        await until("the other one is connected", () => other.store.getState().state !== null);
+        // Only this screen loses the server.
+        control.setVisible(false);
+        await until("idle", () => mower.mode === "idle");
+        control.setVisible(true);
+        await drive();
+        for (const socket of server.sockets().slice(0, 1)) socket.terminate();
+        await until("lost", () => now().link === "connecting");
+        other.stop();
+        await other.start();
+        await until("connected again", () => now().state !== null);
+        await until("the other one drives", () => now().otherDriver === "Another screen");
+        expect(now()).toMatchObject({ driving: false, canStart: false });
+        control.setVisible(false);
+        await sleep(300);
+        expect(mower.mode).toBe("manual");
+    });
+
+    test("the server is there, but it does not reach the mower", async () => {
+        await drive();
+        control.steer(0, 1);
+        await until("moving", () => mower.left > 0.2);
+        server.mowerOffline = true;
+        await until("the app knows", () => now().link === "connecting");
+        expect(now()).toMatchObject({ detail: "The server can't reach the mower now", driving: false });
+        server.mowerOffline = false;
+        await until("open again", () => now().state !== null);
+        expect(now()).toMatchObject({ driving: false, canStart: true, detail: null });
+    });
+});
+
+describe("the app chooses the connection", () => {
+    let link: Rig;
+    let net: Rig;
+
+    beforeEach(() => {
+        mower = new SimMower();
+        link = LINK.serve(mower);
+        net = SERVER.serve(mower);
+        rig = {
+            connect: (handlers) => new AutoChannel(handlers, link.connect, net.connect),
+            lose() {},
+            restore() {},
+            stop: async () => {
+                await link.stop();
+                await net.stop();
+            },
+        };
+        control = new MowerControl(rig.connect);
+    });
+
+    const via = () => (now().state === null ? null : now().detail);
+
+    test("the Wi-Fi when it is there, else the server, and back when the mower stands", async () => {
+        control.open();
+        await until("the Wi-Fi", () => via() === "over its Wi-Fi");
+        await drive();
+        expect(mower.control).toBe("link");
+        control.steer(0, 1);
+        await until("moving", () => mower.left > 0.2);
+        mower.wifiDown();
+        await until("the server", () => via() === "over the server");
+        expect(now().driving).toBe(false);
+        await until("the mower stands", () => mower.left === 0);
+
+        await until("Start works", () => now().canStart);
+        await control.start();
+        await until("driving over the server", () => now().driving && mower.control === "server");
+        mower.wifiUp();
+        await sleep(3500);
+        expect(now()).toMatchObject({ driving: true, detail: "over the server" }); // never while it drives
+        expect(mower.snapshot().connected).toBe(false); // and another phone keeps its link
+        control.stop();
+        await until("the Wi-Fi again", () => via() === "over its Wi-Fi", 8000);
+        await drive();
+        expect(mower.control).toBe("link");
+    }, 30_000);
+
+    test("another phone takes the link: the app goes on over the server, and does not take the link back", async () => {
+        control.open();
+        await until("the Wi-Fi", () => via() === "over its Wi-Fi");
+        const phone = new MowerControl(link.connect);
+        others.push(phone);
+        phone.open();
+        await until("the server", () => via() === "over the server");
+        await phone.start();
+        await until("the phone drives", () => phone.store.getState().driving);
+        await until("the app sees it", () => now().otherDriver === "A phone on the mower's Wi-Fi");
+        await sleep(2000);
+        expect(phone.store.getState().driving).toBe(true);
+        // Stop works from both sides.
+        control.stop();
+        await until("the phone is out", () => !phone.store.getState().driving && mower.mode === "idle");
+        await control.start();
+        await until("the app drives", () => now().driving && mower.control === "server");
+        phone.stop();
+        await until("the app is out", () => !now().driving && mower.mode === "idle");
+    }, 15_000);
+
+    test("neither is there", async () => {
+        net.lose(false);
+        mower.wifiDown();
+        control.open();
+        await sleep(300);
+        expect(now()).toMatchObject({ link: "connecting", state: null, canStart: false });
+        await control.start();
+        expect(now().message).toBe("Not connected to the mower.");
+        net.restore();
+        await until("the server", () => via() === "over the server");
+    }, 10_000);
 });

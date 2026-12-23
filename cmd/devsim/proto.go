@@ -11,7 +11,6 @@ import (
 // Shared pieces of the simulated mower, written from wiki Mower-Protocol (the
 // contract): ids, time, the command envelope, acks and the 2-minute id memory.
 
-// The simulator lacks the logs and crash reports of 0.7 (§19).
 const protocolVersion = "0.7"
 
 // sink takes one message to publish. topic is relative to <prefix>/<name>/

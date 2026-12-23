@@ -61,6 +61,31 @@ func ridHash(rid string) (h [8]byte) {
 	return h
 }
 
+// buildFrames makes the chunk frames of a file (§12.2): of a crash report, and in
+// the tests of the files of the server.
+func buildFrames(rid string, file []byte) [][]byte {
+	sum := sha256.Sum256(file)
+	h := ridHash(rid)
+	count := max((len(file)+chunkSize-1)/chunkSize, 1)
+	var out [][]byte
+	for i := 0; i < count; i++ {
+		data := file[min(i*chunkSize, len(file)):min((i+1)*chunkSize, len(file))]
+		b := make([]byte, headerLen+len(data))
+		copy(b, "RMFW")
+		b[4], b[5] = 1, 1
+		binary.LittleEndian.PutUint16(b[6:], headerLen)
+		binary.LittleEndian.PutUint32(b[8:], uint32(i))
+		binary.LittleEndian.PutUint32(b[12:], uint32(count))
+		binary.LittleEndian.PutUint32(b[16:], uint32(len(file)))
+		binary.LittleEndian.PutUint16(b[20:], uint16(len(data)))
+		copy(b[24:], h[:])
+		copy(b[32:], sum[:])
+		copy(b[64:], data)
+		out = append(out, b)
+	}
+	return out
+}
+
 // dlError ends a download: kind "failed" (no complete file) or "corrupt" (the
 // chunks do not add up to a file with the announced hash).
 type dlError struct{ kind, message string }
@@ -73,6 +98,8 @@ type downloader struct {
 	publish func(payload []byte) // on <set>/req
 	timeout time.Duration
 	prefix  string // request id prefix, unique per boot
+	// delay is the wait before the next chunk; nil for none.
+	delay func() time.Duration
 
 	active  bool
 	paused  bool
@@ -82,8 +109,10 @@ type downloader struct {
 	sentAt  time.Time
 	retries int
 	seq     int
-	first   *frame
-	buf     []byte
+	// nextAt is when to ask for the next chunk, after a delay; else zero.
+	nextAt time.Time
+	first  *frame
+	buf    []byte
 
 	// progress gets 0..100; done gets the file and the hash the chunks carried,
 	// or the error. Called once per download.
@@ -98,13 +127,14 @@ func newDownloader(publish func([]byte)) *downloader {
 }
 
 func (d *downloader) start(now time.Time, file string, progress func(int), done func([]byte, [32]byte, *dlError)) {
-	*d = downloader{publish: d.publish, timeout: d.timeout, prefix: d.prefix, seq: d.seq, active: true,
+	*d = downloader{publish: d.publish, timeout: d.timeout, prefix: d.prefix, delay: d.delay, seq: d.seq, active: true,
 		file: file, progress: progress, done: done}
 	d.request(now)
 }
 
 func (d *downloader) request(now time.Time) {
 	d.seq++
+	d.nextAt = time.Time{}
 	d.rid = fmt.Sprintf("%s-%d", d.prefix, d.seq)
 	d.sentAt = now
 	req, _ := json.Marshal(map[string]any{"request_id": d.rid, "file": d.file, "chunk": d.next})
@@ -134,6 +164,10 @@ func (d *downloader) fail(kind, msg string) {
 
 // tick resends a request that got no answer within the timeout.
 func (d *downloader) tick(now time.Time) {
+	if d.active && !d.paused && !d.nextAt.IsZero() && !now.Before(d.nextAt) {
+		d.request(now)
+		return
+	}
 	if !d.active || d.paused || d.rid == "" || now.Sub(d.sentAt) < d.timeout {
 		return
 	}
@@ -197,7 +231,9 @@ func (d *downloader) onChunk(payload []byte, now time.Time) {
 		d.done(d.buf, f.sha, nil)
 		return
 	}
-	if !d.paused {
+	if d.delay != nil && d.delay() > 0 {
+		d.nextAt = now.Add(d.delay())
+	} else if !d.paused {
 		d.request(now)
 	}
 }

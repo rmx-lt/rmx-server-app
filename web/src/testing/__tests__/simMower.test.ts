@@ -47,7 +47,7 @@ afterEach(() => mower.stop());
 
 describe("commands", () => {
     test("the state comes first, with the fields of the link", () => {
-        expect(client.frames[0]).toMatchObject({ type: "state", data: { protocol: "0.4", mode: "idle", control: null, speed_limit: { max: 1, manual: 0.8 } } });
+        expect(client.frames[0]).toMatchObject({ type: "state", data: { protocol: "0.7", mode: "idle", control: null, speed_limit: { max: 1, manual: 0.8 } } });
     });
 
     test("errors", () => {

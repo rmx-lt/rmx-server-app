@@ -109,6 +109,7 @@ func (a *autopilot) flushHeld(now time.Time) {
 func (a *autopilot) inbound(topic string, payload []byte, now time.Time) {
 	if topic == a.cfg.prefix+"/status/server" {
 		a.serverOnline = string(payload) == "online"
+		a.stepLink(now) // now: a server that restarts fast is offline for less than one step
 		if a.online {
 			a.count(topic, mqttPacketSize(topic, len(payload), 1), false)
 		}
@@ -134,6 +135,10 @@ func (a *autopilot) inbound(topic string, payload []byte, now time.Time) {
 		a.fwDL.onChunk(payload, now)
 	case "fw/res":
 		a.fwDL.onRes(payload)
+	case "crash/req":
+		a.onCrashRequest(payload)
+	case "crash/done":
+		a.onCrashDone(payload)
 	}
 }
 

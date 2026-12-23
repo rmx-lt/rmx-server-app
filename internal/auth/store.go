@@ -12,8 +12,8 @@ import (
 	"github.com/rmx-lt/rmx-server-app/internal/db"
 )
 
-// All SQL of the auth domain, which owns the users and sessions tables. Each
-// function runs on q: the pool, or a transaction from db.InTx.
+// All SQL of the auth domain, which owns the users, sessions and
+// upload_tokens tables. Each function runs on q: the pool, or a transaction from db.InTx.
 
 var (
 	errUserExists = errors.New("user exists")
@@ -121,4 +121,26 @@ func deleteUser(ctx context.Context, q db.DBTX, username string) error {
 		return errNoUser
 	}
 	return nil
+}
+
+func saveUploadToken(ctx context.Context, q db.DBTX, name string, hash []byte) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO upload_tokens (name, token_hash) VALUES ($1, $2)
+		 ON CONFLICT (name) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = now(), last_used_at = NULL`, name, hash)
+	return err
+}
+
+// useUploadToken returns the name of the token, or "" if there is none, and keeps the time.
+func useUploadToken(ctx context.Context, q db.DBTX, hash []byte) (string, error) {
+	var name string
+	err := q.QueryRow(ctx, `UPDATE upload_tokens SET last_used_at = now() WHERE token_hash = $1 RETURNING name`, hash).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return name, err
+}
+
+func deleteUploadToken(ctx context.Context, q db.DBTX, name string) (bool, error) {
+	tag, err := q.Exec(ctx, `DELETE FROM upload_tokens WHERE name = $1`, name)
+	return tag.RowsAffected() > 0, err
 }

@@ -152,6 +152,40 @@ func TestServesClientFilesAtRoot(t *testing.T) {
 
 // ---- Login and sessions ---------------------------------------------------------------
 
+// A job that runs while a migration drops its table crashes the database server (rmx-server-app#251).
+func TestNoTimescaleJobRunsDuringMigrations(t *testing.T) {
+	t.Parallel()
+	pool := newDatabase(t)
+	ctx := context.Background()
+	schedulers := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND backend_type LIKE 'TimescaleDB Background Worker Scheduler%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The scheduler, which starts the jobs, began after the last migration.
+	eventuallyLong(t, "the scheduler of the jobs", func() bool { return schedulers() == 1 })
+	var after bool
+	if err := pool.QueryRow(ctx, `SELECT backend_start > (SELECT max(tstamp) FROM goose_db_version)::timestamptz FROM pg_stat_activity
+		WHERE datname = current_database() AND backend_type LIKE 'TimescaleDB Background Worker Scheduler%'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if !after {
+		t.Error("the jobs ran during the migrations")
+	}
+	// A migration run that ended too early left them stopped. The next one starts them again.
+	if _, err := pool.Exec(ctx, `SELECT _timescaledb_functions.stop_background_workers()`); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, schedulers(), 0)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyLong(t, "the scheduler of the jobs", func() bool { return schedulers() == 1 })
+}
+
 func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 	t.Parallel()
 	pool := newDatabase(t) // fully migrated by goose
@@ -161,7 +195,7 @@ func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 		// Back to the schema sqlx left behind: undo what the migrations after
 		// its three created (20261113000000_records_drop only drops, with IF EXISTS).
 		`DROP TABLE maps, user_settings`,
-		`DROP TABLE commands, ntrip_sent, paths, mower_codes, mower_certs`,
+		`DROP TABLE commands, ntrip_sent, paths, mower_codes, mower_certs, mower_logs, crash_reports, mower_geometry, firmware_images, upload_tokens`,
 		`DROP TABLE telemetry, metric_latest, device_events, catalogues, catalogue_parts, devices`,
 		`CREATE TABLE _sqlx_migrations (version bigint PRIMARY KEY, description text NOT NULL,
 		   installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL,
@@ -182,7 +216,7 @@ func TestMigrationsAdoptASqlxDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The three it adopted, plus the ones after them.
-	eq(t, applied, 11)
+	eq(t, applied, 14)
 	// Running again does nothing, and the old table is still there.
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)

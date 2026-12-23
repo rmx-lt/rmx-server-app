@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 )
@@ -162,4 +163,25 @@ func TestOldFirmware(t *testing.T) {
 	}
 	r.cmd("m", "manual_start")
 	r.wantAck("m", "done", "")
+}
+
+// A turn on the spot moves the wheels by the track width that geometry tells.
+func TestMovementUsesTheTrackWidthOfTheGeometry(t *testing.T) {
+	var g struct {
+		Wheels struct {
+			TrackWidth float64 `json:"track_width"`
+			Diameter   float64 `json:"diameter"`
+		}
+	}
+	if err := json.Unmarshal(geometry, &g); err != nil || g.Wheels.TrackWidth != 0.375 {
+		t.Fatalf("%v %+v", err, g)
+	}
+	r := newRig(t).online()
+	r.cmd("m", "manual_start")
+	seq := 0
+	r.driveFor(&seq, 3*time.Second, 0, 1)
+	want := g.Wheels.TrackWidth / 2
+	approx(t, "left", r.m.ap.vl, -want, 0.001)
+	approx(t, "right", r.m.ap.vr, want, 0.001)
+	approx(t, "rpm", float64(r.m.ap.value("drive.right.rpm").(int)), want/(math.Pi*g.Wheels.Diameter)*60, 0.5)
 }

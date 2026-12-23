@@ -25,6 +25,10 @@ const (
 	CommandTopic = "cmd"
 	// DriveTopic carries the live-driving setpoints (§9).
 	DriveTopic = "drive"
+	// CrashRequestTopic asks for one chunk of a crash report, CrashDoneTopic
+	// says that the server has the whole report (§19.3).
+	CrashRequestTopic = "crash/req"
+	CrashDoneTopic    = "crash/done"
 )
 
 // MaxPayloadBytes is the size limit of a JSON message on MQTT (§4).
@@ -46,7 +50,8 @@ const maxClockSkew = 24 * time.Hour
 // Register routes the topics of the mower domain to svc. Call it before the
 // client starts. The messages are handled in arrival order over all of them.
 func Register(c *mqtt.Client, svc *Service) {
-	for _, suffix := range []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#"} {
+	for _, suffix := range []string{"status", "state", "telemetry", "event", "cmd/ack", "monitor", "metrics/#",
+		"log", "crash/info", "crash/chunk", "crash/res"} {
 		c.HandleOrdered(suffix, svc.HandleMessage)
 	}
 }
@@ -59,6 +64,7 @@ type State struct {
 	Boot     *int64
 	Protocol string
 	Mode     string
+	Firmware string
 	// CertUntil is the end of the certificate of the direct link on the mower
 	// (Unix time), nil without one.
 	CertUntil *int64
@@ -72,6 +78,7 @@ func ParseState(payload []byte) (State, error) {
 		Boot      json.RawMessage `json:"boot"`
 		Protocol  *string         `json:"protocol"`
 		Mode      *string         `json:"mode"`
+		Firmware  json.RawMessage `json:"firmware"`
 		CertUntil json.RawMessage `json:"cert_until"`
 	}
 	if err := decodeObject(payload, &raw); err != nil {
@@ -94,6 +101,8 @@ func ParseState(payload []byte) (State, error) {
 	if raw.Protocol != nil {
 		s.Protocol = *raw.Protocol
 	}
+	// Another type is no reason to drop the state.
+	_ = json.Unmarshal(raw.Firmware, &s.Firmware)
 	if raw.Mode != nil {
 		s.Mode = *raw.Mode
 	}
@@ -226,7 +235,8 @@ func parseTime(b json.RawMessage) (*time.Time, error) {
 		return nil, errors.New("time must be Unix time in seconds")
 	}
 	sec, frac := math.Modf(f)
-	t := time.Unix(int64(sec), int64(frac*1e9)).UTC()
+	// A double holds the time of today to about 0.2 µs, so round to whole ones.
+	t := time.Unix(int64(sec), int64(math.Round(frac*1e6))*1e3).UTC()
 	return &t, nil
 }
 
