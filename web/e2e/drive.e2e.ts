@@ -1,8 +1,9 @@
 /**
  * The driving screen in a real browser: a phone upright and on its side, and
- * a laptop, over the direct link and through a simulated server. `bun run e2e`
- * uses the dev server and its simulated mower. With
- * E2E_URL it uses a real app and the REAL mower, which must be lifted: the
+ * a laptop, over the direct link and through the server. `bun run e2e` uses the
+ * dev server with its simulated mower and simulated rmx-server. With E2E_SERVER
+ * it uses the real rmx-server with cmd/devsim (internal/integration starts it
+ * so). With E2E_URL it uses a real app and the REAL mower, which must be lifted: the
  * wheels and the blade run (wiki Server-App, "Browser test").
  */
 
@@ -19,12 +20,15 @@ const SIZES: Size[] = [
 ];
 
 const REAL = process.env.E2E_URL;
+/** The address of a real rmx-server, and of the control endpoint of its devsim. */
+const SERVER = process.env.E2E_SERVER;
+const DEVSIM = process.env.E2E_DEVSIM;
 
 /** What differs between the connections. The steps of the user are the same. */
 const CONNECTIONS = [
-    { name: "", query: "", param: "wifi", help: "Turn on mobile data", other: "server", otherSide: "The server", sizes: SIZES },
+    { name: "", query: "?connection=wifi", param: "wifi", help: "Turn on mobile data", other: "server", otherSide: "The server", sizes: SIZES },
     // Nothing of the layout depends on the connection, so one screen with touch and one without are enough.
-    { name: " through the server", query: "?connection=server", param: "internet", help: "simulated server", other: "link", otherSide: "A phone on the mower's Wi-Fi", sizes: SIZES.filter((s) => s.name !== "phone-side") },
+    { name: " through the server", query: "?connection=server", param: "internet", help: "This device needs the internet", other: "link", otherSide: "A phone on the mower's Wi-Fi", sizes: SIZES.filter((s) => s.name !== "phone-side") },
 ] as const;
 const USER = process.env.E2E_USER ?? "dev";
 const PASSWORD = process.env.E2E_PASSWORD ?? "123";
@@ -32,12 +36,34 @@ const PASSWORD = process.env.E2E_PASSWORD ?? "123";
 const CONNECT_MS = REAL ? 60_000 : 5000;
 const MAX_SPEED = 0.6;
 
-const backend = REAL ? null : serveBackend();
+const backend = REAL || SERVER ? null : serveBackend();
 let devServer: Bun.Subprocess | null = null;
 let url = REAL ?? "";
 
+interface Sim {
+    mode: string;
+    left: number;
+    right: number;
+    certUntil: number;
+    linkCertUntil: number;
+}
+
+/** The same for cmd/devsim. */
+async function devsim(change = ""): Promise<Sim> {
+    const now = async () => (await (await fetch(`http://${DEVSIM}/now`)).json()) as Sim;
+    const flip = (name: string, value: string) => fetch(`http://${DEVSIM}/switch`, { method: "POST", body: new URLSearchParams({ name, value }) });
+    const [name, value] = change.split("=") as [string, string];
+    if (name === "fault") {
+        await flip("fault", value);
+        await until("the fault", async () => (await now()).mode === "fault");
+        await flip("fault", "none"); // its cause is gone again
+    } else if (name === "link") await flip("direct-link", "on");
+    return now();
+}
+
 /** A setting of the simulated mower, or what it does now. */
-async function sim(change?: string): Promise<{ mode: string; left: number; right: number; certUntil: number; linkCertUntil: number }> {
+async function sim(change?: string): Promise<Sim> {
+    if (DEVSIM && !change?.startsWith("internet=")) return devsim(change);
     const res = await fetch(`${url}/sim${change ? `?${change}` : ""}`, { method: change ? "POST" : "GET" });
     return (await res.json()) as Awaited<ReturnType<typeof sim>>;
 }
@@ -55,11 +81,11 @@ const canLoseWifi = !REAL || (process.env.E2E_WIFI_DOWN && process.env.E2E_WIFI_
 beforeAll(async () => {
     if (REAL) return;
     const free = Bun.serve({ port: 0, fetch: () => new Response() });
-    const port = free.port;
+    const port = process.env.E2E_PORT ?? free.port;
     await free.stop(true);
     url = `http://localhost:${port}`;
     devServer = Bun.spawn([process.execPath, "dev/server.ts"], {
-        env: { ...process.env, NODE_ENV: "development", PORT: String(port), BACKEND_URL: `http://127.0.0.1:${backend!.port}` },
+        env: { ...process.env, NODE_ENV: "development", PORT: String(port), BACKEND_URL: SERVER ?? `http://127.0.0.1:${backend!.port}`, SIM_SERVER: SERVER ? "" : "1" },
         stdout: "ignore",
         stderr: "inherit",
     });
@@ -71,7 +97,7 @@ afterAll(async () => {
     await backend?.stop();
 });
 
-const RUNS = CONNECTIONS.filter((c) => !REAL || c.param === "wifi").flatMap((connection) => connection.sizes.map((size) => ({ connection, size })));
+const RUNS = CONNECTIONS.filter((c) => (REAL ? c.param === "wifi" : !SERVER || c.param === "internet")).flatMap((connection) => connection.sizes.map((size) => ({ connection, size })));
 
 for (const { connection, size } of RUNS) {
     describe(size.name + connection.name, () => {
@@ -95,10 +121,10 @@ for (const { connection, size } of RUNS) {
         const says = (text: string) => until(text, async () => (await page.text()).includes(text));
 
         /** Opens the app like a person, up to the Drive mode. The page needs the internet, so the mower's Wi-Fi comes after it. */
-        async function load(): Promise<void> {
+        async function load(query: string = connection.query): Promise<void> {
             await wifi("down");
             // Chrome can notice the change of the network late, and then it ends the load.
-            await until("the page", () => page.goto(url + connection.query).then(() => true, () => false), CONNECT_MS);
+            await until("the page", () => page.goto(url + query).then(() => true, () => false), CONNECT_MS);
             const on = async (text: string) => (await page.text()).includes(text);
             await until("the login or the app", async () => (await page.find("Password")) !== null || (await on("Server:")));
             if (await page.find("Password")) {
@@ -353,6 +379,92 @@ for (const { connection, size } of RUNS) {
             // The key stays nowhere in the browser.
             expect(await page.evaluate<string>("JSON.stringify([{ ...localStorage }, { ...sessionStorage }])")).not.toContain("KEY");
             backend!.direct.cert = null;
+        }, 60_000);
+
+        test("the condition of the mower", async () => {
+            await page.tap("Condition");
+            await until("the answer", async () => /uptime|too old/.test(await page.text()));
+            await shot("condition");
+            if (!REAL) {
+                await page.tap("Network");
+                await says("lte up");
+            }
+            await page.tap("Close");
+            await page.ready("Start");
+        }, 30_000);
+
+        test.skipIf(!!REAL || connection.param !== "internet")("a second browser takes over with Stop, and back", async () => {
+            const first = page;
+            const second = new Browser(SIZES[2]!);
+            const on = (browser: Browser) => void (page = browser);
+            // With the simulated mower, the second one is on its Wi-Fi.
+            const [query, name] = SERVER ? [connection.query, "Another screen"] : ["?connection=wifi", "The server"];
+            try {
+                on(second);
+                await page.open();
+                await load(query);
+                await connected();
+                on(first);
+                await connected();
+                await startDriving();
+                await stick(0, 1);
+                await reported("the first one drives", (r) => r.left > 0.15);
+                on(second);
+                await says(`${name} drives the mower. Press Stop to take over.`);
+                expect((await page.find("Start"))?.disabled).toBe(true);
+                await shot("other-drives");
+                await page.tap("Stop");
+                await stands();
+                on(first); // its finger is still on the joystick
+                await page.ready("Start");
+                await stands();
+                on(second);
+                await startDriving();
+                await stick(0, -1);
+                await reported("the second one drives", (r) => r.left < -0.15);
+                on(first);
+                await page.up();
+                await says("drives the mower. Press Stop to take over.");
+                await page.tap("Stop");
+                await stands();
+                on(second);
+                await page.ready("Start");
+                await page.up();
+            } finally {
+                on(first);
+                second.close();
+            }
+        }, 60_000);
+
+        test.skipIf(!!REAL || connection.param !== "wifi" || size.name === "phone-side")("without a choice: the Wi-Fi when it is there, else the server", async () => {
+            // A new browser: after a touch with two fingers, the emulated touch of Chrome does not reach the next page that it loads.
+            const before = page;
+            await before.evaluate(`void (location.href = "about:blank")`); // it would take the link back
+            page = new Browser(size);
+            try {
+                await page.open();
+                await load("");
+                await says("Connected to mower-01 over its Wi-Fi");
+                await startDriving();
+                await stick(0, 1);
+                await reported("moving", (r) => r.left > 0.15);
+                await wifi("down");
+                await says("Connected to mower-01 over the server");
+                await stands();
+                await page.up();
+                await startDriving();
+                await stick(0, 1);
+                await reported("moving", (r) => r.left > 0.15);
+                await shot("over-the-server");
+                // The page goes away while it drives.
+                await page.evaluate(`void (location.href = "about:blank")`);
+                await until("the wheels of the mower stand", async () => (await sim()).left === 0, 2000);
+                await page.releaseAll();
+                await wifi("up");
+            } finally {
+                page.close();
+                page = before;
+            }
         }, 60_000);
 
         test("the sliders keep their values after a reload", async () => {

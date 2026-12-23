@@ -30,6 +30,22 @@ func UserFrom(ctx context.Context) (CurrentUser, bool) {
 	return u, ok
 }
 
+// Socket is one open WebSocket; only its identity matters.
+type Socket struct{ _ byte }
+
+type socketKey struct{}
+
+// WithSocket returns ctx for the requests of a new WebSocket.
+func WithSocket(ctx context.Context) context.Context {
+	return context.WithValue(ctx, socketKey{}, &Socket{})
+}
+
+// SocketFrom returns the WebSocket a request came over, nil for HTTP.
+func SocketFrom(ctx context.Context) *Socket {
+	s, _ := ctx.Value(socketKey{}).(*Socket)
+	return s
+}
+
 // DeviceID is a device's id: its MQTT client id and the topic level
 // <prefix>/<device>/... it publishes under.
 type DeviceID string

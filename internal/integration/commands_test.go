@@ -308,15 +308,15 @@ func TestNewBootFailsOpenCommands(t *testing.T) {
 	t.Logf("command %s: state %s, error %s", follow.ID, failed.State, *failed.Error)
 }
 
-// Live driving: the browser's setpoint goes to drive about 10 times
-// per second, with a counter that grows, for as long as the browser sends (§9).
+// Live driving: each setpoint of the browser goes to drive once, with a
+// counter that grows (§9), after the mower did the browser's manual_start.
 func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 	t.Parallel()
 	app := startApp(t, newDatabase(t))
 	m := app.sim()
 	name := m.name()
 	m.listenForCommands()
-	m.online("manual")
+	m.online("idle")
 	socket := app.ws()
 	drive := m.dev.topic("drive")
 
@@ -326,11 +326,22 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		V    float64 `json:"v"`
 		W    float64 `json:"w"`
 	}
-	// The browser sends its setpoint every 150 ms for a second.
-	stop := time.Now().Add(1200 * time.Millisecond)
-	for i := 0; time.Now().Before(stop); i++ {
-		socket.send(fmt.Sprintf("d%d", i), api.RequestDrive{Device: name, V: 0.5, W: -0.2})
-		time.Sleep(150 * time.Millisecond)
+	began := time.Now()
+	send := func(id string) {
+		socket.send(id, api.RequestDrive{Device: name, V: 0.5, W: -0.2, At: float64(time.Since(began).Milliseconds())})
+	}
+	send("too early")
+	socket.send("start", api.RequestCommand{Device: name, Cmd: "manual_start"})
+	if isError(socket.await("start")) {
+		t.Fatal("manual_start was refused")
+	}
+	mc := m.mustCmd("manual_start")
+	m.ack(mc.ID, "manual_start", "done", "")
+	app.waitCommand(name, mc.ID, "the ack", func(c api.Command) bool { return c.State == api.CommandDone })
+	const sent = 8
+	for i := range sent {
+		send(fmt.Sprintf("d%d", i))
+		time.Sleep(100 * time.Millisecond)
 	}
 	var got []setpoint
 	for {
@@ -341,8 +352,8 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		sp := decode[setpoint](t, b)
 		got = append(got, sp)
 	}
-	if len(got) < 8 || len(got) > 16 {
-		t.Fatalf("%d setpoints in 1.2 s, want about 10 per second", len(got))
+	if len(got) != sent {
+		t.Fatalf("%d setpoints for the %d of the browser", len(got), sent)
 	}
 	for i, sp := range got {
 		if sp.V != 0.5 || sp.W != -0.2 || sp.Time < float64(time.Now().Add(-5*time.Second).Unix()) {
@@ -351,12 +362,6 @@ func TestLiveDrivingStreamsSetpoints(t *testing.T) {
 		if i > 0 && sp.Seq != got[i-1].Seq+1 {
 			t.Fatalf("seq %d after %d: it grows by one per setpoint", sp.Seq, got[i-1].Seq)
 		}
-	}
-	t.Logf("%d setpoints in 1.2 s, seq %d to %d, last %+v", len(got), got[0].Seq, got[len(got)-1].Seq, got[len(got)-1])
-
-	// The browser stopped: the stream has stopped too (the mower stops the motors on its own).
-	if m.dev.nextOnNothing(drive, 600*time.Millisecond) {
-		t.Fatal("setpoints keep coming after the browser stopped sending")
 	}
 	// A setpoint is not answered, unless it fails.
 	socket.send("bad", api.RequestDrive{Device: "status", V: 1, W: 0})

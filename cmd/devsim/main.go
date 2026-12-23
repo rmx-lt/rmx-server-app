@@ -230,6 +230,10 @@ func serveControl(ctx context.Context, addr string, m *mower) {
 		slog.Info("switch", "name", r.FormValue("name"), "value", r.FormValue("value"))
 		fmt.Fprintln(w, "ok")
 	})
+	// What the mower does now, for tests that measure how fast it stops.
+	mux.HandleFunc("GET /now", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(m.now())
+	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "switches: "+switchNames)
 	})

@@ -39,6 +39,13 @@ func startDevsim(t *testing.T, app *testApp) string {
 
 // startDevsimSwitches is startDevsim with a function that flips a switch of the simulated mower.
 func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name string, set func(name, value string)) {
+	name = "it-" + randomHex(4)
+	control := startDevsimNamed(t, app, name, sets...)
+	return name, func(key, value string) { t.Helper(); setSwitch(t, control, key, value) }
+}
+
+// startDevsimNamed returns the address of the control endpoint.
+func startDevsimNamed(t *testing.T, app *testApp, name string, sets ...string) (control string) {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "devsim")
 	if runtime.GOOS == "windows" {
@@ -47,7 +54,6 @@ func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name strin
 	if out, err := exec.Command("go", "build", "-o", bin, "github.com/rmx-lt/rmx-server-app/cmd/devsim").CombinedOutput(); err != nil {
 		t.Fatalf("building devsim: %v\n%s", err, out)
 	}
-	name = "it-" + randomHex(4)
 	ctx, stop := context.WithCancel(context.Background())
 	args := []string{"-name", name, "-state", "-", "-control", "127.0.0.1:0", "-usage-period", "2s"}
 	for _, s := range sets {
@@ -76,27 +82,28 @@ func startDevsimSwitches(t *testing.T, app *testApp, sets ...string) (name strin
 		}
 	}()
 	t.Cleanup(func() { stop(); <-copied; _ = sim.Wait() })
-	var control string
 	select {
 	case control = <-ready:
 	case <-time.After(wait):
 		t.Fatal("devsim has no control endpoint")
 	}
 	app.waitDevice(name, "the simulated mower's state", func(d api.DeviceDetail) bool { return hasState(d.State) })
-	return name, func(key, value string) {
-		t.Helper()
-		var status int
-		eventually(t, "the switch "+key, func() bool {
-			res, err := http.PostForm("http://"+control+"/switch", url.Values{"name": {key}, "value": {value}})
-			if err != nil {
-				return false // it does not listen yet
-			}
-			_ = res.Body.Close()
-			status = res.StatusCode
-			return true
-		})
-		eq(t, status, 200)
-	}
+	return control
+}
+
+func setSwitch(t *testing.T, control, key, value string) {
+	t.Helper()
+	var status int
+	eventually(t, "the switch "+key, func() bool {
+		res, err := http.PostForm("http://"+control+"/switch", url.Values{"name": {key}, "value": {value}})
+		if err != nil {
+			return false // it does not listen yet
+		}
+		_ = res.Body.Close()
+		status = res.StatusCode
+		return true
+	})
+	eq(t, status, 200)
 }
 
 func TestDevsimDownloadsAndFollowsAPathFromTheDatabase(t *testing.T) {

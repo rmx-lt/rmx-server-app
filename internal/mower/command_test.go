@@ -3,6 +3,7 @@ package mower
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,8 @@ type published struct {
 type fakePub struct {
 	mu  sync.Mutex
 	out []published
+	// down makes every setpoint fail, as without the broker.
+	down bool
 }
 
 func (p *fakePub) Publish(_ context.Context, d core.DeviceID, suffix string, payload []byte) error {
@@ -37,9 +40,14 @@ func (p *fakePub) Publish(_ context.Context, d core.DeviceID, suffix string, pay
 func (p *fakePub) PublishFast(_ context.Context, d core.DeviceID, suffix string, payload []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.down {
+		return errors.New("no connection")
+	}
 	p.out = append(p.out, published{d, suffix, payload, true})
 	return nil
 }
+
+func (p *fakePub) Connected() bool { return true }
 
 func (p *fakePub) all() []published {
 	p.mu.Lock()

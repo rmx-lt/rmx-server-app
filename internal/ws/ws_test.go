@@ -61,7 +61,7 @@ func TestNoResponseHandler(t *testing.T) {
 		}
 		return NoResponse, nil
 	})
-	body := []byte(`{"request_id":"d1","request":{"op":"drive","device":"m1","v":0.5,"w":0}}`)
+	body := []byte(`{"request_id":"d1","request":{"op":"drive","device":"m1","v":0.5,"w":0,"at":0}}`)
 	if _, answered := s.respond(context.Background(), core.CurrentUser{}, body); answered {
 		t.Fatal("a setpoint was answered")
 	}

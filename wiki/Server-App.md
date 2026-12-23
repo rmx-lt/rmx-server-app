@@ -25,7 +25,7 @@ and ported to Go in November 2026, when the backend language was decided
 - [Certificates by one-time code](#certificates-by-one-time-code)
 - [Planning API](#planning-api)
 - [Web app](#web-app)
-- [Driving over the Wi-Fi](#driving-over-the-wi-fi)
+- [Driving the mower](#driving-the-mower)
 - [Repository layout](#repository-layout)
 - [Local development](#local-development)
 - [Tests and checks](#tests-and-checks)
@@ -479,6 +479,8 @@ Pushed to every open socket (no request):
 | `type` | Fields | When |
 |---|---|---|
 | `device_changed` | `device`, `change` | `status`, `state`, `boot`, `catalogue` (the catalogue in use changed, so the keys may have), `event`, `log`, `crash_report` or `geometry`; the client loads what changed again |
+| `mower_state` | `device`, `state` | every state message, in order, as the mower sent it |
+| `mower_event` | `device`, `event` | every new event, as a `DeviceEvent` |
 | `telemetry` | `device`, `time`, `boot`, `values` (`metric`, `value`) | every telemetry message stored, so a live view needs no polling |
 
 ### Geometry
@@ -652,7 +654,9 @@ WebSocket requests (`op`):
 
 | `op` | Fields | Answer (`data.kind`) |
 |---|---|---|
-| `drive` | `device`, `v`, `w` | none, unless it fails (an error response) |
+| `command` | `device`, `cmd`, `params` | `command`: the `Command` in state `sent` |
+| `mower_link` | `device` | `mower_link`: `reachable` (the mower is online, and the server has its broker) and `driver` (the id of the command that began the driving, or null) |
+| `drive` | `device`, `v`, `w`, `at` | none, unless it fails (an error response) |
 | `monitor_watch` | `device`, `metrics`, `rate` | `monitor_watching`: a `MonitorWatching` (`session`, `state`, `budget`, `used`) |
 | `monitor_unwatch` | `device`, `session` | `done` |
 
@@ -669,15 +673,39 @@ response per request": at 10 Hz an answer to each setpoint is noise.
 
 ### Live driving
 
-The browser sends `drive` with its setpoint `v` (m/s) and `w` (rad/s), as often
-as it likes (every 100 to 200 ms while driving). The server publishes the latest
-setpoint on `drive` every 100 ms with QoS 0 as
-`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint and goes on after a
-pause in the driving (it is kept per mower), `time` is the
-server's clock. It falls silent 300 ms after the browser's last `drive`, and the
-mower stops the motors on its own after 0.5 s without a setpoint (§9). The
-server does not clamp `v` and `w`: it holds no constants about the hardware, and
-the mower clamps. A device that does not exist is an error response.
+The browser sends `drive` with its setpoint `v` (m/s) and `w` (rad/s) every
+100 ms, and with `at`, the time on its own steady clock. The server publishes each
+setpoint once, when it arrives, on `drive` with QoS 0 as
+`{"seq", "time", "v", "w"}`: `seq` grows by one per setpoint (it is kept per
+mower), `time` is the server's clock. The server does not clamp `v` and `w`: it
+holds no constants about the hardware, and the mower clamps.
+
+**The server never repeats or keeps a setpoint.** So when they stop, for whatever
+reason, the mower stops by itself after 0.5 s (§9):
+
+| What happens | What the server does |
+|---|---|
+| The tab is closed, the page is frozen | Nothing arrives, so nothing goes out |
+| The network of the browser stalls, and the setpoints arrive later in one burst | It drops a setpoint that needed over 0.4 s longer than the fastest one, by `at` |
+| The broker is gone | The setpoint is answered with an error, and the driving is over. It does not go on when the broker is back |
+| The way to the broker stalls | The setpoints wait there. The mower drops those of more than 1 s ago by `time` (§9) |
+| The server restarts | It does not know a driver any more, and drops setpoints until the next Start |
+
+`internal/integration/devsim_drive_test.go` measures each case with the
+simulated mower. The wheels stand 0.45 to 0.51 s after the setpoints stop.
+
+**One browser drives.** To the mower, every browser is "the server". So the server
+lets only one WebSocket drive: the one whose `manual_start` (or `record_start`)
+the mower did. The setpoints of others are dropped without an error. A `stop` from
+anybody ends the driving at once, before the server asks the database or the
+mower. `mower_link` tells every browser the id of the command that began the
+driving, so a screen knows if it is its own.
+
+**Commands on the WebSocket.** `command` does the same as the POST. The commands of one
+socket reach the mower in their order. After a newer `stop`, the server does not send an
+older `manual_start`, `blade`, `follow`, `record_start`, `path_start` or `resume`
+again, and after a newer `blade` no older one. Otherwise, a resend could start what
+the user stopped.
 
 ### Monitor streams
 
@@ -1273,11 +1301,11 @@ whether the session still exists and shows the login form if not.
   monitor feature, and the only `fetch` calls go to the app's own
   API.
 
-## Driving over the Wi-Fi
+## Driving the mower
 
-The app at `https://app.rmx.lt` drives the mower over the mower's own Wi-Fi.
-The browser opens the direct link of
-[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17. The server takes no
+The app at `https://app.rmx.lt` drives the mower over two connections: the mower's
+own Wi-Fi, and the server. Over the Wi-Fi, the browser opens the direct link of
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17, and the server takes no
 part in it. The code is in `web/src/data/mower/`, and it follows
 [Mower-Protocol](Mower-Protocol#51-the-same-commands-on-every-connection) 0.7 §5.1,
 so that the screen works over any connection:
@@ -1286,18 +1314,34 @@ so that the screen works over any connection:
 |---|---|
 | `control.ts` | `MowerControl`, the one interface that the screen uses. It holds the rules below. Its `store` has the connection, the mower's state, the latest metrics, `driving`, who else drives, and the last message for the user |
 | `channel.ts` | `MowerChannel`, what a connection to the mower does: connect, send a command and get its ack, send a setpoint, and report state, telemetry and events. What differs between the connections stays inside it: the control and the screen read `this` or `other` for who is in control, and get ready texts |
-| `wifiChannel.ts` | The first channel: `wss://<mower>.direct.rmx.lt/link`. Only it knows the certificate and "another device took the link" |
-| `simServerChannel.ts` | A simulated second channel for the tests and the local development. The production build does not have it |
+| `wifiChannel.ts` | The Wi-Fi: `wss://<mower>.direct.rmx.lt/link`. Only it knows the certificate and "another device took the link" |
+| `serverChannel.ts` | The server: a WebSocket of its own to `/ws` ([Live driving](#live-driving)) |
+| `autoChannel.ts` | Chooses between the two |
 | `steering.ts` | Joystick position and maximum speed to a setpoint |
 | `certificate.ts` | Brings the mower a newer certificate, in parts |
 
-`web/src/features/drive/data/connection.ts` selects the connection, with the
-steps that the screen shows while it does not connect. The channel through the
-server ([rmx-server-app#226](https://github.com/rmx-lt/rmx-server-app/issues/226))
-becomes a second `MowerChannel` there. It must give the mower the commands in the
-order of the calls.
+`web/src/features/drive/data/connection.ts` makes the connection, with the steps
+that the screen shows while it does not connect.
 
-**Connection.**
+**Which connection.** The app uses the Wi-Fi of the mower when it is there, else the
+server. The top line shows which one: "over its Wi-Fi" or "over the server".
+
+- When the connection in use is lost, the driving ends. The app uses the other one, if
+  it is there, and the user presses Start again.
+- The app changes from the server to the Wi-Fi only after the mower stood for
+  1.5 s. While the mower moves, the app does not look for the Wi-Fi, because a new link
+  closes the link of another phone.
+- When another phone takes the link, the app goes on over the server and does not take
+  the link back.
+- `https://app.rmx.lt/?connection=wifi` or `?connection=server` allows only the one, for
+  tests.
+
+**Connection over the server.** The app asks every second if the server reaches the mower
+(`mower_link`). It is not connected when the server does not answer for 2.5 s, when the
+mower is offline, when the server has no broker, or when a mower that does not
+stand reports nothing for 5 s.
+
+**Connection over the Wi-Fi.**
 
 - The channel connects while the driving screen is open. After a lost link or a
   failed attempt it tries again after 1.5 s. An attempt ends after 8 s.
@@ -1312,7 +1356,7 @@ order of the calls.
 **What keeps the mower still.** Nothing starts by itself:
 
 - Setpoints go out only after the user pressed Start and while the mower
-  reports `manual` under the control of the link. The app sends 10 per second,
+  reports `manual` under the control of this connection. The app sends 10 per second,
   also zeros, because the blade stops after 0.5 s without one. The app sends no new
   setpoint while an older one waits in the socket.
 - A lost link, a hidden page, `stop`, a fault and another mode end the driving.
@@ -1331,7 +1375,7 @@ screen shows "–" until the next values.
 
 **Speed.** No wheel gets a speed above the slider. Speed and turn shrink
 together, so the curve stays the same. The distance between the tire centers is
-0.37 m ([Mower-Hardware](Mower-Hardware)). The mower has limits of its own
+0.375 m ([Mower-Hardware](Mower-Hardware)). The mower has limits of its own
 (`speed_limit`). When `max` or `manual` is below the slider, the app raises it to
 the slider: at the start, and 0.4 s after the slider rests. A limit of 0 means
 "no limit" in the contract, so the app never sends 0.
@@ -1359,6 +1403,11 @@ covers the canvas. On a laptop it is a card over the top of the canvas.
   screen, the app stops the mower.
 - The buttons act when the finger goes down, because a phone makes no click for
   a second finger while the first one holds the joystick.
+- **Condition** opens a window with what the mower answers to `status`, `network`,
+  `memory`, `tasks` and `geometry` (§8, §8.1), over both connections. It also restarts
+  the mower, in `idle` and `fault`. The window covers the stop button, so the app
+  stops the mower that it drives. If the firmware does not know a command, the
+  window says that it is too old.
 - The screen of the phone stays on while the user drives.
 
 The page does not set `viewport-fit=cover`, so the browser keeps it inside the
@@ -1375,7 +1424,7 @@ Warning: lift the mower for the first run, because the wheels and the blade turn
 3. In the settings of the phone, join the Wi-Fi `mower`. If the phone says that this network has no internet, stay on it.
 4. Open Chrome, go to `https://app.rmx.lt` and log in.
 5. Open a map, open the side panel and tap **Drive**.
-6. When Chrome asks for the local network, allow it. The line at the top changes to **Connected to mower-01**.
+6. When Chrome asks for the local network, allow it. The line at the top changes to **Connected to mower-01 over its Wi-Fi**.
 7. Set **Max speed** to 0.30 m/s and tap **Start**.
 8. Move the joystick and let it go. The wheels turn, then stop.
 9. Hold **Hold to start the blade** for 1 second. Tap **Stop the blade** to end it.
@@ -1807,15 +1856,16 @@ environment-specific URL in the client code.
 
 **Simulated direct link.** The web dev server also plays the Wi-Fi side of the
 mower (`web/src/testing/simMower.ts`): all of
-[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17, version 0.4. It is
+[Mower-Protocol](Mower-Protocol#17-direct-link-wi-fi) §17, version 0.7. It is
 not the simulated mower on MQTT (`cmd/devsim`), and the two share nothing. A development build of the app opens
 `/link` on the dev server in place of the mower's name. The choice is made at build time
 (`NODE_ENV`), and a test makes sure that the production build has neither the
 simulator nor that address.
 
-Open `http://localhost:3000/?connection=server` to drive the same simulated mower
-through a simulated server (`web/src/testing/simServer.ts`), with the rules and the
-delay of that connection. It is not the real server. `GET /sim` shows what it does, and a `POST`
+Open `http://localhost:3000/?connection=server` to drive `cmd/devsim` through the real
+server. Choose its name, `mower-sim`, in the steps that the screen shows. With the environment variable `SIM_SERVER=1`, the web dev server plays a
+simulated server for its own simulated mower instead
+(`web/src/data/mower/testing/simServer.ts`). The browser test uses that. `GET /sim` shows what it does, and a `POST`
 provokes what can go wrong:
 
 ```powershell
@@ -1826,7 +1876,7 @@ curl -X POST "http://localhost:3000/sim?wifi=up"        # it is back
 curl -X POST "http://localhost:3000/sim?fault=motor_stall"
 curl -X POST "http://localhost:3000/sim?server=start"   # the server takes control
 curl -X POST "http://localhost:3000/sim?link=start"     # a phone on the Wi-Fi takes control
-curl -X POST "http://localhost:3000/sim?internet=down"  # the browser loses the simulated server (also silent, up)
+curl -X POST "http://localhost:3000/sim?internet=down"  # the browser loses the server (also silent, up)
 curl -X POST "http://localhost:3000/sim?battery=12"
 curl -X POST "http://localhost:3000/sim?certDays=5"     # its certificate ends in 5 days
 ```
@@ -1870,12 +1920,17 @@ the same steps over the direct link and through a simulated server.
 `bun run e2e` (in `web/`) uses the driving screen in the installed Chrome at three
 sizes: a phone upright, a phone on its side (both with touch, also two fingers)
 and a laptop with a mouse and a keyboard. The phone upright and the laptop do the
-same steps again through the simulated server. Bun drives the browser itself
+same steps again through a simulated server, also with a second browser. Bun drives the browser itself
 (`Bun.WebView`), so the test needs no package. It starts the web dev server with
 its simulated mower and a small stand-in for the server (`web/e2e/backend.ts`).
 It needs no Docker. It needs `openssl` (on Windows, the one of Git), which makes
 the test certificates. Screenshots go to `web/e2e/screenshots/`. CI runs it in the
 job **client**.
+
+`TestDrivingScreenInABrowser` in the integration tests runs the same steps against
+the real rmx-server with `cmd/devsim`. It needs Bun (without it, the test is skipped
+outside CI) and the packages of `web/`. It sets `E2E_SERVER`, `E2E_DEVSIM` and
+`E2E_PORT`.
 
 The same test runs against the real app and the **real mower**. Warning: lift the
 mower first, because the wheels and the blade run. Then set these variables and
@@ -1904,7 +1959,7 @@ minute. CI runs it in the job **integration**.
 allow-list (`internal/app`).
 
 The integration tests (`internal/integration/`: `harness_test.go`, then
-`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`) start the real
+`app_test.go`, `auth_test.go`, `commands_test.go`, `mower_test.go`, `planning_test.go`, `transfer_test.go`, `devsim_path_test.go`, `devsim_commands_test.go`, `devsim_drive_test.go`, `browser_test.go`) start the real
 server on a random port; each test creates a fresh migrated database, and uses
 its own MQTT topic prefix, so they run in parallel (`t.Parallel()`; all but the
 caster-settings test, which swaps the default logger to read the log). They cover the WebSocket
@@ -1945,6 +2000,8 @@ at once and shows in the state (`devsim_path_test.go`). `devsim_commands_test.go
 sends every command that a user may send from the API to the simulator, and
 checks the answers and the errors: a wrong mode, the direct link in control,
 paths and updates that fail, older firmware, and what the API refuses.
+`devsim_drive_test.go` measures how fast the mower stops ([Live driving](#live-driving)),
+and lets two browsers drive.
 
 **Queries** are plain SQL strings checked at run time by the integration tests,
 so after changing one, run them.

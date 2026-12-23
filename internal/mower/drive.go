@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -15,33 +14,87 @@ import (
 )
 
 // Live driving (wiki Mower-Protocol §9). The browser sends its setpoint over
-// the WebSocket as often as it likes; the server publishes the latest one on
-// the topic drive about 10 times per second (QoS 0, no acks) with a counter
-// and its own clock, for as long as the browser keeps sending. When the
-// browser stops (closed tab, lost connection), the server stops, and the
-// mower stops the motors after 0.5 s without a setpoint.
+// the WebSocket about 10 times per second. The server publishes each one once,
+// when it arrives (QoS 0, no acks), with a counter and its own clock. It never
+// repeats or keeps one: when they stop, for whatever reason, the mower stops
+// the motors 0.5 s later by itself.
+//
+// To the mower, every browser is "the server". So the server decides which
+// one drives: the socket whose manual_start (or record_start) the mower did.
 
 const (
-	// driveInterval is the time between two published setpoints.
-	driveInterval = 100 * time.Millisecond
-	// driveFresh is how old the browser's last setpoint may be and still be
-	// published: three intervals. Older, and the server falls silent.
-	driveFresh = 3 * driveInterval
+	// maxLag is how much later than the fastest one a setpoint may arrive. After
+	// a stalled network, the old ones arrive in one burst.
+	maxLag = 400 * time.Millisecond
+	// lagLeak lets the fastest one be forgotten, per second: the clock of the
+	// browser runs a little differently, and a network can become slower.
+	lagLeak = 10 * time.Millisecond
 )
 
-type driveState struct {
-	v, w    float64
-	last    time.Time
-	running bool
+// driver is who drives a mower, and the counter of its setpoints.
+type driver struct {
+	// socket may send setpoints; nil when nobody may.
+	socket *core.Socket
+	// command is the id of the command that began it. It stays when the socket
+	// is gone, because the mower stays in its mode. Empty after a stop.
+	command string
 	seq     int64 // of this mower: it grows by one per setpoint (§9)
+
+	// base is the smallest difference between our clock and the browser's.
+	base   time.Duration
+	lastAt time.Time // of the last setpoint; zero before the first
 }
 
 type driving struct {
 	mu   sync.Mutex
-	devs map[core.DeviceID]*driveState
+	devs map[core.DeviceID]*driver
 }
 
-func (d *driving) init() { d.devs = map[core.DeviceID]*driveState{} }
+func (d *driving) init() { d.devs = map[core.DeviceID]*driver{} }
+
+func (d *driving) of(device core.DeviceID) *driver {
+	st := d.devs[device]
+	if st == nil {
+		st = &driver{}
+		d.devs[device] = st
+	}
+	return st
+}
+
+// take makes socket the driver, from the command that the mower did.
+func (d *driving) take(device core.DeviceID, socket *core.Socket, command string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := d.of(device)
+	st.socket, st.command, st.base, st.lastAt = socket, command, 0, time.Time{}
+}
+
+// stop ends the driving at once, before the mower knows: no more setpoints.
+func (d *driving) stop(device core.DeviceID) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := d.of(device)
+	st.socket, st.command = nil, ""
+}
+
+// release takes the setpoints away from socket; the mower stays in its mode.
+func (d *driving) release(device core.DeviceID, socket *core.Socket) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st := d.of(device); st.socket == socket {
+		st.socket = nil
+	}
+}
+
+// command is the id of the command that began the driving; nil for none.
+func (d *driving) command(device core.DeviceID) *string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if c := d.of(device).command; c != "" {
+		return &c
+	}
+	return nil
+}
 
 // Setpoint is the message on drive (§9).
 type Setpoint struct {
@@ -51,89 +104,79 @@ type Setpoint struct {
 	W    float64 `json:"w"`
 }
 
-// step is one tick of a device's drive loop: the setpoint to publish, or
-// false when the browser has gone quiet and the loop ends.
-func (d *driving) step(device core.DeviceID, now time.Time) (Setpoint, bool) {
+// setpoint is what to publish for a request of socket, or false when it is not
+// the driver or the request is old.
+func (d *driving) setpoint(device core.DeviceID, socket *core.Socket, req api.RequestDrive, now time.Time) (Setpoint, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.devs[device]
-	if st == nil || now.Sub(st.last) > driveFresh {
-		if st != nil {
-			st.running = false
-		}
+	if st == nil || st.socket == nil || st.socket != socket || st.late(req.At, now) {
 		return Setpoint{}, false
 	}
 	st.seq++
-	return Setpoint{Seq: st.seq, Time: float64(now.UnixMilli()) / 1000, V: st.v, W: st.w}, true
+	return Setpoint{Seq: st.seq, Time: float64(now.UnixMilli()) / 1000, V: req.V, W: req.W}, true
 }
 
-// Drive takes the browser's setpoint. It starts the publishing loop of the
-// device when none runs, and returns at once.
+// late reports whether a setpoint that the browser made at `at` (ms on its own
+// clock) needed much longer than the fastest one.
+func (st *driver) late(at float64, now time.Time) bool {
+	diff := time.Duration(now.UnixMicro())*time.Microsecond - time.Duration(at*float64(time.Millisecond))
+	if st.lastAt.IsZero() {
+		st.base = diff
+	} else {
+		st.base += time.Duration(now.Sub(st.lastAt).Seconds() * float64(lagLeak))
+	}
+	st.base = min(st.base, diff)
+	st.lastAt = now
+	return diff-st.base > maxLag
+}
+
+// Drive publishes the browser's setpoint. One from a socket that does not
+// drive, and one that comes late, is dropped without an error: both are normal
+// for a moment after somebody else stopped the mower, or after a stalled network.
 func (s *Service) Drive(ctx context.Context, req api.RequestDrive) error {
 	device, ok := core.ParseDeviceID(req.Device)
 	if !ok {
 		return apperr.NotFound("device not found")
 	}
-	if !finite(req.V) || !finite(req.W) {
-		return apperr.BadRequest("v and w must be finite numbers")
+	if !finite(req.V) || !finite(req.W) || !finite(req.At) || math.Abs(req.At) > 1e12 {
+		return apperr.BadRequest("v, w and at must be finite numbers")
 	}
 	if s.pub == nil {
 		return apperr.Internal(errors.New("driving is not connected to MQTT"))
 	}
-	now := s.now()
-	s.drv.mu.Lock()
-	st := s.drv.devs[device]
-	start := st == nil || !st.running
-	if st == nil {
-		st = &driveState{}
-		s.drv.devs[device] = st
-	}
-	st.v, st.w, st.last = req.V, req.W, now
-	known := !start // a loop is running, so the device was checked when it began
-	if start {
-		st.running = true
-	}
-	s.drv.mu.Unlock()
-	if known {
+	socket := core.SocketFrom(ctx)
+	sp, ok := s.drv.setpoint(device, socket, req, s.now())
+	if !ok {
 		return nil
 	}
-
-	// The first setpoint of a drive: check the device exists, then run the loop.
-	if _, err := getDevice(ctx, s.pool, device); err != nil {
-		s.drv.mu.Lock()
-		st.running = false
-		s.drv.mu.Unlock()
-		if errors.Is(err, errNoDevice) {
-			return apperr.NotFound("device not found")
-		}
-		return apperr.DB(err)
+	body, err := json.Marshal(sp)
+	if err != nil {
+		return apperr.Internal(err)
 	}
-	go s.driveLoop(device)
+	if err := s.pub.PublishFast(ctx, device, DriveTopic, body); err != nil {
+		// The mower stops now. It must not move again by itself when the broker is back.
+		s.drv.release(device, socket)
+		return apperr.Conflict("the server has no connection to the mower")
+	}
 	return nil
 }
 
 func finite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
-func (s *Service) driveLoop(device core.DeviceID) {
-	ctx := s.runCtx()
-	tick := time.NewTicker(driveInterval)
-	defer tick.Stop()
-	for {
-		sp, ok := s.drv.step(device, s.now())
-		if !ok {
-			return
-		}
-		body, err := json.Marshal(sp)
-		if err == nil {
-			err = s.pub.PublishFast(ctx, device, DriveTopic, body)
-		}
-		if err != nil && ctx.Err() == nil {
-			slog.Warn("publishing a setpoint failed", "device", string(device), "error", err)
-		}
-		select {
-		case <-tick.C:
-		case <-ctx.Done():
-			return
-		}
+// Link says whether a command can reach the mower now, and who drives it.
+func (s *Service) Link(ctx context.Context, name string) (api.MowerLink, error) {
+	device, ok := core.ParseDeviceID(name)
+	if !ok {
+		return api.MowerLink{}, apperr.NotFound("device not found")
 	}
+	row, err := getDevice(ctx, s.pool, device)
+	if errors.Is(err, errNoDevice) {
+		return api.MowerLink{}, apperr.NotFound("device not found")
+	}
+	if err != nil {
+		return api.MowerLink{}, apperr.DB(err)
+	}
+	online := row.status != nil && *row.status == StatusOnline
+	return api.MowerLink{Reachable: online && s.pub != nil && s.pub.Connected(), Driver: s.drv.command(device)}, nil
 }

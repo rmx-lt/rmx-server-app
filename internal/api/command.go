@@ -78,17 +78,65 @@ type MsgCommand struct {
 
 // ---- Live driving -------------------------------------------------------------------
 
-// RequestDrive sets the live-driving setpoint of a device (wiki Mower-Protocol
-// §9). The server publishes it on the topic drive about 10 times per second for as long as the client keeps sending: send it again
-// every 100 to 200 ms while driving. A setpoint is not answered unless it
-// failed. Stop sending to stop: the autopilot stops the motors by itself
-// after 0.5 s without one.
+// RequestDrive is one live-driving setpoint of a device (wiki Mower-Protocol
+// §9). The server publishes it once on the topic drive: send one every 100 ms
+// while driving. Only the socket whose manual_start (or record_start) the
+// mower did can drive, until somebody sends stop; the setpoints of others are
+// dropped. A setpoint is not answered unless it failed; then the driving is
+// over. Stop sending to stop: the autopilot stops the motors by itself after
+// 0.5 s without one.
 type RequestDrive struct {
 	Device string `json:"device"`
 	// Forward speed, m/s; negative is backwards.
 	V float64 `json:"v"`
 	// Turn rate, rad/s; positive turns left.
 	W float64 `json:"w"`
+	// When the client made it, in ms on any steady clock of its own. The server
+	// drops a setpoint that needed much longer than the others.
+	At float64 `json:"at"`
+}
+
+// RequestCommand sends a command like POST /api/devices/{name}/commands, and
+// is answered with an RpcCommand in state "sent". The commands of one socket
+// reach the mower in their order.
+type RequestCommand struct {
+	Device string `json:"device"`
+	Cmd    string `json:"cmd"`
+	// As in CommandRequest.
+	Params *json.RawMessage `json:"params"`
+}
+
+// RpcCommand is the answer to RequestCommand; MsgCommand tells what follows.
+type RpcCommand struct {
+	Command Command `json:"command"`
+}
+
+// RequestMowerLink asks for the MowerLink of a device. The driving screen
+// asks every second, which also shows it that the server is there.
+type RequestMowerLink struct {
+	Device string `json:"device"`
+}
+
+// MowerLink says whether the server can reach a mower.
+type MowerLink struct {
+	// The mower is online, and the server is connected to the broker.
+	Reachable bool `json:"reachable"`
+	// The id of the manual_start or record_start that began the driving through
+	// the server; null after a stop, and when the server does not know it.
+	Driver *string `json:"driver"`
+}
+
+// MsgMowerState is pushed for every state message of a mower, in their order.
+type MsgMowerState struct {
+	Device string `json:"device"`
+	// As the mower published it (wiki Mower-Protocol §7.1).
+	State json.RawMessage `json:"state"`
+}
+
+// MsgMowerEvent is pushed for every new event of a mower.
+type MsgMowerEvent struct {
+	Device string      `json:"device"`
+	Event  DeviceEvent `json:"event"`
 }
 
 // ---- Monitor ------------------------------------------------------------------------

@@ -198,26 +198,14 @@ func TestEveryCommandFromTheAPIToTheSimulator(t *testing.T) {
 		}
 
 		// Driving by hand.
-		m.done("manual_start", nil)
+		page := openBrowser(t, m.testApp, m.name)
+		page.command("manual_start")
 		m.waitMode("manual")
-		stop := make(chan struct{})
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			for {
-				select {
-				case <-stop:
-					return
-				case <-time.After(100 * time.Millisecond):
-					socket.send("d", api.RequestDrive{Device: m.name})
-				}
-			}
-		}()
+		page.hold(0)
 		time.Sleep(500 * time.Millisecond)
 		m.done("blade", params{"on": true, "rpm": 1000})
 		m.done("blade", params{"on": false})
-		close(stop)
-		<-stopped
+		page.freeze()
 		m.done("manual_stop", nil)
 		m.waitMode("idle")
 		m.done("record_start", params{"session": "r-1", "spacing": 0.1})

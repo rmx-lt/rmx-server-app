@@ -1,9 +1,11 @@
 import { OctagonX } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
+import Button from "@/components/ui/Button";
 import PressButton from "@/components/ui/PressButton";
 import RangeSlider from "@/components/ui/RangeSlider";
-import type { MowerState } from "@/data/mower/channel";
+import { stands, type MowerState } from "@/data/mower/channel";
+import ConditionModal from "@/features/drive/components/ConditionModal";
 import ConnectionHelp from "@/features/drive/components/ConnectionHelp";
 import HoldButton from "@/features/drive/components/HoldButton";
 import Joystick from "@/features/drive/components/Joystick";
@@ -42,10 +44,11 @@ function useCovered(): boolean {
 
 function Controls({ connection, mower }: { connection: Connection; mower: string }) {
     const control = useMowerControl(connection, mower);
-    const { link, reason, notice, state, metrics, driving, canStart, otherDriver, stick, message } = useStore(control.store);
+    const { link, detail, notice, state, metrics, driving, canStart, otherDriver, stick, message } = useStore(control.store);
     const maxSpeed = useDriveSettingsStore((s) => s.maxSpeed);
     const bladeRpm = useDriveSettingsStore((s) => s.bladeRpm);
-    const covered = useCovered();
+    const [condition, setCondition] = useState(false);
+    const covered = useCovered() || condition;
 
     useEffect(() => control.setMaxSpeed(maxSpeed), [control, maxSpeed]);
     useEffect(() => control.setBladeRpm(bladeRpm), [control, bladeRpm]);
@@ -64,11 +67,12 @@ function Controls({ connection, mower }: { connection: Connection; mower: string
 
     return (
         <>
+            <ConditionModal open={condition} onClose={() => setCondition(false)} control={control} canRestart={state !== null && stands(state.mode)} />
             <div className="flex min-h-0 flex-1 touch-pan-y flex-col gap-2 overflow-y-auto overscroll-contain">
                 <div className="flex min-h-8 items-center gap-2 text-sm">
                     <span aria-hidden className={`h-2.5 w-2.5 shrink-0 rounded-full ${connected ? "bg-ok" : "bg-warn"}`} />
-                    <span role="status" className="min-w-0 flex-1 truncate text-fg">
-                        {connected ? `Connected to ${mower}` : (reason ?? `Not connected to ${mower}`)}
+                    <span role="status" className="min-w-0 flex-1 leading-tight text-fg">
+                        {connected ? `Connected to ${mower} ${detail ?? ""}` : (detail ?? `Not connected to ${mower}`)}
                     </span>
                     {link === "waiting" && (
                         <PressButton onPress={() => control.open()} className={`${button} border-line-strong text-fg hover:bg-hover`}>
@@ -76,6 +80,12 @@ function Controls({ connection, mower }: { connection: Connection; mower: string
                         </PressButton>
                     )}
                     {state && <span className="shrink-0 text-muted">{MODE_TEXT[state.mode]}</span>}
+                    {connected && (
+                        // Not a PressButton: the finger that opened the window would close it when it lifts.
+                        <Button onClick={() => setCondition(true)} className="shrink-0">
+                            Condition
+                        </Button>
+                    )}
                 </div>
 
                 {link === "connecting" && <ConnectionHelp Steps={connection.Steps} />}
