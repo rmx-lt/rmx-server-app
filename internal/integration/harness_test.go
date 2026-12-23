@@ -140,8 +140,8 @@ type testApp struct {
 	anon *http.Client
 	// onPing, if set, runs in the WebSocket client for each ping, which is answered if it is true.
 	onPing func() bool
-	stop context.CancelFunc
-	done chan error
+	stop   context.CancelFunc
+	done   chan error
 }
 
 func startApp(t *testing.T, pool *db.Pool) *testApp { return startAppWith(t, pool, "") }
