@@ -33,6 +33,8 @@ import (
 const (
 	// pingInterval keeps idle connections alive through proxies and detects dead peers.
 	pingInterval = 30 * time.Second
+	// pongTimeout is how long a client may take to answer a ping.
+	pongTimeout = 10 * time.Second
 	// maxMessageSize is the largest frame accepted from a client.
 	maxMessageSize = 64 * 1024
 	writeTimeout   = 10 * time.Second
@@ -64,12 +66,17 @@ type Server struct {
 	// sockets counts the open WebSockets: they are hijacked, so
 	// http.Server.Shutdown does not wait for them.
 	sockets sync.WaitGroup
+	// pingInterval and pongTimeout are the constants; tests shorten them.
+	pingInterval, pongTimeout time.Duration
 }
 
 // New returns a Server whose sockets close when ctx ends. sessionValid is
 // asked on every keep-alive ping.
 func New(ctx context.Context, sessionValid SessionCheck) *Server {
-	s := &Server{ctx: ctx, sessionValid: sessionValid, handlers: map[reflect.Type]handler{}, push: events.New[api.ServerMessage]()}
+	s := &Server{
+		ctx: ctx, sessionValid: sessionValid, handlers: map[reflect.Type]handler{}, push: events.New[api.ServerMessage](),
+		pingInterval: pingInterval, pongTimeout: pongTimeout,
+	}
 	Handle(s, func(context.Context, core.CurrentUser, api.RequestPing) (any, error) { return api.RpcPong{}, nil })
 	return s
 }
@@ -149,7 +156,7 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 		return conn.Write(wctx, websocket.MessageText, body) == nil
 	}
 
-	ping := time.NewTicker(pingInterval)
+	ping := time.NewTicker(s.pingInterval)
 	defer ping.Stop()
 	for {
 		select {
@@ -173,12 +180,14 @@ func (s *Server) serveSocket(conn *websocket.Conn, user core.CurrentUser) {
 				closeWithin(conn, cancel, StatusSessionEnded, "session ended")
 				return
 			}
-			pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
-			err := conn.Ping(pctx)
-			pcancel()
-			if err != nil {
-				return
-			}
+			// Not in this loop: the reader gets the pong only when the loop takes its requests.
+			go func() {
+				pctx, pcancel := context.WithTimeout(ctx, s.pongTimeout)
+				defer pcancel()
+				if conn.Ping(pctx) != nil {
+					_ = conn.CloseNow() // ends the reader, and with it the loop
+				}
+			}()
 
 		case err := <-readFailed:
 			slog.Debug("websocket read ended", "error", err)
