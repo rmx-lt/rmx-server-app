@@ -245,6 +245,8 @@ for (const { connection, size } of RUNS) {
             expect(await page.find("Stop the blade")).toBeNull(); // too short
             await page.tap("Hold to start the blade", 1300);
             await page.ready("Stop the blade"); // lifting the finger did not stop it
+            // Also not when the button changed between the lift and its click.
+            await page.evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Stop the blade").dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }))`);
             await reported("1000 RPM", (r) => Math.abs(r.blade - 1000) < 100);
             await stick(0, 1);
             await reported("moving", (r) => r.left > 0.15);

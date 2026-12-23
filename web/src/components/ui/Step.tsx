@@ -1,5 +1,5 @@
 import { CircleAlert, TriangleAlert } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 /** What went wrong, in plain words, with the text of the server for the person who runs it. */
 export interface Problem {
@@ -10,10 +10,14 @@ export interface Problem {
 /** A page of one column, or one step of it: its heading takes the focus, so a screen reader and the Tab key start here. */
 export function Step({ title, children }: { title: string; children: ReactNode }) {
     const heading = useRef<HTMLHeadingElement>(null);
-    useEffect(() => {
-        heading.current?.focus();
+    // Before the step is visible, and not when the focus is in the step already
+    // (StrictMode runs this again later): a person who uses the keys must keep it.
+    useLayoutEffect(() => {
+        const h = heading.current;
+        if (!h || h.parentElement?.contains(document.activeElement)) return;
+        h.focus();
         // The step before can be scrolled down.
-        heading.current?.scrollIntoView({ block: "start" });
+        h.scrollIntoView({ block: "start" });
     }, []);
     return (
         <section className="flex flex-col gap-5">
