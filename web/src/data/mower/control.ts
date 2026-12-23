@@ -65,6 +65,8 @@ export class MowerControl {
     private readonly channel: MowerChannel;
     /** The user pressed start, and nothing ended it since. */
     private started = false;
+    /** Starts that the mower did not answer yet. Until then a reported `manual` can be the drive before. */
+    private starting = 0;
     /**
      * This app took the mower into `manual`, and it did not leave it since. It
      * outlives a lost connection: through the server the mower stays in
@@ -115,9 +117,12 @@ export class MowerControl {
         if (this.mine && this.follows()) void this.run({ cmd: "stop" });
         this.started = true;
         this.mine = true;
+        this.starting++;
+        this.update();
         const done = this.run({ cmd: "manual_start" });
         this.allowMaxSpeed();
         const failed = await done;
+        this.starting--;
         if (failed) this.end();
         // Somebody else was faster: that drive is not ours, and nothing here may stop it.
         if (failed === "wrong_mode" || failed === "not_in_control") this.mine = false;
@@ -230,8 +235,8 @@ export class MowerControl {
 
     /** Starts or ends the setpoints, after `started` or the mower's state changed. */
     private update(): void {
-        const driving = this.started && this.follows();
-        const canStart = !driving && (this.store.getState().state?.mode === "idle" || (this.mine && this.follows()));
+        const driving = this.started && !this.starting && this.follows();
+        const canStart = !driving && !this.starting && (this.store.getState().state?.mode === "idle" || (this.mine && this.follows()));
         this.store.setState({ canStart, otherDriver: this.otherDriver() });
         if (driving === this.store.getState().driving) return;
         this.store.setState({ driving });

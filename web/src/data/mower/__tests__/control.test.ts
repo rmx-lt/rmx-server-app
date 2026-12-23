@@ -135,6 +135,28 @@ for (const k of [LINK, SERVER]) {
                 await until("idle", () => now().state?.mode === "idle");
             });
 
+            test("Start right after Stop drives, also when an old state comes in between", async () => {
+                let old = () => {};
+                control.close();
+                control = new MowerControl((handlers) => {
+                    old = () => handlers.onState(now().state!);
+                    return rig.connect(handlers);
+                });
+                control.open();
+                await drive();
+                control.stop();
+                expect(now().canStart).toBe(true);
+                const started = control.start();
+                old(); // the mower still says `manual`
+                expect(now().driving).toBe(false);
+                await started;
+                await until("driving", () => now().driving);
+                await sleep(300);
+                expect(now()).toMatchObject({ driving: true, otherDriver: null });
+                control.steer(0, 1);
+                await until("the wheels turn", () => mower.left > 0.4);
+            });
+
             test("sends 10 setpoints per second, zeros too", async () => {
                 await drive();
                 const before = mower.setpoints;
@@ -235,9 +257,23 @@ for (const k of [LINK, SERVER]) {
             });
 
             test("leaving the screen stops the mower", async () => {
-                await drive();
+                const calls: string[] = [];
                 control.close();
-                await until("stop", () => mower.commands.at(-1)?.cmd === "stop" && mower.mode === "idle");
+                control = new MowerControl((handlers) => {
+                    const channel = rig.connect(handlers);
+                    const { send, close } = channel;
+                    channel.send = (command) => (calls.push(command.cmd), send.call(channel, command));
+                    channel.close = () => (calls.push("close"), close.call(channel));
+                    return channel;
+                });
+                control.open();
+                await drive();
+                control.steer(0, 1);
+                await until("the wheels turn", () => mower.left > 0.4);
+                control.close();
+                // Not what arrives: the WebSocket of Bun can lose a message just before its close. Chrome does not.
+                expect(calls.slice(-2)).toEqual(["stop", "close"]);
+                await until("the wheels stand", () => mower.left === 0 && mower.right === 0, 1000);
             });
         });
 

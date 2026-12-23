@@ -437,24 +437,33 @@ for (const { connection, size } of RUNS) {
         }, 60_000);
 
         test.skipIf(!!REAL || connection.param !== "wifi" || size.name === "phone-side")("without a choice: the Wi-Fi when it is there, else the server", async () => {
-            await load("");
-            await says("Connected to mower-01 over its Wi-Fi");
-            await startDriving();
-            await stick(0, 1);
-            await reported("moving", (r) => r.left > 0.15);
-            await wifi("down");
-            await says("Connected to mower-01 over the server");
-            await stands();
-            await page.up();
-            await startDriving();
-            await stick(0, 1);
-            await reported("moving", (r) => r.left > 0.15);
-            await shot("over-the-server");
-            // The page goes away while it drives.
-            await page.evaluate(`void (location.href = "about:blank")`);
-            await until("the wheels of the mower stand", async () => (await sim()).left === 0, 2000);
-            await page.releaseAll();
-            await wifi("up");
+            // A new browser: after a touch with two fingers, the emulated touch of Chrome does not reach the next page that it loads.
+            const before = page;
+            page = new Browser(size);
+            try {
+                await page.open();
+                await load("");
+                await says("Connected to mower-01 over its Wi-Fi");
+                await startDriving();
+                await stick(0, 1);
+                await reported("moving", (r) => r.left > 0.15);
+                await wifi("down");
+                await says("Connected to mower-01 over the server");
+                await stands();
+                await page.up();
+                await startDriving();
+                await stick(0, 1);
+                await reported("moving", (r) => r.left > 0.15);
+                await shot("over-the-server");
+                // The page goes away while it drives.
+                await page.evaluate(`void (location.href = "about:blank")`);
+                await until("the wheels of the mower stand", async () => (await sim()).left === 0, 2000);
+                await page.releaseAll();
+                await wifi("up");
+            } finally {
+                page.close();
+                page = before;
+            }
         }, 60_000);
 
         test("the sliders keep their values after a reload", async () => {
